@@ -1,0 +1,41 @@
+[
+ {
+  "Date": "1151202",
+  "Rank": "37",
+  "SecuritiesCompanyCode": "8069",
+  "CompanyName": "元太",
+  "NumberOfSharesIssued": "1154360555",
+  "AvailableSharesForOC/FIToInvest": "680666270",
+  "CurrentlySharesOC/FIHeld": "473694285",
+  "PercentageOfAvailableInvestmentForOC/FI": "58.96%",
+  "PercentageOfSharesOC/FMIHeld": "41.03%",
+  "UpperLimitOfRegulatedInvestment": "100%",
+  "Note": ""
+ },
+ {
+  "Date": "1151202",
+  "Rank": "57",
+  "SecuritiesCompanyCode": "5483",
+  "CompanyName": "中美晶",
+  "NumberOfSharesIssued": "641221651",
+  "AvailableSharesForOC/FIToInvest": "442771789",
+  "CurrentlySharesOC/FIHeld": "198449862",
+  "PercentageOfAvailableInvestmentForOC/FI": "69.05%",
+  "PercentageOfSharesOC/FMIHeld": "30.94%",
+  "UpperLimitOfRegulatedInvestment": "100%",
+  "Note": ""
+ },
+ {
+  "Date": "1151202",
+  "Rank": "63",
+  "SecuritiesCompanyCode": "6488",
+  "CompanyName": "環球晶",
+  "NumberOfSharesIssued": "528113725",
+  "AvailableSharesForOC/FIToInvest": "370079581",
+  "CurrentlySharesOC/FIHeld": "158034144",
+  "PercentageOfAvailableInvestmentForOC/FI": "70.08%",
+  "PercentageOfSharesOC/FMIHeld": "29.92%",
+  "UpperLimitOfRegulatedInvestment": "100%",
+  "Note": ""
+ }
+]

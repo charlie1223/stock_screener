@@ -1,0 +1,229 @@
+"""上櫃（TPEx）官方報表。欄名空白、重複欄名、民國年、股轉張都在這裡處理。"""
+from __future__ import annotations
+
+import pandas as pd
+
+from screener.data.providers.base import FormatError, NoDataError, require_fields
+from screener.data.schema import (
+    INDEX_PROXIES, MARKET_TPEX, TABLES, clean_id, is_common_stock, iso_to_slash, roc_to_iso, to_float,
+)
+
+BASE = "https://www.tpex.org.tw/www/zh-tw"
+QFII_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii"
+
+# dailyTrade 表頭 24 欄，買進／賣出／買賣超欄名重複，只能用位置取值（依 2026-12-02 樣本）。
+# 分組：2–4 外資及陸資(不含外資自營商)、5–7 外資自營商、8–10 外資及陸資合計、11–13 投信、
+#       14–16 自營商(自行買賣)、17–19 自營商(避險)、20–22 自營商合計、23 三大法人合計。
+# 欄位語義沿用舊程式 src/data/fetcher.py 的上櫃法人解析（外資、投信、自營商、合計），
+# 但舊程式的位置（4/7/10/13）對應的是舊版 14 欄表格，在現行版面會取錯欄，故依語義改用現行位置。
+INSTI_COLUMN_COUNT = 24
+INSTI_POSITIONS = {
+    "代號": (0, "代號"),
+    "foreign_net": (4, "買賣超股數"),
+    "trust_net": (13, "買賣超股數"),
+    "dealer_net": (22, "買賣超股數"),
+    "total_net": (23, "三大法人買賣超股數合計"),
+}
+
+
+def _first_table(payload, source: str) -> dict:
+    """取 tables[0]：沒有 tables 丟 FormatError；資料列為空（假日、尚未發布）丟 NoDataError。"""
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
+        raise FormatError(f"{source} 回應缺少 tables")
+    table = tables[0]
+    if "data" not in table or "fields" not in table:
+        raise FormatError(f"{source} tables[0] 缺少 fields 或 data")
+    if not table["data"] or table.get("totalCount") == 0:
+        raise NoDataError(f"{source}：tables[0] 沒有資料列（{table.get('date') or payload.get('date')}）")
+    return table
+
+
+def _fields(table: dict) -> list[str]:
+    return [str(f).strip() for f in table.get("fields") or []]
+
+
+def _field_index(table: dict, expected: list[str], source: str) -> dict[str, int]:
+    fields = _fields(table)
+    require_fields(fields, expected, source)
+    return {name: fields.index(name) for name in expected}
+
+
+def _rows(table: dict, width: int, source: str):
+    """逐列回傳資料；列長度短於表頭（無法依位置取值）丟 FormatError。"""
+    for item in table["data"]:
+        if not isinstance(item, list) or len(item) < width:
+            raise FormatError(f"{source} 資料列欄數不足（應有 {width} 欄）：{item!r}")
+        yield item
+
+
+def _keep(stock_id: str) -> bool:
+    return is_common_stock(stock_id) or stock_id == INDEX_PROXIES[MARKET_TPEX]
+
+
+def _lots(shares: float | None) -> float | None:
+    return None if shares is None else shares / 1000
+
+
+def _price(raw) -> float | None:
+    """價格為 0 或負數視同佔位符號，回傳 None。"""
+    value = to_float(raw)
+    return None if value is None or value <= 0 else value
+
+
+def _frame(records: list[dict], table: str, source: str) -> pd.DataFrame:
+    if not records:
+        # 通過「有資料」檢查卻一列都沒留下，代表格式變了，不得冒充無資料
+        raise FormatError(f"{source} 有資料列但解析後沒有任何個股，格式可能已改變")
+    return pd.DataFrame(records, columns=list(TABLES[table]["columns"]))
+
+
+def _get(client, path: str, date: str, **params) -> dict:
+    return client.get_json(f"{BASE}{path}", {"date": iso_to_slash(date), **params, "response": "json"})
+
+
+# ---- 每日收盤行情 ----
+def parse_daily_bars(payload: dict, date: str) -> pd.DataFrame:
+    source = "TPEx afterTrading/otc"
+    table = _first_table(payload, source)
+    index = _field_index(table, ["代號", "開盤", "最高", "最低", "收盤", "成交股數", "成交金額(元)"], source)
+    records = []
+    for item in _rows(table, len(_fields(table)), source):
+        stock_id = clean_id(item[index["代號"]])
+        if not _keep(stock_id):
+            continue
+        close = _price(item[index["收盤"]])
+        if close is None:  # 當日無成交（收盤為佔位符號或 0）
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                "open": _price(item[index["開盤"]]), "high": _price(item[index["最高"]]),
+                "low": _price(item[index["最低"]]), "close": close,
+                "volume": _lots(to_float(item[index["成交股數"]])),
+                "value": to_float(item[index["成交金額(元)"]]),
+            }
+        )
+    return _frame(records, "daily_bars", source)
+
+
+def fetch_daily_bars(client, date: str) -> pd.DataFrame:
+    return parse_daily_bars(_get(client, "/afterTrading/otc", date, type="EW"), date)
+
+
+# ---- 三大法人買賣超 ----
+def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
+    source = "TPEx insti/dailyTrade"
+    table = _first_table(payload, source)
+    fields = _fields(table)
+    if len(fields) != INSTI_COLUMN_COUNT:
+        raise FormatError(f"{source} 表頭應為 {INSTI_COLUMN_COUNT} 欄，實際 {len(fields)} 欄")
+    for position, name in INSTI_POSITIONS.values():
+        if fields[position] != name:
+            raise FormatError(f"{source} 第 {position} 欄應為「{name}」，實際為「{fields[position]}」")
+    pos = {key: position for key, (position, _) in INSTI_POSITIONS.items()}
+    records = []
+    for item in _rows(table, INSTI_COLUMN_COUNT, source):
+        stock_id = clean_id(item[pos["代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                **{key: _lots(to_float(item[pos[key]])) for key in ("foreign_net", "trust_net", "dealer_net", "total_net")},
+            }
+        )
+    return _frame(records, "institutional", source)
+
+
+def fetch_institutional(client, date: str) -> pd.DataFrame:
+    return parse_institutional(_get(client, "/insti/dailyTrade", date, type="Daily", sect="EW", id=""), date)
+
+
+# ---- 融資餘額（單位已是張） ----
+def parse_margin(payload: dict, date: str) -> pd.DataFrame:
+    source = "TPEx margin/balance"
+    table = _first_table(payload, source)
+    index = _field_index(table, ["代號", "前資餘額(張)", "資餘額", "資限額"], source)
+    records = []
+    for item in _rows(table, len(_fields(table)), source):
+        stock_id = clean_id(item[index["代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                "margin_prev": to_float(item[index["前資餘額(張)"]]),
+                "margin_balance": to_float(item[index["資餘額"]]),
+                "margin_limit": to_float(item[index["資限額"]]),
+            }
+        )
+    return _frame(records, "margin", source)
+
+
+def fetch_margin(client, date: str) -> pd.DataFrame:
+    return parse_margin(_get(client, "/margin/balance", date, id=""), date)
+
+
+# ---- 本益比（本表沒有收盤價，close 留空，由後續流程從 daily_bars 補上） ----
+def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
+    source = "TPEx afterTrading/peQryDate"
+    table = _first_table(payload, source)
+    index = _field_index(table, ["股票代號", "本益比"], source)
+    records = []
+    for item in _rows(table, len(_fields(table)), source):
+        stock_id = clean_id(item[index["股票代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                "pe": to_float(item[index["本益比"]]),  # 虧損股為 "N/A" → None，列保留
+                "close": None,
+            }
+        )
+    return _frame(records, "valuation", source)
+
+
+def fetch_valuation(client, date: str) -> pd.DataFrame:
+    return parse_valuation(_get(client, "/afterTrading/peQryDate", date, id=""), date)
+
+
+# ---- 外資持股比率（OpenAPI，只有最新一日） ----
+QFII_FIELDS = ["Date", "SecuritiesCompanyCode", "PercentageOfSharesOC/FMIHeld"]
+
+
+def parse_foreign_holding(payload) -> pd.DataFrame:
+    source = "TPEx tpex_3insti_qfii"
+    if not isinstance(payload, list):
+        raise FormatError(f"{source} 回應應為物件陣列，實際為 {type(payload).__name__}")
+    if not payload:
+        raise NoDataError(f"{source}：回應為空陣列")
+    if not all(isinstance(item, dict) for item in payload):
+        raise FormatError(f"{source} 回應含有非物件的元素")
+    require_fields(payload[0].keys(), QFII_FIELDS, source)
+    dates = {str(item.get("Date", "")).strip() for item in payload}
+    if len(dates) != 1:
+        raise FormatError(f"{source} 回應含有多個資料日期：{'、'.join(sorted(dates))}")
+    raw_date = dates.pop()
+    try:
+        date = roc_to_iso(raw_date)
+    except ValueError as exc:
+        raise FormatError(f"{source} 無法辨識資料日期：{raw_date!r}") from exc
+    records = []
+    for item in payload:
+        stock_id = clean_id(item.get("SecuritiesCompanyCode", ""))
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                "foreign_pct": to_float(item.get("PercentageOfSharesOC/FMIHeld")),  # "29.92%" → 29.92
+            }
+        )
+    return _frame(records, "foreign_holding", source)
+
+
+def fetch_foreign_holding(client, date: str) -> pd.DataFrame:
+    """OpenAPI 只提供最新一日、不接受日期參數；date 參數不使用，資料日期以回應為準。"""
+    return parse_foreign_holding(client.get_json(QFII_URL))

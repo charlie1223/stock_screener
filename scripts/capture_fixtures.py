@@ -32,7 +32,22 @@ def twse_targets(trading: str, holiday: str) -> dict[str, tuple[str, dict]]:
     }
 
 
-GROUPS = {"twse": twse_targets}
+TPEX = "https://www.tpex.org.tw/www/zh-tw"
+
+
+def tpex_targets(trading: str, holiday: str) -> dict[str, tuple[str, dict]]:
+    day, off = iso_to_slash(trading), iso_to_slash(holiday)
+    return {
+        "otc": (f"{TPEX}/afterTrading/otc", {"date": day, "type": "EW", "response": "json"}),
+        "otc_holiday": (f"{TPEX}/afterTrading/otc", {"date": off, "type": "EW", "response": "json"}),
+        "daily_trade": (f"{TPEX}/insti/dailyTrade", {"type": "Daily", "sect": "EW", "date": day, "id": "", "response": "json"}),
+        "margin_balance": (f"{TPEX}/margin/balance", {"date": day, "id": "", "response": "json"}),
+        "pe_qry_date": (f"{TPEX}/afterTrading/peQryDate", {"date": day, "id": "", "response": "json"}),
+        "qfii": ("https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii", {}),
+    }
+
+
+GROUPS = {"twse": twse_targets, "tpex": tpex_targets}
 
 
 def main() -> None:

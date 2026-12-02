@@ -70,12 +70,19 @@ def taifex_targets(trading: str, holiday: str) -> dict[str, tuple]:
     }
 
 
+def realtime_targets(trading: str, holiday: str) -> dict[str, tuple]:
+    url = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
+    codes = "tse_2330.tw|tse_2317.tw|tse_1101.tw|otc_6488.tw|otc_5483.tw|otc_8069.tw"
+    return {"quotes": (url, {"ex_ch": codes, "json": "1", "delay": "0"}, "json")}
+
+
 GROUPS = {
     "twse": twse_targets,
     "tpex": tpex_targets,
     "fundamentals": fundamentals_targets,
     "tdcc": tdcc_targets,
     "taifex": taifex_targets,
+    "realtime": realtime_targets,
 }
 
 

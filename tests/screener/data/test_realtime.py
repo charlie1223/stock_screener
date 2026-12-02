@@ -1,0 +1,162 @@
+import json
+
+import pandas as pd
+import pytest
+
+from screener.data.providers import realtime
+from screener.data.providers.base import FormatError, NoDataError, ProviderError
+
+# ---- 預期值：皆由 tests/fixtures/realtime/quotes.json 樣本（2026-12-02 收盤後的 mis 回應）手動讀出 ----
+SESSION_COMPACT = "20261202"     # 每檔的 d "20261202"
+SESSION_ISO = "2026-12-02"
+PRICE_2330 = 2310.0              # 2330 的 z "2310.0000"
+PREV_CLOSE_2330 = 2280.0         # 2330 的 y "2280.0000"
+VOLUME_2330 = 27937              # 2330 的 v "27937"（張）
+CHANGE_PCT_2330 = 1.32           # (2310 - 2280) / 2280 * 100 = 1.3157… → round(, 2)
+# quotes_no_trade.json（人工修改：2317 的 z 改為 "-"，其餘與 quotes.json 相同）
+BID_2317 = 224.0                 # 2317 的 b "224.0000_223.5000_…" 的第一檔
+PREV_CLOSE_2317 = 226.5          # 2317 的 y "226.5000"
+CHANGE_PCT_2317 = -1.1           # (224 - 226.5) / 226.5 * 100 = -1.1037… → round(, 2)
+# quotes_mixed_dates.json（人工修改：8069 的 d 改為前一交易日 "20261201"）
+
+
+@pytest.fixture
+def load(fixtures_dir):
+    def _load(name):
+        return json.loads((fixtures_dir / "realtime" / f"{name}.json").read_text(encoding="utf-8"))
+    return _load
+
+
+class FakeClient:
+    def __init__(self, payloads):
+        self.payloads, self.calls = list(payloads), []
+
+    def get_json(self, url, params=None):
+        self.calls.append(params["ex_ch"])
+        item = self.payloads.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+STOCKS = pd.DataFrame(
+    {"stock_id": ["2330", "2317", "1101", "6488", "5483", "8069"],
+     "market": ["TWSE", "TWSE", "TWSE", "TPEX", "TPEX", "TPEX"]}
+)
+
+
+def _set(payload, stock_id, field, value):
+    for item in payload["msgArray"]:
+        if item["c"] == stock_id:
+            item[field] = value
+    return payload
+
+
+def _row(frame, stock_id):
+    rows = frame[frame["stock_id"] == stock_id]
+    assert len(rows) == 1, f"{stock_id} 應該剛好一列，實際 {len(rows)}"
+    return rows.iloc[0]
+
+
+def test_parse_quotes_columns_markets_and_values(load):
+    frame, dates = realtime.parse_quotes(load("quotes"))
+    assert list(frame.columns) == realtime.QUOTE_COLUMNS
+    assert dates == {SESSION_COMPACT}                      # 樣本中的 d，例如 "20261202"
+    tsmc = frame[frame["stock_id"] == "2330"].iloc[0]
+    assert tsmc["market"] == "TWSE"
+    assert tsmc["price"] == pytest.approx(PRICE_2330)      # 樣本中的 z
+    assert tsmc["prev_close"] == pytest.approx(PREV_CLOSE_2330)
+    assert tsmc["volume"] == pytest.approx(VOLUME_2330)    # 樣本中的 v，單位已是張
+    assert tsmc["change_pct"] == pytest.approx(CHANGE_PCT_2330)  # 依舊程式的算法手算
+    assert frame[frame["stock_id"] == "6488"].iloc[0]["market"] == "TPEX"
+
+
+def test_parse_quotes_untraded_stock_follows_legacy_rule(load):
+    # 人工修改的樣本：2317 的 z 為 "-"。預期行為與舊程式 fetcher.py 對 z == "-" 的處理一致
+    frame, _ = realtime.parse_quotes(load("quotes_no_trade"))
+    rows = frame[frame["stock_id"] == "2317"]
+    # 舊程式 src/data/fetcher.py:198-201：z 為 "-" 時改用最佳買價 b 的第一檔
+    assert len(rows) == 1 and rows.iloc[0]["price"] == pytest.approx(BID_2317)
+    assert rows.iloc[0]["change_pct"] == pytest.approx(CHANGE_PCT_2317)
+    assert (frame["price"] > 0).all()          # 無論如何不得出現 0 元或空值的成交價
+
+
+def test_parse_quotes_untraded_without_bid_uses_prev_close(load):
+    # 舊程式 fetcher.py:201：沒有買價（b 為空）時以 y 代替成交價
+    payload = _set(_set(load("quotes"), "2317", "z", "-"), "2317", "b", "")
+    row = _row(realtime.parse_quotes(payload)[0], "2317")
+    assert row["price"] == pytest.approx(PREV_CLOSE_2317)
+    assert row["change_pct"] == 0
+
+
+def test_parse_quotes_drops_zero_price_and_placeholder_bid(load):
+    # 價格 <= 0 是佔位符號：舊程式 fetcher.py:203-205 捨棄該股
+    payload = _set(load("quotes"), "2330", "z", "0.0000")
+    payload = _set(_set(payload, "2317", "z", "-"), "2317", "b", "-")
+    frame, dates = realtime.parse_quotes(payload)
+    assert set(frame["stock_id"]) == {"1101", "6488", "5483", "8069"}
+    assert dates == {SESSION_COMPACT}
+
+
+def test_parse_quotes_drops_unparsable_prev_close(load):
+    frame, _ = realtime.parse_quotes(_set(load("quotes"), "1101", "y", "-"))
+    assert "1101" not in set(frame["stock_id"])
+    assert len(frame) == 5
+
+
+def test_parse_quotes_placeholders_stay_none(load):
+    payload = _set(_set(load("quotes"), "6488", "o", "-"), "6488", "v", "-")
+    payload = _set(payload, "6488", "h", "0.0000")
+    row = _row(realtime.parse_quotes(payload)[0], "6488")
+    assert row["open"] is None or pd.isna(row["open"])
+    assert row["high"] is None or pd.isna(row["high"])
+    assert row["volume"] is None or pd.isna(row["volume"])
+    assert row["low"] == pytest.approx(560.0)     # 6488 的 l "560.0000"
+    assert row["price"] == pytest.approx(565.0)   # 6488 的 z "565.0000"
+
+
+def test_parse_quotes_missing_key_raises_format_error(load):
+    payload = load("quotes")
+    del payload["msgArray"][0]["y"]
+    with pytest.raises(FormatError, match="mis.*y"):
+        realtime.parse_quotes(payload)
+
+
+def test_parse_quotes_unknown_exchange_raises_format_error(load):
+    with pytest.raises(FormatError, match="ex"):
+        realtime.parse_quotes(_set(load("quotes"), "2330", "ex", "xyz"))
+
+
+def test_fetch_quotes_batches_and_builds_exchange_prefixes(load):
+    client = FakeClient([load("quotes"), load("quotes")])
+    quotes = realtime.fetch_quotes(client, STOCKS, batch_size=4)
+    assert client.calls == [
+        "tse_2330.tw|tse_2317.tw|tse_1101.tw|otc_6488.tw",
+        "otc_5483.tw|otc_8069.tw",
+    ]
+    assert quotes.session_date == SESSION_ISO
+    assert quotes.frame["stock_id"].is_unique
+
+
+def test_fetch_quotes_rejects_mixed_session_dates(load):
+    client = FakeClient([load("quotes_mixed_dates")])
+    with pytest.raises(FormatError, match="日期"):
+        realtime.fetch_quotes(client, STOCKS)
+
+
+def test_fetch_quotes_raises_no_data_when_nothing_returned():
+    client = FakeClient([{"msgArray": []}])
+    with pytest.raises(NoDataError):
+        realtime.fetch_quotes(client, STOCKS)
+
+
+def test_fetch_quotes_propagates_batch_failure(load):
+    client = FakeClient([load("quotes"), ProviderError("第二批失敗")])
+    with pytest.raises(ProviderError, match="第二批失敗"):
+        realtime.fetch_quotes(client, STOCKS, batch_size=4)
+
+
+def test_fetch_quotes_missing_msg_array_raises_format_error():
+    client = FakeClient([{"rtcode": "0000"}])
+    with pytest.raises(FormatError, match="msgArray"):
+        realtime.fetch_quotes(client, STOCKS)

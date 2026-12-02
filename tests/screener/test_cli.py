@@ -1,6 +1,6 @@
 """指令入口的測試：假的 client 與暫存資料庫，不連網；同步以假的函式取代；不載入 .env。"""
+import ast
 import json
-import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -250,16 +250,40 @@ def test_candidates_exclude_non_common_codes(tmp_path, small_db, fake_sync, monk
     assert list(candidates["industry"]) == ["半導體業", "未分類"]   # stock_info 沒有產業 → 未分類
 
 
-def test_sync_command_prints_report_and_returns_0(tmp_path, monkeypatch, capsys):
+def test_sync_command_returns_1_and_prints_errors_when_sync_reports_errors(tmp_path, monkeypatch, capsys):
     report = SyncReport(trading_days=["2026-12-02"], errors=["twse_margin 2026-12-02：連線逾時"],
                         missing_latest=["twse_margin"], fetched={"twse_daily_bars": 1})
     fake = FakeSync(report=report)
     monkeypatch.setattr(cli, "sync_store", fake)
-    assert cli.sync_command(as_of=NEXT_DAY, store_path=tmp_path / "m.db", client=None) == 0
+    assert cli.sync_command(as_of=NEXT_DAY, store_path=tmp_path / "m.db", client=None) == 1
     printed = capsys.readouterr().out
     assert fake.calls == [("2026-12-03", NEXT_DAY)]
     assert printed.index("缺最近一個交易日的資料集：twse_margin") < printed.index("twse_daily_bars")
-    assert "同步錯誤 1 則" in printed
+    assert "同步錯誤 1 則" in printed and "twse_margin 2026-12-02：連線逾時" in printed
+
+
+def test_sync_command_returns_0_with_only_missing_latest(tmp_path, monkeypatch, capsys):
+    report = SyncReport(trading_days=["2026-12-02"], missing_latest=["revenue"], fetched={"twse_daily_bars": 1})
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    assert cli.sync_command(as_of=NEXT_DAY, store_path=tmp_path / "m.db", client=None) == 0
+    printed = capsys.readouterr().out
+    assert "缺最近一個交易日的資料集：revenue" in printed
+    assert "同步錯誤 0 則" in printed
+
+
+def test_sync_command_returns_0_when_clean(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(trading_days=["2026-12-02"])))
+    assert cli.sync_command(as_of=NEXT_DAY, store_path=tmp_path / "m.db", client=None) == 0
+    assert "缺最近一個交易日的資料集：無" in capsys.readouterr().out
+
+
+def test_sync_help_says_session_day_is_not_fetched(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "load_dotenv", lambda *args, **kwargs: None)
+    with pytest.raises(SystemExit):
+        cli.main(["sync", "--help"])
+    help_text = "".join(capsys.readouterr().out.split())   # argparse 依終端寬度換行，先去除空白再比對
+    assert "只補執行當天之前各交易日的資料" in help_text
+    assert "收盤後執行也不會抓當天的日K" in help_text
 
 
 def test_main_parses_arguments(monkeypatch):
@@ -294,12 +318,90 @@ def test_main_requires_mode_for_run(monkeypatch):
         cli.main(["run"])
 
 
+ANY_RECEIVER_CLOCK = {"now", "today", "utcnow"}      # datetime／date／pd.Timestamp 等的「現在」
+TIME_CLOCK = {"time", "time_ns"}                       # time 模組：呼叫即讀時鐘
+TIME_CLOCK_WITHOUT_ARGS = {"localtime", "gmtime"}      # time 模組：不帶參數才是讀現在時間
+
+
+def _reads_time_module(name: str, call: ast.Call) -> bool:
+    return name in TIME_CLOCK or (name in TIME_CLOCK_WITHOUT_ARGS and not call.args and not call.keywords)
+
+
+def clock_reads(source: str) -> list[int]:
+    """以語法樹找出讀取現在時間的呼叫，回傳行號。只看 Call 節點，所以註解與 docstring 不會被誤判。
+    - 任何物件的 .now()／.today()／.utcnow()（含別名，例如 dt.now()、pd.Timestamp.now()）
+    - time 模組（含 import time as t）的 time()、time_ns()，以及不帶參數的 localtime()、gmtime()
+    - from time import time／time_ns／localtime／gmtime（含 as 別名）後直接呼叫
+    time.monotonic() 是計時器不是時鐘、datetime.time(13, 30) 是建構子，都不算。"""
+    tree = ast.parse(source)
+    time_modules, time_functions = {"time"}, {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            time_modules |= {alias.asname or alias.name for alias in node.names if alias.name == "time"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            for alias in node.names:
+                time_functions[alias.asname or alias.name] = alias.name
+    lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if func.attr in ANY_RECEIVER_CLOCK:
+                lines.append(node.lineno)
+            elif isinstance(func.value, ast.Name) and func.value.id in time_modules and _reads_time_module(func.attr, node):
+                lines.append(node.lineno)
+        elif isinstance(func, ast.Name) and func.id in time_functions and _reads_time_module(time_functions[func.id], node):
+            lines.append(node.lineno)
+    return sorted(lines)
+
+
+CLOCK_POSITIVES = {
+    "datetime.now": "from datetime import datetime\ndatetime.now()",
+    "datetime.datetime.now": "import datetime\ndatetime.datetime.now()",
+    "datetime.today": "from datetime import datetime\ndatetime.today()",
+    "date.today": "from datetime import date\ndate.today()",
+    "datetime.utcnow": "from datetime import datetime\ndatetime.utcnow()",
+    "pd.Timestamp.now": "import pandas as pd\npd.Timestamp.now()",
+    "pd.Timestamp.today": "import pandas as pd\npd.Timestamp.today()",
+    "aliased datetime": "from datetime import datetime as dt\ndt.now(tz=None)",
+    "time.time": "import time\ntime.time()",
+    "time.time_ns": "import time\ntime.time_ns()",
+    "time.localtime": "import time\ntime.localtime()",
+    "time.gmtime": "import time\ntime.gmtime()",
+    "aliased time module": "import time as t\nt.time()",
+    "from time import time": "from time import time\ntime()",
+    "from time import time_ns as alias": "from time import time_ns as clock\nclock()",
+    "from time import localtime": "from time import localtime\nlocaltime()",
+}
+CLOCK_NEGATIVES = {
+    "docstring": '"""舊程式讀 datetime.now()、date.today()、time.time()。"""',
+    "comment": "x = 1  # datetime.now() 不在這裡呼叫",
+    "time.monotonic": "import time\ntime.monotonic()",
+    "monotonic as default argument": "import time\ndef f(clock=time.monotonic):\n    return clock()",
+    "datetime.time constructor": "import datetime\ndatetime.time(13, 30)",
+    "from datetime import time": "from datetime import time\ntime(13, 30)",
+    "localtime with argument": "import time\ntime.localtime(0)",
+    "strptime": "import datetime\ndatetime.datetime.strptime('20261202', '%Y%m%d')",
+}
+
+
+@pytest.mark.parametrize("source", CLOCK_POSITIVES.values(), ids=CLOCK_POSITIVES.keys())
+def test_clock_checker_flags_clock_reads(source):
+    assert len(clock_reads(source)) == 1
+
+
+@pytest.mark.parametrize("source", CLOCK_NEGATIVES.values(), ids=CLOCK_NEGATIVES.keys())
+def test_clock_checker_ignores_text_and_non_clock_calls(source):
+    assert clock_reads(source) == []
+
+
 def test_only_cli_reads_current_time():
     root = Path(__file__).resolve().parents[2] / "screener"
-    pattern = re.compile(r"datetime\.now\(|date\.today\(|time\.time\(")
     offenders = [
-        str(path.relative_to(root))
-        for path in root.rglob("*.py")
-        if path.name != "cli.py" and pattern.search(path.read_text(encoding="utf-8"))
+        f"{path.relative_to(root)}:{line}"
+        for path in sorted(root.rglob("*.py"))
+        if path.name != "cli.py"
+        for line in clock_reads(path.read_text(encoding="utf-8"))
     ]
-    assert offenders == [], f"這些檔案直接讀取了現在時間：{offenders}"
+    assert offenders == [], f"這些位置直接讀取了現在時間：{offenders}"

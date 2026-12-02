@@ -38,6 +38,7 @@ WEBHOOK_ENV = "DISCORD_WEBHOOK_URL"
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 EXIT_OK = 0
+EXIT_SYNC_ERRORS = 1          # 只用於 sync 子指令：同步回報有錯誤
 EXIT_NO_STOCK_LIST = 2
 EXIT_STALE_QUOTES = 3
 EXIT_QUOTES_FAILED = 4
@@ -120,7 +121,7 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
 
 
 def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
-    """只補資料：以 as_of 的日期為 session。完成即回 0，錯誤列在輸出中。"""
+    """只補資料：以 as_of 的日期為 session。同步回報有錯誤時回 1，否則回 0（只缺最新資料不算錯誤，但會列出）。"""
     store = Store(store_path)
     try:
         report = sync_store(store, client, as_of.date().isoformat(), as_of)
@@ -134,7 +135,7 @@ def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
     print(f"交易日 {len(report.trading_days)} 個（最近：{report.trading_days[0] if report.trading_days else '無'}）")
     for name, count in sorted(report.fetched.items()):
         print(f"  {name}：本次抓取 {count} 次")
-    return EXIT_OK
+    return EXIT_SYNC_ERRORS if report.errors else EXIT_OK
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -145,7 +146,8 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
     run_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
     run_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 通知（網址取自環境變數 {WEBHOOK_ENV}）")
-    commands.add_parser("sync", help="只補齊本機資料庫")
+    sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"
+    commands.add_parser("sync", help=sync_help, description=sync_help)
     return parser
 
 

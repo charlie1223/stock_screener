@@ -5,7 +5,9 @@
 - 外資動向：src/pipeline.py:347-372（_print_foreign_sentiment）
 - 大盤均線：src/pipeline.py:90-134（print_market_status）
 - 最終結果：src/output.py:125「今日無符合條件的股票」、:204「共篩選出 N 檔股票符合條件」
-- 右側名次：src/main.py:113 的「#名次 代號 名稱」排列
+- 最終清單的量比、換手率、市值：src/output.py:147-158 的格式、:171-173 的標籤
+- 右側名次：src/main.py:113 的「#名次 代號 名稱」排列；散戶警示三件組接在後面（:100-111）
+不移植：產業分布（src/output.py:177-187）與逐步的股票清單（:22-110），這些在 CSV 裡
 """
 from __future__ import annotations
 
@@ -98,19 +100,52 @@ def _step_lines(result: RunResult) -> list[str]:
     return lines
 
 
-def _number(value, spec: str) -> str:
-    return "-" if value is None or pd.isna(value) else format(value, spec)
+def _missing(value) -> bool:
+    return value is None or (not isinstance(value, str) and pd.isna(value))
+
+
+def _number(value, spec: str, suffix: str = "") -> str:
+    """數值格式化，缺值為「-」（同 src/output.py:149、:153、:157）。"""
+    return "-" if _missing(value) else f"{format(value, spec)}{suffix}"
+
+
+# 最終清單附加的欄位：src/output.py:147-158 的數值格式、:171-173 的中文標籤；欄位不存在時整段不列
+_RATIO_COLUMNS = [("volume_ratio", "量比", ".2f", ""), ("turnover_rate", "換手率", ".2f", "%"),
+                  ("market_cap", "市值", ".1f", "億")]
+
+
+def _ratio_text(row, columns) -> str:
+    return "".join(f" {label} {_number(row.get(column), spec, suffix)}"
+                   for column, label, spec, suffix in _RATIO_COLUMNS if column in columns)
+
+
+def _retail_warning_text(row) -> str:
+    """右側名次後的散戶警示三件組，格式同 src/main.py:100-111。
+    舊程式 inst_today_info 為 NaN 時會印出 nan；新程式缺值一律不列。"""
+    extra = []
+    vol_ratio = row.get("vol_vs_yesterday")
+    if not _missing(vol_ratio):
+        extra.append(f"量{vol_ratio:.1f}x昨")
+    inst_info = row.get("inst_today_info")
+    if not _missing(inst_info) and inst_info:
+        extra.append(inst_info)
+    margin_info = row.get("margin_info")
+    if not _missing(margin_info) and margin_info and margin_info != "資料不足":
+        extra.append(margin_info)
+    return f"  | {' | '.join(extra)}" if extra else ""
 
 
 def _final_lines(final: pd.DataFrame) -> list[str]:
     lines = _section("最終結果")
     if final.empty:
         return lines + ["  今日無符合條件的股票"]
+    ranked = "rank" in final.columns   # 只有右側會排名；舊程式也只在有 rank 時印警示（src/main.py:91）
     for _, row in final.iterrows():
-        rank = f"#{row['rank']:<3} " if "rank" in final.columns else ""
+        rank = f"#{row['rank']:<3} " if ranked else ""
         lines.append(
             f"  {rank}{row.get('stock_id', '')} {row.get('stock_name', '')} {row.get('industry', '')} "
-            f"{_number(row.get('price'), '.2f')} {_number(row.get('change_pct'), '+.2f')}%"
+            f"{_number(row.get('price'), '.2f')} {_number(row.get('change_pct'), '+.2f', '%')}"
+            f"{_ratio_text(row, final.columns)}{_retail_warning_text(row) if ranked else ''}"
         )
     return lines + [f"  共篩選出 {len(final)} 檔股票符合條件"]
 

@@ -88,3 +88,62 @@ def test_summary_includes_sentiment():
     assert "判讀: 🟢 絕對看多" in text
     assert "現貨: 買超 35.2 億" in text
     assert "期貨: 多單增 2,100 口" in text
+
+
+def _final_with(**extra):
+    final = pd.DataFrame({
+        "stock_id": ["8415", "2330"], "stock_name": ["大國鋼", "台積電"], "industry": ["鋼鐵工業", "半導體業"],
+        "price": [52.3, 1010.0], "change_pct": [6.2, 3.1], "rank": [1, 2],
+    })
+    for column, values in extra.items():
+        final[column] = values
+    return final
+
+
+def _final_text(final):
+    return console.render_summary(NAME, _result(final=final), SyncReport(), SENTIMENT, SAFE_INDEX)
+
+
+def test_right_rank_lines_show_retail_warning_extras_like_legacy():
+    # 格式同 src/main.py:105-113：量{x:.1f}x昨、法人資訊、融資資訊（「資料不足」不列），以「  | 」接在後面
+    text = _final_text(_final_with(
+        vol_vs_yesterday=[1.84, float("nan")],
+        inst_today_info=["近3日 外資+120 投信+5 合計+130", "資料不足"],
+        margin_info=["融資+50張 (+1.2%) 餘額4,200", "資料不足"],
+    ))
+    assert "#1   8415 大國鋼 鋼鐵工業 52.30 +6.20%  | 量1.8x昨 | 近3日 外資+120 投信+5 合計+130 | 融資+50張 (+1.2%) 餘額4,200" in text
+    assert "#2   2330 台積電 半導體業 1010.00 +3.10%  | 資料不足\n" in text
+
+
+def test_right_rank_lines_without_warning_columns_have_no_extras():
+    text = _final_text(_final_with())
+    assert "#1   8415 大國鋼 鋼鐵工業 52.30 +6.20%\n" in text
+    assert "|" not in text.split("最終結果")[1]
+    assert "x昨" not in text
+
+
+def test_retail_warning_extras_skip_missing_values():
+    text = _final_text(_final_with(vol_vs_yesterday=[None, float("nan")], inst_today_info=[None, float("nan")],
+                                   margin_info=["", None]))
+    assert "|" not in text.split("最終結果")[1]
+    assert "nan" not in text.split("最終結果")[1]
+
+
+def test_retail_warning_extras_only_for_ranked_rows():
+    final = _final_with(vol_vs_yesterday=[1.84, 2.0]).drop(columns=["rank"])
+    assert "x昨" not in _final_text(final)
+
+
+def test_final_lines_show_volume_ratio_turnover_and_market_cap_like_legacy():
+    # 格式同 src/output.py:147-158：量比 {x:.2f}、換手率 {x:.2f}%、市值 {x:.1f}億，缺值為「-」；標籤同 :171-173
+    text = _final_text(_final_with(volume_ratio=[1.234, float("nan")], turnover_rate=[2.5, 0.456],
+                                   market_cap=[123.45, 26000.0]))
+    assert "8415 大國鋼 鋼鐵工業 52.30 +6.20% 量比 1.23 換手率 2.50% 市值 123.5億" in text
+    assert "2330 台積電 半導體業 1010.00 +3.10% 量比 - 換手率 0.46% 市值 26000.0億" in text
+
+
+def test_final_lines_without_ratio_columns_have_no_labels():
+    text = _final_text(_final_with(market_cap=[123.45, 26000.0]))
+    tail = text.split("最終結果")[1]
+    assert "市值 123.5億" in tail
+    assert "量比" not in tail and "換手率" not in tail

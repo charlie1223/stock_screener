@@ -64,9 +64,9 @@ def test_final_csv_column_order_follows_whitelist(tmp_path):
     assert list(written["stock_id"]) == ["2330", "2317"]
 
 
-def test_final_csv_empty_result_writes_header_like_legacy(tmp_path):
-    # 舊程式 0 檔時不寫最終檔（src/output.py:296-298）；新程式仍寫一個只有表頭的檔案，
-    # 表頭的欄位選取與順序規則和有資料時相同
+def test_final_csv_empty_result_writes_header_only_file(tmp_path):
+    # 刻意與舊程式不同（控制者裁定）：舊程式 0 檔時不寫最終檔（src/output.py:296-298）；
+    # 新程式仍寫一個只有表頭的檔案，表頭的欄位選取與順序規則和有資料時相同
     empty = _final().iloc[0:0]
     path = csv_report.write_final(empty, "left", tmp_path, AS_OF, sentiment=SENTIMENT)
     lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -85,7 +85,8 @@ def test_steps_folder_has_one_csv_per_step_and_summary(tmp_path):
     assert "market_cap" in step1.columns
 
 
-def test_steps_folder_writes_header_for_step_without_survivors(tmp_path):
+def test_steps_folder_writes_header_only_file_for_step_without_survivors(tmp_path):
+    # 刻意與舊程式不同（控制者裁定）：舊程式略過沒有存活股票的步驟、不寫檔（src/output.py:423-424）
     result = _result()
     result.step_frames[2] = result.step_frames[2].iloc[0:0]
     folder = csv_report.write_steps(result, "left", tmp_path, AS_OF)

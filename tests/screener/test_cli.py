@@ -528,3 +528,99 @@ def test_run_uses_the_given_quote_source_instead_of_the_http_client(tmp_path, sm
     assert calls == [["2330", "6488"]]
     assert realtime.URL not in client.urls
     assert "20261202/screener_left_131000.csv" in _files(out)
+
+
+# ---- 執行紀錄 run_{mode}_{HHMMSS}.json（C 組） ----
+
+RECORD_KEYS = {"schema_version", "mode", "strategy_name", "as_of", "session_date", "stale_quotes", "market_time", "sync",
+               "quotes", "candidates", "steps", "final", "sentiment", "index_status", "files", "exit_code", "notify"}
+
+
+def _record(out, folder, mode, stamp):
+    path = out / folder / f"run_{mode}_{stamp}.json"
+    text = path.read_text(encoding="utf-8")
+    assert "NaN" not in text and "Infinity" not in text
+    return json.loads(text)
+
+
+def test_run_record_of_a_normal_run(tmp_path, sample_db, sample_quotes, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(trading_days=["2026-12-01", "2026-11-30"])))
+    out = tmp_path / "out"
+    assert _run("right", sample_db, out, FakeClient(sample_quotes)) == 0
+    record = _record(out, "20261202", "right", "131000")
+    assert set(record) == RECORD_KEYS
+    assert record["schema_version"] == 1 and record["mode"] == "right" and record["strategy_name"] == right.NAME
+    assert record["as_of"] == "2026-12-02T13:10:00" and record["market_time"] == "2026-12-02T13:10:00"
+    assert record["session_date"] == EQ_SESSION and record["stale_quotes"] is False
+    assert record["sync"] == {"skipped": False, "errors": [], "missing_latest": [], "latest_trading_day": "2026-12-01"}
+    quotes = record["quotes"]
+    assert set(quotes) == {"requested", "returned", "missing_ids", "coverage"}
+    assert quotes["returned"] == len(sample_quotes) and quotes["requested"] == 301
+    assert set(quotes["coverage"]) == {"TWSE", "TPEX"} and quotes["coverage"]["TPEX"] == 1.0
+    assert record["candidates"]["total"] == len(sample_quotes)
+    assert record["candidates"]["by_market"] == sample_quotes["market"].value_counts().to_dict()
+    summary = pd.read_csv(out / "20261202" / "steps_right_131000" / "summary.csv", encoding="utf-8-sig")
+    assert [s["step"] for s in record["steps"]] == list(summary["step"])
+    assert [(s["name"], s["input"], s["output"], s["no_data"]) for s in record["steps"]] == \
+        list(summary[["name", "input", "output", "no_data"]].itertuples(index=False, name=None))
+    assert [s["on_no_data"] for s in record["steps"]] == [step.on_no_data for step in right.STEPS][: len(summary)]
+    final = pd.read_csv(out / "20261202" / "screener_right_131000.csv", encoding="utf-8-sig", dtype={"stock_id": str})
+    assert record["final"] == {"count": len(final), "stock_ids": list(final["stock_id"])}
+    assert set(record["sentiment"]) >= {"sentiment", "date"} and "warnings" in record["index_status"]
+    assert record["files"] == {"final_csv": "screener_right_131000.csv", "steps_dir": "steps_right_131000"}
+    assert record["exit_code"] == 0
+    assert record["notify"] == {"requested": False, "sent": None}
+
+
+def test_run_record_of_a_run_with_sync_problems(tmp_path, small_db, monkeypatch):
+    report = SyncReport(trading_days=["2026-12-01"], errors=["twse_margin 2026-12-01：連線逾時"],
+                        missing_latest=["twse_margin"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    out = tmp_path / "out"
+    assert _run("left", small_db, out, FakeClient(SMALL_QUOTES)) == 5
+    record = _record(out, "20261202", "left", "131000")
+    assert record["exit_code"] == 5
+    assert record["sync"] == {"skipped": False, "errors": ["twse_margin 2026-12-01：連線逾時"],
+                              "missing_latest": ["twse_margin"], "latest_trading_day": "2026-12-01"}
+
+
+def test_run_record_of_a_stale_run_and_its_header(tmp_path, small_db, fake_sync, capsys):
+    out = tmp_path / "out"
+    assert _run("left", small_db, out, FakeClient(SMALL_QUOTES), as_of=NEXT_DAY, allow_stale_quotes=True) == 0
+    record = _record(out, "20261203", "left", "131000")
+    assert record["stale_quotes"] is True and record["session_date"] == "2026-12-02"
+    assert record["as_of"] == "2026-12-03T13:10:00" and record["market_time"] == "2026-12-02T13:30:00"
+    printed = capsys.readouterr().out
+    assert "交易日 2026-12-02" in printed and "2026-12-02 13:30" in printed
+
+
+def test_run_record_of_a_skipped_sync(tmp_path, small_db, fake_sync):
+    out = tmp_path / "out"
+    assert _run("left", small_db, out, FakeClient(SMALL_QUOTES), skip_sync=True) == 0
+    assert _record(out, "20261202", "left", "131000")["sync"] == {
+        "skipped": True, "errors": [], "missing_latest": [], "latest_trading_day": None}
+
+
+@pytest.mark.parametrize("case", ["no_stock_list", "stale_quotes", "quotes_failed"])
+def test_aborted_runs_write_no_record(tmp_path, small_db, fake_sync, case):
+    out = tmp_path / "out"
+    if case == "no_stock_list":
+        assert _run("left", tmp_path / "empty.db", out, FakeClient(SMALL_QUOTES)) == 2
+    elif case == "stale_quotes":
+        assert _run("left", small_db, out, FakeClient(SMALL_QUOTES), as_of=NEXT_DAY) == 3
+    else:
+        assert _run("left", small_db, out, FakeClient(SMALL_QUOTES, error=ProviderError("mis 逾時"))) == 4
+    assert _files(out) == []
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_notification_result_goes_into_the_record_without_changing_the_exit_code(tmp_path, small_db, fake_sync,
+                                                                              monkeypatch, sent, capsys):
+    monkeypatch.setenv(cli.WEBHOOK_ENV, "https://example.invalid/fake-webhook")
+    monkeypatch.setattr(cli.discord, "notify", lambda *args, **kwargs: sent)
+    out = tmp_path / "out"
+    assert _run("left", small_db, out, FakeClient(SMALL_QUOTES), notify=True) == 0
+    record = _record(out, "20261202", "left", "131000")
+    assert record["notify"] == {"requested": True, "sent": sent}
+    assert ("Discord 通知發送失敗" in capsys.readouterr().out) is (not sent)
+    assert "example.invalid" not in (out / "20261202" / "run_left_131000.json").read_text(encoding="utf-8")

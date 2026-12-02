@@ -27,7 +27,7 @@ from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import sync as sync_store
 from screener.market import index_status, sentiment
-from screener.reports import console, csv_report, discord
+from screener.reports import console, csv_report, discord, run_record
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
 
@@ -85,10 +85,49 @@ def _sync_problems(sync_report) -> list[str]:
     return problems
 
 
+def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, sync_report, coverage,
+                candidates, result, market_sentiment, market_index, out_dir, final_path, step_dir,
+                exit_code, notify, sent) -> dict:
+    """組出一次選股的執行紀錄（欄位說明見 docs/ARCHITECTURE.md）。不含任何環境變數或 webhook 網址。"""
+    policies = [step.on_no_data for step in strategy.STEPS]
+    return {
+        "schema_version": 1,
+        "mode": mode,
+        "strategy_name": strategy.NAME,
+        "as_of": as_of.isoformat(),
+        "session_date": quotes.session_date,
+        "stale_quotes": stale_quotes,
+        "market_time": market_time.isoformat(),
+        "sync": {
+            "skipped": sync_report is None,
+            "errors": list(sync_report.errors) if sync_report else [],
+            "missing_latest": list(sync_report.missing_latest) if sync_report else [],
+            "latest_trading_day": (sync_report.trading_days[0] if sync_report and sync_report.trading_days else None),
+        },
+        "quotes": {
+            "requested": sum(item["requested"] for item in coverage.values()),
+            "returned": len(quotes.frame),
+            "missing_ids": list(quotes.missing_ids),
+            "coverage": {market: item["coverage"] for market, item in coverage.items()},
+        },
+        "candidates": {"total": len(candidates), "by_market": candidates["market"].value_counts().to_dict()},
+        "steps": [{"step": stat.step, "name": stat.name, "on_no_data": policies[stat.step - 1], "input": stat.input,
+                   "output": stat.output, "no_data": stat.no_data} for stat in result.stats],
+        "final": {"count": len(result.final),
+                  "stock_ids": list(result.final["stock_id"]) if "stock_id" in result.final.columns else []},
+        "sentiment": market_sentiment,
+        "index_status": market_index,
+        "files": {"final_csv": str(Path(final_path).relative_to(out_dir)),
+                  "steps_dir": str(Path(step_dir).relative_to(out_dir))},
+        "exit_code": exit_code,
+        "notify": {"requested": notify, "sent": sent if notify else None},
+    }
+
+
 def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, client,
         allow_stale_quotes: bool = False, skip_sync: bool = False, notify: bool = False,
         fetch_quotes=None) -> int:
-    """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何 CSV。
+    """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何檔案（CSV 與執行紀錄都沒有）。
     本次同步有錯誤或缺最近一個交易日的資料時，選股照常完成並寫出輸出，但回 5（EXIT_INCOMPLETE_DATA）。
     fetch_quotes：取即時報價的函式 (client, stocks) -> Quotes，預設 realtime.fetch_quotes；client 另供同步使用。"""
     strategy = STRATEGIES[mode]
@@ -133,6 +172,7 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
             return EXIT_QUOTES_FAILED
         # 盤中時間：報價是整日資料時用交易日 13:30，量比不依執行時間縮放；其餘用 as_of
         market_time = datetime.combine(date.fromisoformat(quotes.session_date), MARKET_CLOSE) if stale_quotes else as_of
+        print(f"交易日 {quotes.session_date}｜執行時間 {as_of:%Y-%m-%d %H:%M:%S}")
         if stale_quotes:
             print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
         # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料
@@ -162,13 +202,24 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
                                      missing_quote_ids=quotes.missing_ids))
         print(f"\n逐步篩選結果已儲存至: {step_dir}")   # src/main.py:128
         print(f"最終結果已儲存至: {final_path}")         # src/main.py:135
-        # 11. 通知（只有指定 --notify 才發送）
+        # 11. 通知（只有指定 --notify 才發送）；發送失敗只印一行，不改變結束碼
+        sent = None
         if notify:
-            discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
-                           sync_problems=_sync_problems(sync_report))
-        # 12. 完成；同步有缺漏時以結束碼 5 標示
+            sent = discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
+                                  sync_problems=_sync_problems(sync_report))
+            if not sent:
+                print("⚠️  Discord 通知發送失敗（詳見 log）")
+        # 12. 結束碼：同步有缺漏時為 5；寫出執行紀錄後結束
         incomplete = sync_report is not None and bool(sync_report.errors or sync_report.missing_latest)
-        return EXIT_INCOMPLETE_DATA if incomplete else EXIT_OK
+        exit_code = EXIT_INCOMPLETE_DATA if incomplete else EXIT_OK
+        record_path = run_record.write_run_record(_run_record(
+            mode=mode, strategy=strategy, as_of=as_of, quotes=quotes, stale_quotes=stale_quotes,
+            market_time=market_time, sync_report=sync_report, coverage=coverage, candidates=candidates,
+            result=result, market_sentiment=market_sentiment, market_index=market_index, out_dir=out_dir,
+            final_path=final_path, step_dir=step_dir, exit_code=exit_code, notify=notify, sent=sent,
+        ), out_dir, mode, as_of)
+        print(f"執行紀錄已儲存至: {record_path}")
+        return exit_code
     finally:
         store.close()
 

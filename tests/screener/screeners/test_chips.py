@@ -44,8 +44,8 @@ def _params(**overrides) -> dict:
     return params
 
 
-def _dates(count: int) -> list[str]:
-    return [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end="2026-12-02", periods=count)]
+def _dates(count: int, end: str = "2026-12-02") -> list[str]:
+    return [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end=end, periods=count)]
 
 
 def _weeks(count: int) -> list[str]:
@@ -58,10 +58,12 @@ def make_ctx(tmp_path):
     total 省略時為 foreign + trust，dealer 為 0）；
     margin：{代號: [(前日餘額, 今日餘額), ...]}（張，由舊到新）；
     holders：{代號: {級距: [各週 pct, 由舊到新]}}（最後一週是 11-27）；
-    markets：{代號: "TWSE" | "TPEX"}，寫進即時報價的 market 欄（省略為 TWSE）。"""
+    markets：{代號: "TWSE" | "TPEX"}，寫進即時報價的 market 欄（省略為 TWSE）；
+    margin_end、inst_end：{代號: 最後一列的日期}（融資、法人列預設到 12-02 為止）。"""
     stores = []
 
-    def build(*, institutional=None, margin=None, holders=None, markets=None, params=None) -> MarketContext:
+    def build(*, institutional=None, margin=None, holders=None, markets=None, margin_end=None, inst_end=None,
+              params=None) -> MarketContext:
         store = Store(tmp_path / f"m{len(stores)}.db")
         stores.append(store)
         markets = markets or {}
@@ -72,16 +74,16 @@ def make_ctx(tmp_path):
             trust = [float(v) for v in data.get("trust", [0.0] * len(foreign))]
             total = [float(v) for v in data.get("total", [f + t for f, t in zip(foreign, trust)])]
             frames.append(pd.DataFrame({
-                "date": _dates(len(foreign)), "stock_id": stock_id, "market": markets.get(stock_id, "TWSE"),
-                "foreign_net": foreign, "trust_net": trust, "dealer_net": 0.0, "total_net": total,
+                "date": _dates(len(foreign), (inst_end or {}).get(stock_id, "2026-12-02")), "stock_id": stock_id,
+                "market": markets.get(stock_id, "TWSE"), "foreign_net": foreign, "trust_net": trust, "dealer_net": 0.0, "total_net": total,
             }))
         if frames:
             store.upsert("institutional", pd.concat(frames, ignore_index=True))
         frames = []
         for stock_id, rows in (margin or {}).items():
             frames.append(pd.DataFrame({
-                "date": _dates(len(rows)), "stock_id": stock_id, "market": markets.get(stock_id, "TWSE"),
-                "margin_prev": [float(p) for p, _ in rows], "margin_balance": [float(b) for _, b in rows],
+                "date": _dates(len(rows), (margin_end or {}).get(stock_id, "2026-12-02")), "stock_id": stock_id,
+                "market": markets.get(stock_id, "TWSE"), "margin_prev": [float(p) for p, _ in rows], "margin_balance": [float(b) for _, b in rows],
                 "margin_limit": 1_000_000.0,
             }))
         if frames:
@@ -381,6 +383,29 @@ def test_margin_no_data_without_margin_rows(make_ctx):
     ctx = make_ctx(margin={"A": [(1000, 1000)]}, markets={"N": "TWSE"})
     verdict = _verdict(MarginNotSurgingScreener(ctx.params), ctx, "N")
     assert verdict.status == NO_DATA and verdict.info["margin_info"] == "資料不足"
+
+
+def test_margin_no_data_when_latest_row_is_stale(make_ctx):
+    # 最新一列（11-20）不在上市最新融資報表日（12-02）：MarketContext.margin 回空表 → 無資料
+    # （舊程式取全市場最新一天的報表，該股不在表中 → merge 後 NaN → 保留）
+    ctx = make_ctx(margin={"A": [(1000, 1000)], "S": [(1000, 2000)]}, margin_end={"S": "2026-11-20"})
+    verdict = _verdict(MarginNotSurgingScreener(ctx.params), ctx, "S")
+    assert verdict.status == NO_DATA and verdict.info["margin_info"] == "資料不足"
+    assert _verdict(MarginNotSurgingScreener(ctx.params), ctx, "A").status == PASS
+
+
+def test_institutional_window_is_report_dates_not_own_rows(make_ctx):
+    # 其他股票每天都有報表列；B 的列停在 11-26（之後 4 個報表日沒有列＝法人沒有交易）。
+    # 法人未賣超：最後 3 個報表日內沒有列 → 無資料（舊程式 6 個日曆天內也找不到 → 保留）；
+    # 若取 B 自己的最後 3 列，會拿到更早的大量賣超而淘汰。
+    ctx = make_ctx(institutional={"A": {"foreign": [10] * 25, "trust": [5] * 25},
+                                  "B": {"foreign": [100] * 15 + [-5000] * 3, "trust": [50] * 18}},
+                   inst_end={"B": "2026-11-26"})
+    verdict = _verdict(InstitutionalNotSellingScreener(ctx.params), ctx, "B")
+    assert verdict.status == NO_DATA and verdict.info["inst_today_info"] == "資料不足"
+    # 法人吸籌：最後 20 個報表日內 B 只有 16 列（11-05…11-26），照樣判斷（>= 5 天）：外資最後 3 列賣超 → 淘汰
+    assert len(ctx.institutional("B", days=20)) == 16
+    assert _verdict(QuietAccumulationScreener(ctx.params), ctx, "B").status == REJECT
 
 
 # ---------- MajorHolder（filters.py:1579-1712） ----------

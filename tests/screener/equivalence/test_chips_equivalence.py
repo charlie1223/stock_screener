@@ -11,16 +11,19 @@
 - 法人未賣超：一天資料都沒有 → src/data/fetcher.py:1726-1727 回 {} → filters.py:1857-1860、:1872 保留，比對用 "keep"。
 - 融資未暴增：不在融資表（上櫃、當天沒有列）→ merge 後 NaN → filters.py:1822 保留，比對用 "keep"。
 
-資料視窗的已知差異（與任務 15 的歷史視窗相同處理）：
-- 法人未賣超：舊程式從「現在」往回看 days×2 個日曆天、收集到 days 天就停（fetcher.py:1686-1705）；
-- 法人吸籌：舊程式查 days×2 個日曆天內的資料再取最後 days 天（institutional_tracker.py:72-73、:139）；
-- 大戶持股：舊程式查 60 個日曆天內第 15 級的資料再取最後 4 週（filters.py:1643-1644、:1669-1682）；
-- 融資：舊程式取「今天」往回 0–5 天第一個有上市資料的日子（fetcher.py:907-909），全市場同一天；
-新程式一律取 session 前該股最後幾列。法人資料當天沒有該股的列（例如當天法人沒有交易）時兩邊的視窗不同。
+資料視窗：新程式的法人資料取該股市場 session 前最後 N 個報表日內的列（MarketContext.institutional），
+融資取最新一列、但最新一列不在該市場最新融資報表日時視為無資料（MarketContext.margin）。與舊程式剩下的差異：
+- 法人未賣超：舊程式從「現在」往回看 days×2 個日曆天、收集到 days 天就停（fetcher.py:1686-1705），
+  多數平日等於最後 3 個報表日，有些日子多一天、長假後變少。樣本上 0 檔不同。
+- 法人吸籌：舊程式查 days×2（40）個日曆天內的資料再取最後 20 天（institutional_tracker.py:72-73、:139），
+  某些天沒有列的股票會比最後 20 個報表日再往前多取幾天。樣本上 36 檔不同（12%），去留都與舊程式相同。
+- 大戶持股：舊程式查 60 個日曆天內第 15 級的資料再取最後 4 週（filters.py:1643-1644、:1669-1682）；樣本上 0 檔。
+- 融資：舊程式取「今天」往回 0–5 天第一個有上市資料的日子（fetcher.py:907-909），全市場同一天；樣本上 0 檔。
+處理方式（與任務 15 的歷史視窗相同）：
 - 「視窗不同」的股票由測試在資料上算出（替身交給舊類別的日期 ≠ 新類別讀到的日期），不寫死任何代號。
 - 視窗不同以外的股票：新舊名單必須完全相同。
 - 視窗不同的股票：用舊程式拿到的那幾列，經新篩選器真正的判斷程式（decide）重算，結果必須與舊程式相同。
-- 視窗不同的股票不得超過候選股的 MAX_WINDOW_DIFFERS_SHARE。
+- 視窗不同的股票不得超過各類別的上限 MAX_WINDOW_DIFFERS_SHARE。
 """
 import shutil
 import sqlite3
@@ -43,9 +46,15 @@ PAIRS = [
     (legacy_filters.InstitutionalNotSellingScreener, chips.InstitutionalNotSellingScreener, "keep"),
     (legacy_filters.MarginNotSurgingScreener, chips.MarginNotSurgingScreener, "keep"),
 ]
-# 法人資料有不少股票某些天沒有列，法人兩個篩選器在樣本上視窗不同的股票約 6–8%（任務 16 回報），
-# 上限比任務 15 的 2% 寬；超過上限必須重新檢查，不能直接放寬。
-MAX_WINDOW_DIFFERS_SHARE = 0.10
+# 各類別的視窗不同上限（超過必須重新檢查，不能直接放寬）。樣本實測：大戶 0、法人未賣超 0、融資 0，
+# 上限沿用任務 15 的 2%。法人吸籌實測 36/300（12%）：舊程式查 40 個日曆天再取最後 20 天，
+# 對某些天沒有列的股票會比最後 20 個報表日多取幾天；這些股票以舊程式的列重算，去留都與舊程式相同。
+MAX_WINDOW_DIFFERS_SHARE = {
+    "MajorHolderScreener": 0.02,
+    "QuietAccumulationScreener": 0.13,
+    "InstitutionalNotSellingScreener": 0.02,
+    "MarginNotSurgingScreener": 0.02,
+}
 
 
 def _id(value):
@@ -192,17 +201,17 @@ def test_window_differs_stocks_match_legacy_when_given_legacy_rows(legacy_cls, n
 @pytest.mark.parametrize("legacy_cls, new_cls, on_no_data", PAIRS, ids=_id)
 def test_window_differs_set_stays_small(legacy_cls, new_cls, on_no_data, eq_candidates, eq_ctx, legacy_fetcher):
     differs = _window_differs(new_cls(eq_ctx.params), eq_candidates, eq_ctx, legacy_fetcher)
-    limit = int(len(eq_candidates) * MAX_WINDOW_DIFFERS_SHARE)
+    limit = int(len(eq_candidates) * MAX_WINDOW_DIFFERS_SHARE[new_cls.__name__])
     assert len(differs) <= limit, (
         f"資料視窗不同的股票有 {len(differs)} 檔（上限 {limit}）：{sorted(differs)}。"
         "樣本或視窗邏輯改變了，必須重新檢查這些差異，不能直接放寬上限。"
     )
 
 
-@pytest.mark.parametrize("new_cls", [chips.QuietAccumulationScreener, chips.InstitutionalNotSellingScreener], ids=_id)
-def test_window_difference_check_is_exercised(new_cls, eq_candidates, eq_ctx, legacy_fetcher):
-    """重算測試不能只在空集合上「通過」：樣本中兩個法人篩選器都有視窗不同的股票。"""
-    assert _window_differs(new_cls(eq_ctx.params), eq_candidates, eq_ctx, legacy_fetcher), (
+def test_window_difference_check_is_exercised(eq_candidates, eq_ctx, legacy_fetcher):
+    """重算測試不能只在空集合上「通過」：樣本中法人吸籌有視窗不同的股票。"""
+    screener = chips.QuietAccumulationScreener(eq_ctx.params)
+    assert _window_differs(screener, eq_candidates, eq_ctx, legacy_fetcher), (
         "樣本中沒有任何資料視窗不同的股票，視窗差異的重算測試沒有鑑別力"
     )
 

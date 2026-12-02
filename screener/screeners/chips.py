@@ -140,8 +140,9 @@ class QuietAccumulationScreener(_RowsScreener):
     `src/institutional_tracker.py` 第 66–208 行（get_institutional_data、analyze_institutional_behavior）：
     - :1149 名稱「法人吸籌」；:1151-1152 門檻 accumulation_min_days、accumulation_max_stability。
     - :1178 以 days=20 呼叫（accumulation_history_days）。tracker :72-73 查 days×2 個日曆天，:139 取最後 20 天；
-      新程式取 session 前最後 20 列（`ctx.institutional`）。該股某些天沒有列時兩邊的視窗不同（已知差異，
-      等價測試以舊程式的資料列重算）。
+      新程式取該股市場 session 前最後 20 個法人報表日內的列（`ctx.institutional`，某天不在報表中＝法人沒有交易，
+      不補 0）。剩下的差異：舊程式先取 40 個日曆天再取該股最後 20 列，某些天沒有列的股票會比最後 20 個報表日
+      多往前取幾天（樣本上 36 檔，去留都相同；等價測試以舊程式的資料列重算）。
     - tracker :100-109 每天 buy − sell（股）依法人加總，:135-137 每天、每類法人各自 // 1000 成張（向下取整）。
       新程式資料庫存未取整的張（股數 ÷ 1000），這裡逐日還原股數後 // 1000（`_floor_lots`），再計算連買與累計。
     - tracker :162 少於 5 天（accumulation_min_history_days）→ {} → filters.py:1180-1185 **淘汰**
@@ -200,8 +201,11 @@ class InstitutionalNotSellingScreener(_RowsScreener):
     `src/data/fetcher.py` 第 1678–1751 行（_get_institutional_from_twse，等價測試替身依此供應）：
     - :1837 視窗 3 日（類別常數，搬到設定 inst_not_selling_window_days）；:1840-1841 門檻與名稱。
     - fetcher :1686-1705 從「現在」往回看 days×2 個日曆天，收集有該股資料的日子，滿 days 天就停；盤中當日尚無資料，
-      所以「當日」是前一個交易日。新程式取 session 前最後 3 列（`ctx.institutional` 只回 session 之前的資料）。
-      該股某些天沒有列時兩邊的視窗不同（已知差異，等價測試以舊程式的資料列重算）。
+      所以「當日」是前一個交易日。新程式取該股市場 session 前最後 3 個法人報表日內的列（`ctx.institutional`，
+      某天不在報表中＝法人沒有交易，不補 0；視窗內沒有列 → 無資料）。剩下的差異：舊程式的 6 個日曆天
+      在多數平日等於最後 3 個報表日，有些日子會多涵蓋一個報表日（例如 session 在週五時，
+      6 個日曆天涵蓋週一到週四 4 個報表日，缺列的股票會取到週一），長假後則變少
+      （樣本上 0 檔不同；等價測試以舊程式的資料列重算）。
     - fetcher :1699-1702 每天、每類法人（外資、投信、自營商、合計）各自 // 1000（向下取整）；:1745-1749 加總取整後的值。
       合計取報表的三大法人合計（total_net），不是三類相加。新程式逐日還原股數後 // 1000（`_floor_lots`）再加總。
     - fetcher :1726-1727 一天都沒有 → {} → filters.py:1857-1860 NaN、「資料不足」→ :1872 **保留**
@@ -250,7 +254,8 @@ class MarginNotSurgingScreener(_RowsScreener):
     - fetcher :907-909 從「現在」往回 0–5 個日曆天找第一個有資料的日子（全市場同一天），讀該日報表的
       「前日餘額」與「今日餘額」（:933-934，整數）。新程式取該股在 session 前最新一列的 margin_prev 與
       margin_balance（同一份報表的兩個欄位，不拿前一列的今日餘額）。樣本中兩邊用的是同一天（12-01）。
-      該股最新一列早於全市場最新一天、或超過 5 天沒有資料時，舊程式視為無資料保留，新程式仍判斷（已知差異）。
+      該股最新一列不在其市場最新融資報表日時，`ctx.margin` 回空表 → 無資料（舊程式該股不在當天報表 → 保留），
+      例如已失去融資資格的股票。剩下的差異：最新報表日超過 5 天前時舊程式全部保留，新程式仍以最新報表判斷。
     - fetcher :935-936、:944 增減 = 今日 − 前日；增幅 = 前日 > 0 時 (今日 − 前日) / 前日 × 100 否則 0.0，round 2 位。
       缺值當 0（等價測試替身同；舊報表空字串 parse_int 也是 0）。
     - 上市才有資料（TWT93U），上櫃股票 merge 不到 → :1822 NaN 保留。新程式依設定 margin_check_markets（["TWSE"]），

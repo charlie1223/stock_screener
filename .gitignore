@@ -26,6 +26,8 @@ logs/
 
 # Output data
 data/output/
+data/output_v2/
+data/store/
 
 # Distribution
 dist/

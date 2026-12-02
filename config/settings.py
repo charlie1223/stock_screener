@@ -131,3 +131,9 @@ SCREENING_PARAMS = {
     "margin_surge_max_pct": 5.0,          # 今日融資增幅 % 上限，超過 = 散戶在衝，排除
     "margin_min_base_shares": 100,        # 前日融資餘額門檻 (張)，太小視為雜訊不判斷
 }
+
+# ============================================================
+# 新核心（screener/）使用的路徑
+# ============================================================
+DATA_STORE_PATH = PROJECT_ROOT / "data" / "store" / "market.db"
+DATA_OUTPUT_V2_DIR = PROJECT_ROOT / "data" / "output_v2"

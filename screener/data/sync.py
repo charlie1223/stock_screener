@@ -1,0 +1,148 @@
+"""補齊本機資料庫缺漏的資料。
+
+每次選股開始時呼叫一次。可以重複執行：已成功的日期不會重抓，
+失敗的日期下次自動重試，寫入時主鍵相同的列會被覆蓋。
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Callable, Iterator
+
+import pandas as pd
+
+from screener.data.providers import fundamentals, taifex, tdcc, tpex, twse
+from screener.data.providers.base import NoDataError, ProviderError
+from screener.data.store import Store
+
+logger = logging.getLogger(__name__)
+
+CALENDAR_DATASET = "twse_daily_bars"
+LATEST_MIN_AGE = timedelta(hours=20)
+RECHECK_CALENDAR_WEEKDAYS = 5   # 最近幾個平日的「無資料」每次重新確認
+RECHECK_DATASET_DAYS = 3        # 最近幾個交易日的「無資料」每次重新確認
+
+
+@dataclass(frozen=True)
+class Dataset:
+    name: str
+    table: str
+    fetch: Callable[[object, str], pd.DataFrame]
+    history_days: int = 60
+    kind: str = "daily"   # daily：每個交易日一份；latest：來源只給最新一份
+
+
+@dataclass
+class SyncReport:
+    trading_days: list[str] = field(default_factory=list)   # 由近到遠
+    fetched: dict[str, int] = field(default_factory=dict)   # 資料集 → 本次成功抓取的次數
+    errors: list[str] = field(default_factory=list)
+    missing_latest: list[str] = field(default_factory=list)  # 缺最近一個交易日（或最新一份）的資料集
+
+
+DATASETS: list[Dataset] = [
+    Dataset(CALENDAR_DATASET, "daily_bars", twse.fetch_daily_bars, history_days=300),
+    Dataset("tpex_daily_bars", "daily_bars", tpex.fetch_daily_bars, history_days=300),
+    Dataset("twse_institutional", "institutional", twse.fetch_institutional),
+    Dataset("tpex_institutional", "institutional", tpex.fetch_institutional),
+    Dataset("twse_margin", "margin", twse.fetch_margin),
+    Dataset("tpex_margin", "margin", tpex.fetch_margin),
+    Dataset("twse_foreign_holding", "foreign_holding", twse.fetch_foreign_holding),
+    Dataset("twse_valuation", "valuation", twse.fetch_valuation, history_days=5),
+    Dataset("tpex_valuation", "valuation", tpex.fetch_valuation, history_days=5),
+    Dataset("taifex_futures_oi", "market_daily", taifex.fetch_futures_oi, history_days=2),
+    Dataset("twse_foreign_spot", "market_daily", twse.fetch_foreign_spot, kind="latest"),
+    Dataset("tpex_foreign_holding", "foreign_holding", tpex.fetch_foreign_holding, kind="latest"),
+    Dataset("revenue", "revenue_monthly", fundamentals.fetch_revenue, kind="latest"),
+    Dataset("stock_info", "stock_info", fundamentals.fetch_stock_info, kind="latest"),
+    Dataset("tdcc_holders", "holders_weekly", tdcc.fetch_holders, kind="latest"),
+]
+
+
+def _weekdays_before(session_date: str, limit: int) -> Iterator[str]:
+    day = date.fromisoformat(session_date)
+    for _ in range(limit):
+        day -= timedelta(days=1)
+        if day.weekday() < 5:
+            yield day.isoformat()
+
+
+def _log_error(store: Store, dataset: Dataset, day: str, report: SyncReport, stamp: str, exc: Exception) -> str:
+    store.log_sync(dataset.name, day, "error", 0, stamp)
+    report.errors.append(f"{dataset.name} {day}：{exc}")
+    logger.warning("同步失敗 %s %s：%s", dataset.name, day, exc)
+    return "error"
+
+
+def _fetch_one(store: Store, client, dataset: Dataset, day: str, report: SyncReport, as_of: datetime) -> str:
+    stamp = as_of.isoformat(timespec="seconds")
+    try:
+        frame = dataset.fetch(client, day)
+    except NoDataError:
+        store.log_sync(dataset.name, day, "no_data", 0, stamp)
+        return "no_data"
+    except ProviderError as exc:
+        return _log_error(store, dataset, day, report, stamp, exc)
+    try:
+        rows = store.upsert(dataset.table, frame)
+    except ValueError as exc:
+        # 來源交出資料表沒有的欄位或空主鍵：store 在寫入前就拒絕，視同來源錯誤
+        return _log_error(store, dataset, day, report, stamp, exc)
+    store.log_sync(dataset.name, day, "ok", rows, stamp)
+    report.fetched[dataset.name] = report.fetched.get(dataset.name, 0) + 1
+    return "ok"
+
+
+def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: int, report, as_of) -> list[str]:
+    status = store.sync_status(calendar.name)
+    trading_days: list[str] = []
+    for position, day in enumerate(_weekdays_before(session_date, need * 2 + 40)):
+        state = status.get(day)
+        recheck = state == "no_data" and position < RECHECK_CALENDAR_WEEKDAYS
+        if state is None or state == "error" or recheck:
+            state = _fetch_one(store, client, calendar, day, report, as_of)
+        if state == "ok":
+            trading_days.append(day)
+            if len(trading_days) >= need:
+                break
+    return trading_days
+
+
+def _sync_daily(store, client, dataset: Dataset, days: list[str], report, as_of) -> None:
+    status = store.sync_status(dataset.name)
+    for position, day in enumerate(days):
+        state = status.get(day)
+        if state == "ok":
+            continue
+        if state == "no_data" and position >= RECHECK_DATASET_DAYS:
+            continue
+        status[day] = _fetch_one(store, client, dataset, day, report, as_of)
+    if days and status.get(days[0]) != "ok":
+        report.missing_latest.append(dataset.name)
+
+
+def _sync_latest(store, client, dataset: Dataset, session_date: str, report, as_of) -> None:
+    last = store.last_ok_fetch(dataset.name)
+    if last is not None and as_of - datetime.fromisoformat(last) < LATEST_MIN_AGE:
+        return
+    if _fetch_one(store, client, dataset, session_date, report, as_of) != "ok":
+        report.missing_latest.append(dataset.name)
+
+
+def sync(store: Store, client, session_date: str, as_of: datetime, datasets: list[Dataset] = DATASETS) -> SyncReport:
+    """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓。"""
+    report = SyncReport()
+    calendar = next(d for d in datasets if d.name == CALENDAR_DATASET)
+    need = max(d.history_days for d in datasets if d.kind == "daily")
+    report.trading_days = _sync_calendar(store, client, calendar, session_date, need, report, as_of)
+    if not report.trading_days:
+        report.missing_latest.append(CALENDAR_DATASET)
+    for dataset in datasets:
+        if dataset.name == CALENDAR_DATASET:
+            continue
+        if dataset.kind == "daily":
+            _sync_daily(store, client, dataset, report.trading_days[: dataset.history_days], report, as_of)
+        else:
+            _sync_latest(store, client, dataset, session_date, report, as_of)
+    return report

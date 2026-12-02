@@ -1,0 +1,167 @@
+from datetime import datetime
+
+import pandas as pd
+import pytest
+
+from screener.data.providers.base import NoDataError, ProviderError
+from screener.data.store import Store
+from screener.data.sync import CALENDAR_DATASET, Dataset, sync
+
+AS_OF = datetime(2026, 12, 3, 13, 5)
+SESSION = "2026-12-03"          # 星期四
+HOLIDAY = "2026-11-30"          # 假設這個星期一休市
+
+
+class Recorder:
+    """可設定哪些日期無資料、哪些日期出錯的假來源。"""
+
+    def __init__(self, table, no_data=(), errors=()):
+        self.table, self.no_data, self.errors = table, set(no_data), set(errors)
+        self.calls = []
+
+    def __call__(self, client, date):
+        self.calls.append(date)
+        if date in self.errors:
+            raise ProviderError(f"{date} 連線失敗")
+        if date in self.no_data:
+            raise NoDataError(f"{date} 沒有資料")
+        if self.table == "daily_bars":
+            return pd.DataFrame({"date": [date], "stock_id": ["2330"], "market": ["TWSE"], "close": [1.0]})
+        if self.table == "institutional":
+            return pd.DataFrame({"date": [date], "stock_id": ["2330"], "market": ["TWSE"], "foreign_net": [1.0]})
+        return pd.DataFrame({"stock_id": ["2330"], "name": ["台積電"], "market": ["TWSE"], "updated_at": [date]})
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(tmp_path / "m.db")
+    yield s
+    s.close()
+
+
+def _datasets(bars, inst, info=None, bars_days=4, inst_days=2):
+    items = [
+        Dataset(CALENDAR_DATASET, "daily_bars", bars, history_days=bars_days),
+        Dataset("twse_institutional", "institutional", inst, history_days=inst_days),
+    ]
+    if info is not None:
+        items.append(Dataset("stock_info", "stock_info", info, kind="latest"))
+    return items
+
+
+def test_backfills_trading_days_skipping_weekends_and_holidays(store):
+    bars = Recorder("daily_bars", no_data=[HOLIDAY])
+    inst = Recorder("institutional")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    # 往回：12/02(三) 12/01(二) 11/30(一，休市) 11/27(五) 11/26(四)；週末不查
+    assert report.trading_days == ["2026-12-02", "2026-12-01", "2026-11-27", "2026-11-26"]
+    assert bars.calls == ["2026-12-02", "2026-12-01", "2026-11-30", "2026-11-27", "2026-11-26"]
+    assert inst.calls == ["2026-12-02", "2026-12-01"]          # history_days=2，只補最近兩個交易日
+    assert store.dates("daily_bars") == ["2026-11-26", "2026-11-27", "2026-12-01", "2026-12-02"]
+    assert report.fetched == {CALENDAR_DATASET: 4, "twse_institutional": 2}
+    assert report.errors == [] and report.missing_latest == []
+
+
+def test_never_fetches_session_date_itself(store):
+    bars = Recorder("daily_bars")
+    sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert SESSION not in bars.calls
+
+
+def test_second_run_fetches_nothing_new(store):
+    bars, inst = Recorder("daily_bars", no_data=[HOLIDAY]), Recorder("institutional")
+    sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    bars.calls.clear()
+    inst.calls.clear()
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    # 最近 5 個平日內的「無資料」會重新確認一次，避免把暫時查不到的交易日永久當成假日
+    assert bars.calls == [HOLIDAY]
+    assert inst.calls == []
+    assert report.fetched == {}
+
+
+def test_error_on_one_dataset_does_not_stop_others_and_is_retried(store):
+    bars = Recorder("daily_bars")
+    inst = Recorder("institutional", errors=["2026-12-02"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    assert store.dates("daily_bars")                     # 日K 照常寫入
+    assert any("twse_institutional" in message and "2026-12-02" in message for message in report.errors)
+    assert report.missing_latest == ["twse_institutional"]
+    inst.errors.clear()
+    inst.calls.clear()
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    assert inst.calls == ["2026-12-02"]                  # 下次執行自動重試
+    assert report.missing_latest == []
+
+
+def test_calendar_error_day_is_retried_next_run(store):
+    bars = Recorder("daily_bars", errors=["2026-12-01"])
+    sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    bars.errors.clear()
+    bars.calls.clear()
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert "2026-12-01" in bars.calls
+    assert "2026-12-01" in report.trading_days
+
+
+def test_non_calendar_no_data_on_old_day_is_not_refetched(store):
+    bars = Recorder("daily_bars")
+    inst = Recorder("institutional", no_data=["2026-11-27"])
+    datasets = _datasets(bars, inst, bars_days=5, inst_days=5)
+    sync(store, None, SESSION, AS_OF, datasets)
+    inst.calls.clear()
+    sync(store, None, SESSION, AS_OF, datasets)
+    # 2026-11-27 是往回第 4 個交易日（索引 3），超出「最近 3 個交易日會重查」的範圍
+    assert "2026-11-27" not in inst.calls
+
+
+def test_latest_dataset_fetched_once_per_twenty_hours(store):
+    info = Recorder("stock_info")
+    datasets = _datasets(Recorder("daily_bars"), Recorder("institutional"), info)
+    sync(store, None, SESSION, AS_OF, datasets)
+    assert info.calls == [SESSION]
+    sync(store, None, SESSION, datetime(2026, 12, 3, 20, 0), datasets)
+    assert info.calls == [SESSION]                        # 相隔不到 20 小時
+    sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 5), datasets)
+    assert info.calls == [SESSION, "2026-12-04"]
+
+
+def test_latest_dataset_failure_is_reported_not_raised(store):
+    info = Recorder("stock_info", errors=[SESSION])
+    report = sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), Recorder("institutional"), info))
+    assert any("stock_info" in message for message in report.errors)
+    assert "stock_info" in report.missing_latest
+
+
+def test_gives_up_when_no_trading_day_can_be_found(store):
+    class AlwaysNoData:
+        def __call__(self, client, date):
+            raise NoDataError("沒有資料")
+
+    report = sync(store, None, SESSION, AS_OF, _datasets(AlwaysNoData(), Recorder("institutional")))
+    assert report.trading_days == []
+    assert CALENDAR_DATASET in report.missing_latest
+
+
+def test_store_rejection_is_logged_as_error_and_others_continue(store):
+    """來源交出資料表沒有的欄位或空主鍵時，store.upsert 丟 ValueError：
+    該資料集該日記為 error、不寫入任何資料，其他資料集照常同步。"""
+    bars = Recorder("daily_bars")
+
+    def bad_institutional(client, date):
+        if date == "2026-12-02":
+            return pd.DataFrame({"date": [date], "stock_id": ["2330"], "market": ["TWSE"], "bogus": [1.0]})
+        return pd.DataFrame({"date": [date], "stock_id": [None], "market": ["TWSE"], "foreign_net": [1.0]})
+
+    info = Recorder("stock_info")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, bad_institutional, info))
+    assert store.read("institutional").empty                   # 該資料集一筆都沒寫入
+    assert store.sync_status("twse_institutional") == {"2026-12-02": "error", "2026-12-01": "error"}
+    messages = [m for m in report.errors if "twse_institutional" in m]
+    assert len(messages) == 2
+    assert any("2026-12-02" in m and "bogus" in m for m in messages)       # 指名資料集、日期與原因
+    assert any("2026-12-01" in m and "空值" in m for m in messages)
+    assert report.missing_latest == ["twse_institutional"]
+    assert len(store.dates("daily_bars")) == 4                 # 其他資料集照常寫入
+    assert info.calls == [SESSION] and "stock_info" in report.fetched
+    assert "twse_institutional" not in report.fetched

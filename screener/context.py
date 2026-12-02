@@ -38,6 +38,7 @@ class MarketContext:
         self._history_end = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
         self._quotes_by_id = quotes.set_index("stock_id").to_dict("index") if not quotes.empty else {}
         self._groups: dict[str, dict[str, pd.DataFrame]] = {}
+        self._report_dates: dict[str, dict[str | None, list[str]]] = {}
 
     def _by_stock(self, table: str, date_column: str = "date") -> dict[str, pd.DataFrame]:
         """整張表讀一次，依股票分組後快取。"""
@@ -45,7 +46,21 @@ class MarketContext:
             end = self._history_end if date_column == "date" else None
             frame = self.store.read(table, end=end, date_column=date_column)
             self._groups[table] = {stock_id: group for stock_id, group in frame.groupby("stock_id", sort=False)}
+            if table in ("institutional", "margin"):
+                # 報表日期：各市場（None 為全表）在 session 前出現過的日期，由舊到新
+                dates = {market: sorted(group["date"].unique()) for market, group in frame.groupby("market")}
+                dates[None] = sorted(frame["date"].unique())
+                self._report_dates[table] = dates
         return self._groups[table]
+
+    def _market_report_dates(self, table: str, stock_id: str, group: pd.DataFrame) -> list[str]:
+        """該股所屬市場的報表日期。市場取 stock_info；查不到時取該股在這張表最新一列記錄的市場
+        （報表本身就分市場，比全表日期準確）；仍查不到才用全表日期。"""
+        dates = self._report_dates[table]
+        market = (self.stock_info(stock_id) or {}).get("market")
+        if market not in dates and "market" in group.columns and not group.empty:
+            market = group["market"].iloc[-1]
+        return dates.get(market, dates[None])
 
     def _tail(self, table: str, stock_id: str, rows: int, columns: list[str], date_column: str = "date") -> pd.DataFrame:
         group = self._by_stock(table, date_column).get(stock_id)
@@ -64,10 +79,27 @@ class MarketContext:
         return _as_float(pd.DataFrame(rows, columns=BAR_COLUMNS).tail(days).reset_index(drop=True), BAR_COLUMNS)
 
     def institutional(self, stock_id: str, days: int) -> pd.DataFrame:
-        return _as_float(self._tail("institutional", stock_id, days, INSTITUTIONAL_COLUMNS), INSTITUTIONAL_COLUMNS)
+        """該股落在其市場 session 前最後 days 個法人報表日的列（不補 0；視窗內沒有列 → 空表）。
+        視窗以報表日期而不是該股自己的列定義：全市場每日報表中沒有某股，代表當天法人沒有交易，
+        若取該股「最後 days 列」會回溯到更早、已過時的日子。"""
+        group = self._by_stock("institutional").get(stock_id)
+        if group is None or days <= 0:
+            return _as_float(pd.DataFrame(columns=INSTITUTIONAL_COLUMNS), INSTITUTIONAL_COLUMNS)
+        window = self._market_report_dates("institutional", stock_id, group)[-days:]
+        rows = group[group["date"].isin(window)][INSTITUTIONAL_COLUMNS].reset_index(drop=True)
+        return _as_float(rows, INSTITUTIONAL_COLUMNS)
 
     def margin(self, stock_id: str, days: int = 2) -> pd.DataFrame:
-        return _as_float(self._tail("margin", stock_id, days, MARGIN_COLUMNS), MARGIN_COLUMNS)
+        """該股最後 days 列融資資料；但該股最新一列不在其市場 session 前最新的融資報表日時回空表。
+        全市場融資報表中沒有某股，代表它當天不在報表內（例如已失去融資資格），舊的列不能當成現況。"""
+        group = self._by_stock("margin").get(stock_id)
+        if group is not None and not group.empty:
+            report_dates = self._market_report_dates("margin", stock_id, group)
+            if group["date"].max() != report_dates[-1]:
+                group = None
+        if group is None:
+            return _as_float(pd.DataFrame(columns=MARGIN_COLUMNS), MARGIN_COLUMNS)
+        return _as_float(group[MARGIN_COLUMNS].tail(days).reset_index(drop=True), MARGIN_COLUMNS)
 
     def holders(self, stock_id: str, weeks: int = 4) -> pd.DataFrame:
         group = self._by_stock("holders_weekly").get(stock_id)

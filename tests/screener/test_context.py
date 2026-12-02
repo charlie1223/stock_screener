@@ -185,3 +185,101 @@ def test_margin_numeric_columns_are_float(store):
     columns = ["margin_prev", "margin_balance", "margin_limit"]
     _assert_float(ctx.margin("2330"), columns)                     # margin_limit 整欄為空，讀出來是 object
     _assert_float(ctx.margin("9999"), columns)
+
+
+# ---- 法人與融資：視窗以「該市場的報表日期」定義（某股不在當天全市場報表中＝當天沒有活動或不具資格） ----
+
+def _inst_rows(stock_id, market, dates, value=1.0):
+    return [[d, stock_id, market, value, 0.0, 0.0, value] for d in dates]
+
+
+@pytest.fixture
+def report_ctx(tmp_path):
+    """上市報表日：11-24、11-25、11-26、11-27、12-01、12-02（11-28 至 11-30 連假，12-03 是 session 當日）；
+    上櫃另有 11-30（只有上櫃的報表日）。"""
+    store = Store(tmp_path / "r.db")
+    twse = ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-12-01", "2026-12-02"]
+    rows = (
+        _inst_rows("FULL", "TWSE", twse + ["2026-12-03"])
+        + _inst_rows("GAP", "TWSE", ["2026-11-25", "2026-11-27", "2026-12-02", "2026-12-03"])
+        + _inst_rows("OLD", "TWSE", ["2026-11-24"])
+        + _inst_rows("OTC", "TPEX", ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02"])
+        + _inst_rows("NOINFO", "TWSE", ["2026-11-27", "2026-12-01"])
+    )
+    store.upsert("institutional", pd.DataFrame(rows, columns=["date", "stock_id", "market", "foreign_net", "trust_net",
+                                                               "dealer_net", "total_net"]))
+    margin = [
+        ["2026-12-01", "FRESH", "TWSE"], ["2026-12-02", "FRESH", "TWSE"],
+        ["2026-10-15", "STALE", "TWSE"], ["2026-10-16", "STALE", "TWSE"],
+        ["2026-11-30", "OTC", "TPEX"], ["2026-12-01", "OTC", "TPEX"],      # 上櫃最新報表日是 12-01
+        ["2026-12-01", "OTCOLD", "TPEX"], ["2026-11-30", "OTCOLD", "TPEX"],
+        ["2026-11-27", "LAG", "TPEX"],
+        ["2026-12-03", "FRESH", "TWSE"],                                   # session 當日不算
+    ]
+    store.upsert("margin", pd.DataFrame(
+        [[d, s, m, 100.0, 110.0, 1000.0] for d, s, m in margin],
+        columns=["date", "stock_id", "market", "margin_prev", "margin_balance", "margin_limit"],
+    ))
+    info = [["FULL", "TWSE"], ["GAP", "TWSE"], ["OLD", "TWSE"], ["OTC", "TPEX"], ["FRESH", "TWSE"], ["STALE", "TWSE"],
+            ["OTCOLD", "TPEX"], ["LAG", "TPEX"]]
+    store.upsert("stock_info", pd.DataFrame(
+        [[s, f"股{s}", m, "測試業", 1e9, "2026-12-02"] for s, m in info],
+        columns=["stock_id", "name", "market", "industry", "shares_issued", "updated_at"],
+    ))
+    yield MarketContext(store, pd.DataFrame(columns=["stock_id"]), SESSION, AS_OF, params={})
+    store.close()
+
+
+def _dates(frame):
+    return list(frame["date"])
+
+
+def test_institutional_window_is_last_n_report_dates_of_the_market(report_ctx):
+    # 上市最後 3 個報表日：11-27、12-01、12-02；GAP 在 12-01 沒有列 → 只有兩列（不補 0）
+    assert _dates(report_ctx.institutional("GAP", days=3)) == ["2026-11-27", "2026-12-02"]
+    assert _dates(report_ctx.institutional("FULL", days=3)) == ["2026-11-27", "2026-12-01", "2026-12-02"]
+
+
+def test_institutional_stock_with_only_older_rows_is_empty(report_ctx):
+    frame = report_ctx.institutional("OLD", days=3)
+    assert frame.empty and list(frame.columns) == ["date", "foreign_net", "trust_net", "dealer_net", "total_net"]
+    assert _dates(report_ctx.institutional("OLD", days=6)) == ["2026-11-24"]
+    assert report_ctx.institutional("NONE", days=3).empty
+
+
+def test_institutional_window_is_per_market(report_ctx):
+    # 11-30 只是上櫃的報表日：上櫃股票的最後 3 個報表日含 11-30，上市股票的不含
+    assert _dates(report_ctx.institutional("OTC", days=3)) == ["2026-11-30", "2026-12-01", "2026-12-02"]
+    # 若用全表日期，上市的最後 3 天會是 11-30、12-01、12-02，GAP 只剩 12-02
+    assert _dates(report_ctx.institutional("GAP", days=3)) == ["2026-11-27", "2026-12-02"]
+
+
+def test_institutional_window_spans_gaps_in_report_dates(report_ctx):
+    # 11-27 之後連假三天沒有報表：最後 4 個上市報表日仍是 4 個真的報表日（11-26 起），不是 4 個日曆天
+    assert _dates(report_ctx.institutional("FULL", days=4)) == ["2026-11-26", "2026-11-27", "2026-12-01", "2026-12-02"]
+
+
+def test_institutional_excludes_session_date(report_ctx):
+    assert "2026-12-03" not in _dates(report_ctx.institutional("FULL", days=10))
+    assert _dates(report_ctx.institutional("FULL", days=10))[-1] == "2026-12-02"
+
+
+def test_institutional_market_unknown_in_stock_info_uses_market_of_own_rows(report_ctx):
+    # NOINFO 不在 stock_info：改用它在法人表中的 market（上市）→ 上市最後 2 個報表日 12-01、12-02
+    assert _dates(report_ctx.institutional("NOINFO", days=2)) == ["2026-12-01"]
+
+
+def test_margin_returns_rows_when_latest_row_is_on_latest_report_date(report_ctx):
+    assert _dates(report_ctx.margin("FRESH")) == ["2026-12-01", "2026-12-02"]
+    assert _dates(report_ctx.margin("FRESH", days=1)) == ["2026-12-02"]
+    # 上櫃最新報表日是 12-01（上市有 12-02 不影響上櫃）
+    assert _dates(report_ctx.margin("OTC")) == ["2026-11-30", "2026-12-01"]
+    assert _dates(report_ctx.margin("OTCOLD")) == ["2026-11-30", "2026-12-01"]
+
+
+def test_margin_stale_latest_row_gives_empty_frame(report_ctx):
+    # 最新一列不在該市場最新報表日（例如已失去融資資格）→ 空表
+    for stock_id in ("STALE", "LAG", "NONE"):
+        frame = report_ctx.margin(stock_id)
+        assert frame.empty and list(frame.columns) == ["date", "margin_prev", "margin_balance", "margin_limit"], stock_id
+        _assert_float(frame, ["margin_prev", "margin_balance", "margin_limit"])

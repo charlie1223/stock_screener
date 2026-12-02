@@ -1,0 +1,238 @@
+"""上市（TWSE）官方報表。所有民國年、千分位、股轉張的處理都在這裡。"""
+from __future__ import annotations
+
+import re
+
+import pandas as pd
+
+from screener.data.providers.base import FormatError, NoDataError, require_fields
+from screener.data.schema import (
+    INDEX_PROXIES, MARKET_TWSE, TABLES, clean_id, is_common_stock, iso_to_compact, roc_to_iso, to_float,
+)
+
+BASE = "https://www.twse.com.tw/rwd/zh"
+
+# MI_MARGN 融資與融券欄名重複，只能用位置取值；這裡記錄融資區段的預期位置（依 2026-12-02 樣本）
+MARGIN_POSITIONS = {"代號": 0, "前日餘額": 5, "今日餘額": 6, "次一營業日限額": 7}
+
+
+def _check_stat(payload: dict, source: str) -> None:
+    stat = str(payload.get("stat", ""))
+    if stat != "OK":
+        raise NoDataError(f"{source}：{stat or '回應沒有 stat 欄位'}")
+
+
+def _find_table(payload: dict, keyword: str, source: str) -> dict:
+    for table in payload.get("tables", []):
+        if keyword in str(table.get("title", "")):
+            return table
+    raise FormatError(f"{source} 找不到標題含「{keyword}」的表格")
+
+
+def _top_table(payload: dict, source: str) -> dict:
+    """資料在頂層 fields／data 的報表。"""
+    if "fields" not in payload or "data" not in payload:
+        raise FormatError(f"{source} 回應缺少頂層 fields 或 data")
+    return payload
+
+
+def _field_index(table: dict, expected: list[str], source: str) -> dict[str, int]:
+    fields = [str(f).strip() for f in table.get("fields") or []]
+    require_fields(fields, expected, source)
+    return {name: fields.index(name) for name in expected}
+
+
+def _keep(stock_id: str) -> bool:
+    return is_common_stock(stock_id) or stock_id == INDEX_PROXIES[MARKET_TWSE]
+
+
+def _lots(shares: float | None) -> float | None:
+    return None if shares is None else shares / 1000
+
+
+def _frame(records: list[dict], table: str) -> pd.DataFrame:
+    return pd.DataFrame(records, columns=list(TABLES[table]["columns"]))
+
+
+def _get(client, path: str, date: str, **params) -> dict:
+    return client.get_json(f"{BASE}{path}", {"date": iso_to_compact(date), **params, "response": "json"})
+
+
+# ---- 每日收盤行情 ----
+def parse_daily_bars(payload: dict, date: str) -> pd.DataFrame:
+    source = "TWSE MI_INDEX"
+    _check_stat(payload, source)
+    table = _find_table(payload, "每日收盤行情", source)
+    index = _field_index(table, ["證券代號", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價"], source)
+    records = []
+    for item in table.get("data", []):
+        stock_id = clean_id(item[index["證券代號"]])
+        if not _keep(stock_id):
+            continue
+        close = to_float(item[index["收盤價"]])
+        if close is None:  # 當日無成交（收盤價為佔位符號）
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
+                "open": to_float(item[index["開盤價"]]), "high": to_float(item[index["最高價"]]),
+                "low": to_float(item[index["最低價"]]), "close": close,
+                "volume": _lots(to_float(item[index["成交股數"]])),
+                "value": to_float(item[index["成交金額"]]),
+            }
+        )
+    return _frame(records, "daily_bars")
+
+
+def fetch_daily_bars(client, date: str) -> pd.DataFrame:
+    return parse_daily_bars(_get(client, "/afterTrading/MI_INDEX", date, type="ALLBUT0999"), date)
+
+
+# ---- 三大法人買賣超 ----
+# 欄位語義沿用舊程式 src/data/fetcher.py 的 T86 解析：
+# 外資＝外陸資買賣超（不含外資自營商）、投信＝投信買賣超、自營商＝自行買賣＋避險、合計＝三大法人買賣超
+T86_FIELDS = {
+    "foreign_net": "外陸資買賣超股數(不含外資自營商)",
+    "trust_net": "投信買賣超股數",
+    "dealer_self": "自營商買賣超股數(自行買賣)",
+    "dealer_hedge": "自營商買賣超股數(避險)",
+    "total_net": "三大法人買賣超股數",
+}
+
+
+def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
+    source = "TWSE T86"
+    _check_stat(payload, source)
+    table = _top_table(payload, source)
+    index = _field_index(table, ["證券代號", *T86_FIELDS.values()], source)
+    records = []
+    for item in table["data"]:
+        stock_id = clean_id(item[index["證券代號"]])
+        if not _keep(stock_id):
+            continue
+        value = {key: to_float(item[index[name]]) for key, name in T86_FIELDS.items()}
+        dealer = (
+            None if value["dealer_self"] is None or value["dealer_hedge"] is None
+            else value["dealer_self"] + value["dealer_hedge"]
+        )
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
+                "foreign_net": _lots(value["foreign_net"]), "trust_net": _lots(value["trust_net"]),
+                "dealer_net": _lots(dealer), "total_net": _lots(value["total_net"]),
+            }
+        )
+    return _frame(records, "institutional")
+
+
+def fetch_institutional(client, date: str) -> pd.DataFrame:
+    return parse_institutional(_get(client, "/fund/T86", date, selectType="ALLBUT0999"), date)
+
+
+# ---- 融資融券 ----
+def parse_margin(payload: dict, date: str) -> pd.DataFrame:
+    source = "TWSE MI_MARGN"
+    _check_stat(payload, source)
+    table = _find_table(payload, "融資融券彙總", source)
+    fields = [str(f).strip() for f in table.get("fields") or []]
+    for name, position in MARGIN_POSITIONS.items():
+        actual = fields[position] if position < len(fields) else None
+        if actual != name:
+            raise FormatError(f"{source} 第 {position} 欄應為「{name}」，實際為「{actual}」")
+    records = []
+    for item in table.get("data", []):
+        stock_id = clean_id(item[MARGIN_POSITIONS["代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
+                "margin_prev": to_float(item[MARGIN_POSITIONS["前日餘額"]]),
+                "margin_balance": to_float(item[MARGIN_POSITIONS["今日餘額"]]),
+                "margin_limit": to_float(item[MARGIN_POSITIONS["次一營業日限額"]]),
+            }
+        )
+    return _frame(records, "margin")
+
+
+def fetch_margin(client, date: str) -> pd.DataFrame:
+    return parse_margin(_get(client, "/marginTrading/MI_MARGN", date, selectType="STOCK"), date)
+
+
+# ---- 外資持股比率 ----
+def parse_foreign_holding(payload: dict, date: str) -> pd.DataFrame:
+    source = "TWSE MI_QFIIS"
+    _check_stat(payload, source)
+    table = _top_table(payload, source)
+    index = _field_index(table, ["證券代號", "全體外資及陸資持股比率"], source)
+    records = []
+    for item in table["data"]:
+        stock_id = clean_id(item[index["證券代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
+                "foreign_pct": to_float(item[index["全體外資及陸資持股比率"]]),
+            }
+        )
+    return _frame(records, "foreign_holding")
+
+
+def fetch_foreign_holding(client, date: str) -> pd.DataFrame:
+    return parse_foreign_holding(_get(client, "/fund/MI_QFIIS", date, selectType="ALLBUT0999"), date)
+
+
+# ---- 本益比 ----
+def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
+    source = "TWSE BWIBBU_d"
+    _check_stat(payload, source)
+    table = _top_table(payload, source)
+    index = _field_index(table, ["證券代號", "本益比", "收盤價"], source)
+    records = []
+    for item in table["data"]:
+        stock_id = clean_id(item[index["證券代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
+                "pe": to_float(item[index["本益比"]]),  # 虧損股為佔位符號 → None，列保留
+                "close": to_float(item[index["收盤價"]]),
+            }
+        )
+    return _frame(records, "valuation")
+
+
+def fetch_valuation(client, date: str) -> pd.DataFrame:
+    return parse_valuation(_get(client, "/afterTrading/BWIBBU_d", date, selectType="ALL"), date)
+
+
+# ---- 外資現貨買賣超（全市場） ----
+def _bfi_date(raw, source: str) -> str:
+    text = str(raw or "").strip()
+    if re.fullmatch(r"\d{8}", text):
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    try:
+        return roc_to_iso(text)
+    except ValueError as exc:
+        raise FormatError(f"{source} 無法取得資料日期：{raw!r}") from exc
+
+
+def parse_foreign_spot(payload: dict) -> pd.DataFrame:
+    source = "TWSE BFI82U"
+    _check_stat(payload, source)
+    table = _top_table(payload, source)
+    index = _field_index(table, ["單位名稱", "買賣差額"], source)
+    date = _bfi_date(payload.get("date"), source)
+    # 外資列名稱為「外資及陸資(不含外資自營商)」，本身含「自營」二字，只能用「外資及陸資」比對
+    for item in table["data"]:
+        if "外資及陸資" in str(item[index["單位名稱"]]):
+            net = to_float(item[index["買賣差額"]])
+            return _frame([{"date": date, "foreign_spot_net": net}], "market_daily")
+    raise FormatError(f"{source} 找不到單位名稱含「外資及陸資」的列")
+
+
+def fetch_foreign_spot(client, date: str) -> pd.DataFrame:
+    """BFI82U 不帶日期參數，回傳最近交易日；date 參數不使用，資料日期以回應為準。"""
+    return parse_foreign_spot(client.get_json(f"{BASE}/fund/BFI82U", {"response": "json"}))

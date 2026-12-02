@@ -74,12 +74,29 @@ def test_sample_reaches_back_far_enough_for_the_longest_legacy_window(legacy_fet
     assert sum(length == 70 for length in lengths) >= len(lengths) * 0.8
 
 
+# 只用即時報價候選表、不向資料源要資料的舊篩選器（建構子不收 data_fetcher，screen 只讀 change_pct：filters.py:13-26）
+USES_ONLY_CANDIDATES = {legacy_filters.PriceChangeScreener}
+
+
 @pytest.mark.parametrize("legacy_cls", LEGACY_CLASSES, ids=lambda cls: cls.__name__)
 def test_every_legacy_screener_runs_offline_on_sample(legacy_cls, eq_candidates, legacy_fetcher, eq_ctx, monkeypatch):
     forbid_network(monkeypatch)
+    calls_before = len(legacy_fetcher.calls)
     passed = run_legacy(legacy_cls, eq_candidates, legacy_fetcher, eq_ctx.as_of, monkeypatch)
     assert isinstance(passed, set)
     assert passed <= set(eq_candidates["stock_id"])
+    # 舊程式多處以 except Exception 吞例外後「保留」：確認它真的向替身要過資料，而不是一路走例外分支
+    requested = len(legacy_fetcher.calls) - calls_before
+    if legacy_cls in USES_ONLY_CANDIDATES:
+        assert requested == 0
+    else:
+        assert requested > 0, f"{legacy_cls.__name__} 沒有向替身要任何資料"
+
+
+def test_eq_ctx_reads_a_copy_not_the_committed_database(eq_ctx, eq_meta):
+    """Store 開啟時會執行 CREATE TABLE IF NOT EXISTS；資料表增加後會改寫已提交的資料庫，所以必須開複本。"""
+    assert eq_ctx.store.path.resolve() != (eq_meta["path"] / "market.db").resolve()
+    assert eq_ctx.store.path.read_bytes() == (eq_meta["path"] / "market.db").read_bytes()
 
 
 # ---------- 替身的回傳格式（以小型人工資料庫逐項驗證） ----------

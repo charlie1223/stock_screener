@@ -1,4 +1,6 @@
+import hashlib
 import json
+import shutil
 from datetime import datetime
 
 import pandas as pd
@@ -9,6 +11,12 @@ from screener.context import MarketContext
 from screener.data.store import Store
 from tests.screener.equivalence.legacy import FakeDataFetcher
 
+FIXTURE_FILES = ("market.db", "quotes.csv", "meta.json")
+
+
+def _digests(path):
+    return {name: hashlib.sha256((path / name).read_bytes()).hexdigest() for name in FIXTURE_FILES}
+
 
 @pytest.fixture(scope="session")
 def eq_meta(pytestconfig):
@@ -18,9 +26,20 @@ def eq_meta(pytestconfig):
     return meta
 
 
+@pytest.fixture(scope="session", autouse=True)
+def eq_fixture_files_unchanged(eq_meta):
+    """等價測試不得改動已提交的樣本檔：session 開始時記下雜湊，所有測試結束後比對。"""
+    before = _digests(eq_meta["path"])
+    yield
+    assert _digests(eq_meta["path"]) == before, "等價測試改動了 tests/fixtures/equivalence/ 的樣本檔"
+
+
 @pytest.fixture(scope="session")
-def eq_ctx(eq_meta):
-    store = Store(eq_meta["path"] / "market.db")
+def eq_ctx(eq_meta, tmp_path_factory):
+    # Store 開啟時會執行 CREATE TABLE IF NOT EXISTS；開暫存複本，已提交的資料庫永遠不被寫入
+    copy = tmp_path_factory.mktemp("equivalence") / "market.db"
+    shutil.copyfile(eq_meta["path"] / "market.db", copy)
+    store = Store(copy)
     quotes = pd.read_csv(eq_meta["path"] / "quotes.csv", dtype={"stock_id": str})
     ctx = MarketContext(store, quotes, eq_meta["session_date"], datetime.fromisoformat(eq_meta["as_of"]), SCREENING_PARAMS)
     yield ctx

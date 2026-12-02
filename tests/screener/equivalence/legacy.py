@@ -1,7 +1,13 @@
 """舊程式（src/）的測試替身與執行器，供新舊篩選器等價測試使用。
 
-原則：替身交給舊程式的資料，格式、單位、日期範圍都要和生產環境中舊程式實際收到的一樣，
+原則：替身交給舊程式的資料，格式、單位、日期範圍都和生產環境中舊程式實際收到的一樣，
 只把來源換成等價測試資料庫（經 MarketContext 讀取）。每個方法的 docstring 註明對應的舊程式位置。
+
+例外（依「方法約定」而非生產實況供應，各自在方法 docstring 中說明生產實況與差異）：
+- get_market_cap_data（市值）：生產環境取不到市值，改走成交額估算。
+- get_institutional_investors（法人買賣超）：生產環境的 FinMind 路徑恆為 0、官方路徑失敗回 {}。
+- get_margin_trading（融資）：生產環境讀的是 TWT93U 的融券餘額（股），替身給融資餘額（張）。
+這三項讓等價測試比對的是篩選邏輯；生產環境的差異是已知差異，待使用者確認。
 
 舊程式取資料有兩條路：
 1. DataFetcher 的方法（get_historical_data 等）→ 由 FakeDataFetcher 的同名方法回答。
@@ -144,7 +150,7 @@ class FakeDataFetcher:
 
     @_recorded
     def get_market_cap_data(self) -> pd.DataFrame:
-        """對應 src/data/fetcher.py:718-746（FinMind 路徑 :724-741）。
+        """對應 src/data/fetcher.py:718-746（FinMind 路徑 :724-741）。**依方法約定供應，不是生產實況**（見下）。
 
         回傳 [stock_id, market_cap]，market_cap 單位億元（:740 market_value ÷ 1e8），每檔一列。
         替身的市值＝發行股數（stock_info.shares_issued）× 即時報價現價 ÷ 1e8，與新程式（任務 13）同一個定義，
@@ -179,16 +185,24 @@ class FakeDataFetcher:
 
     @_recorded
     def get_margin_trading(self) -> pd.DataFrame:
-        """對應 src/data/fetcher.py:890-958（TWSE TWT93U，只有上市）。
+        """對應 src/data/fetcher.py:890-958。**依方法約定供應，不是生產實況。**
 
+        生產實況：舊方法讀 TWSE TWT93U「信用額度總量管制餘額表」（2026-12-03 兩次實測：groups 為
+        股票／融券／借券賣出），:933-934 取的 row[2]、row[6] 是**融券**前日／今日餘額，單位**股**；
+        所以生產環境的舊篩選器拿 margin_min_base_shares（設定寫「張」）去比融券股數，判斷的是融券增幅。
+        替身刻意照方法 docstring 的約定（:891-902，融資餘額、張）供應：資料取自資料庫 margin 表
+        （證交所 MI_MARGN 的融資「前日餘額」「今日餘額」，張），讓等價測試比對篩選邏輯。
+        新系統依設計文件使用融資；與生產環境的這項差異是已知差異，待使用者確認。
+
+        以下格式與流程照舊方法：
+        - 只取上市（TWT93U 是證交所報表）。
         - 從「今天」往回試 0–5 個日曆天（:908-909），取第一個有資料的日子。盤中當日報表尚未公布，
           所以實際取到 session_date 之前最近一個有資料的交易日。
         - 回傳 [stock_id, stock_name, margin_prev, margin_today, margin_change, margin_change_pct]（:938-945）；
           餘額為 int（parse_int，:926-934），margin_change = 今日 − 前日，
           margin_change_pct = 前日 > 0 時 (今日−前日)/前日×100 否則 0.0，round 2 位（:936、:944）。
-        - 只含上市（TWT93U 是證交所報表）；上櫃股票不在表中，舊篩選器 merge 後視為無資料保留。
+        - 上櫃股票不在表中，舊篩選器 merge 後視為無資料保留。
         - 一次抓完後快取（:904-905、:949）；完全抓不到回空 DataFrame（:957）。
-        替身的資料取自資料庫 margin 表（證交所 MI_MARGN 融資「前日餘額」「今日餘額」）。
         """
         self.calls.append("get_margin_trading()")
         if self._margin_cache is not None:
@@ -221,6 +235,7 @@ class FakeDataFetcher:
     @_recorded
     def get_institutional_investors(self, stock_id: str, days: int = 5) -> dict:
         """對應 src/data/fetcher.py:1079-1102 的回傳約定（單位張），計算方式照官方報表路徑 :1678-1751。
+        **依方法約定供應，不是生產實況**（見最後一段）。
 
         - 從「今天」往回看 days×2 個日曆天（:1687-1688），收集有該股資料的日子，滿 days 天就停（:1704-1705）。
         - 每天各類法人淨額 = 股數 // 1000（向下取整，:1699-1702），today 為最近一天（:1738-1742），
@@ -364,6 +379,10 @@ class FakeDataFetcher:
         if group is None:
             return []
         records = []
+        # ⚠️ 未驗證：真實 FinMind 在某法人當日沒有交易時，是回一列 buy=sell=0，還是不回那一列。
+        # 替身每天都給兩種法人各一列（沒交易就是 0）。若 FinMind 不回，樞紐後該格是 NaN 而不是 0
+        # （src/institutional_tracker.py:104-109），連續買超計數相同（NaN > 0 與 0 > 0 都是 False），
+        # 但 :189-208 的 sum／mean／std 會跳過 NaN，穩定度與平均可能和替身給的結果不同。
         for day, foreign, trust in zip(group["date"], group["foreign_net"], group["trust_net"]):
             for name, lots in (("Foreign_Investor", foreign), ("Investment_Trust", trust)):
                 shares = 0 if pd.isna(lots) else _shares(lots)

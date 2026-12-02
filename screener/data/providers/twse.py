@@ -1,6 +1,7 @@
 """上市（TWSE）官方報表。所有民國年、千分位、股轉張的處理都在這裡。"""
 from __future__ import annotations
 
+import datetime
 import re
 
 import pandas as pd
@@ -20,6 +21,20 @@ def _check_stat(payload: dict, source: str) -> None:
     stat = str(payload.get("stat", ""))
     if stat != "OK":
         raise NoDataError(f"{source}：{stat or '回應沒有 stat 欄位'}")
+
+
+def _check_date(payload: dict, date: str, source: str) -> None:
+    """回應頂層 date（西元 8 碼）與請求日期不符時丟 NoDataError，避免把別日資料存成請求日。"""
+    raw = payload.get("date")
+    text = str(raw or "").strip()
+    try:
+        if not re.fullmatch(r"\d{8}", text):
+            raise ValueError(text)
+        actual = datetime.date(int(text[:4]), int(text[4:6]), int(text[6:])).isoformat()
+    except ValueError as exc:
+        raise FormatError(f"{source} 無法辨識回應日期 date：{raw!r}") from exc
+    if actual != date:
+        raise NoDataError(f"{source}：請求日期 {date}，回應日期為 {actual}，視為請求日無資料")
 
 
 def _find_table(payload: dict, keyword: str, source: str) -> dict:
@@ -79,6 +94,7 @@ def _get(client, path: str, date: str, **params) -> dict:
 def parse_daily_bars(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE MI_INDEX"
     _check_stat(payload, source)
+    _check_date(payload, date, source)
     table = _find_table(payload, "每日收盤行情", source)
     index = _field_index(table, ["證券代號", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價"], source)
     records = []
@@ -120,6 +136,7 @@ T86_FIELDS = {
 def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE T86"
     _check_stat(payload, source)
+    _check_date(payload, date, source)
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", *T86_FIELDS.values()], source)
     records = []
@@ -150,6 +167,7 @@ def fetch_institutional(client, date: str) -> pd.DataFrame:
 def parse_margin(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE MI_MARGN"
     _check_stat(payload, source)
+    _check_date(payload, date, source)
     table = _find_table(payload, "融資融券彙總", source)
     fields = [str(f).strip() for f in table.get("fields") or []]
     for name, position in MARGIN_POSITIONS.items():
@@ -180,6 +198,7 @@ def fetch_margin(client, date: str) -> pd.DataFrame:
 def parse_foreign_holding(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE MI_QFIIS"
     _check_stat(payload, source)
+    _check_date(payload, date, source)
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", "全體外資及陸資持股比率"], source)
     records = []
@@ -204,6 +223,7 @@ def fetch_foreign_holding(client, date: str) -> pd.DataFrame:
 def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE BWIBBU_d"
     _check_stat(payload, source)
+    _check_date(payload, date, source)
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", "本益比", "收盤價"], source)
     records = []

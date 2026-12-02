@@ -347,3 +347,34 @@ def test_fetch_foreign_holding_sends_no_date_and_uses_response_date(load):
     assert url == "https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii"
     assert not params
     assert (df["date"] == QFII_DATE_ISO).all()
+
+
+# ---- 回應日期檢查（tables[0].date 為民國；樣本皆為 "115/12/02"） ----
+@pytest.mark.parametrize("name,parse", TABLE_PARSERS)
+def test_response_date_differs_from_requested_raises_no_data(load, name, parse):
+    with pytest.raises(NoDataError, match=r"2026-12-01.*2026-12-02"):
+        parse(load(name), "2026-12-01")
+
+
+@pytest.mark.parametrize("name,parse", TABLE_PARSERS)
+@pytest.mark.parametrize("bad", ["115/13/02", "不是日期", None])
+def test_unparseable_response_date_raises_format_error(load, name, parse, bad):
+    payload = load(name)
+    payload["tables"][0]["date"] = bad
+    with pytest.raises(FormatError, match="TPEx"):
+        parse(payload, DATE)
+
+
+def test_fetch_rejects_response_for_other_date(load):
+    client = FakeClient(load("otc"))
+    with pytest.raises(NoDataError, match="2026-12-02"):
+        tpex.fetch_daily_bars(client, "2026-12-03")
+
+
+# ---- 外資持股：每一筆都檢查必要欄位 ----
+@pytest.mark.parametrize("key", ["PercentageOfSharesOC/FMIHeld", "SecuritiesCompanyCode"])
+def test_foreign_holding_non_first_item_missing_key_raises_format_error(load, key):
+    payload = load("qfii")
+    del payload[2][key]
+    with pytest.raises(FormatError, match=rf"tpex_3insti_qfii 第 2 筆缺少欄位：{key}"):
+        tpex.parse_foreign_holding(payload)

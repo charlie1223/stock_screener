@@ -322,3 +322,25 @@ def test_fetch_foreign_spot_sends_no_date(load):
     assert url == "https://www.twse.com.tw/rwd/zh/fund/BFI82U"
     assert params == {"response": "json"}
     assert df.iloc[0]["date"] == BFI_DATE_ISO
+
+
+# ---- 回應日期檢查（頂層 date 為西元 8 碼；樣本皆為 "20261202"） ----
+@pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS)
+def test_response_date_differs_from_requested_raises_no_data(load, name, parse):
+    with pytest.raises(NoDataError, match=r"2026-12-01.*2026-12-02"):
+        parse(load(name), "2026-12-01")
+
+
+@pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS)
+@pytest.mark.parametrize("bad", ["20261302", "115/12/02", None])
+def test_unparseable_response_date_raises_format_error(load, name, parse, bad):
+    payload = load(name)
+    payload["date"] = bad
+    with pytest.raises(FormatError, match="TWSE"):
+        parse(payload, DATE)
+
+
+def test_fetch_rejects_response_for_other_date(load):
+    client = FakeClient(load("mi_index"))
+    with pytest.raises(NoDataError, match="2026-12-02"):
+        twse.fetch_daily_bars(client, "2026-12-03")

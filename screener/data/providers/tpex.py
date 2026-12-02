@@ -26,8 +26,9 @@ INSTI_POSITIONS = {
 }
 
 
-def _first_table(payload, source: str) -> dict:
-    """取 tables[0]：沒有 tables 丟 FormatError；資料列為空（假日、尚未發布）丟 NoDataError。"""
+def _first_table(payload, date: str, source: str) -> dict:
+    """取 tables[0]：沒有 tables 丟 FormatError；資料列為空（假日、尚未發布）丟 NoDataError；
+    回應日期（tables[0].date，民國）與請求日期不符時丟 NoDataError，避免把別日資料存成請求日。"""
     tables = payload.get("tables") if isinstance(payload, dict) else None
     if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
         raise FormatError(f"{source} 回應缺少 tables")
@@ -36,7 +37,18 @@ def _first_table(payload, source: str) -> dict:
         raise FormatError(f"{source} tables[0] 缺少 fields 或 data")
     if not table["data"] or table.get("totalCount") == 0:
         raise NoDataError(f"{source}：tables[0] 沒有資料列（{table.get('date') or payload.get('date')}）")
+    _check_date(table, date, source)
     return table
+
+
+def _check_date(table: dict, date: str, source: str) -> None:
+    raw = table.get("date")
+    try:
+        actual = roc_to_iso(raw)
+    except ValueError as exc:
+        raise FormatError(f"{source} 無法辨識回應日期 tables[0].date：{raw!r}") from exc
+    if actual != date:
+        raise NoDataError(f"{source}：請求日期 {date}，回應日期為 {actual}，視為請求日無資料")
 
 
 def _fields(table: dict) -> list[str]:
@@ -85,7 +97,7 @@ def _get(client, path: str, date: str, **params) -> dict:
 # ---- 每日收盤行情 ----
 def parse_daily_bars(payload: dict, date: str) -> pd.DataFrame:
     source = "TPEx afterTrading/otc"
-    table = _first_table(payload, source)
+    table = _first_table(payload, date, source)
     index = _field_index(table, ["代號", "開盤", "最高", "最低", "收盤", "成交股數", "成交金額(元)"], source)
     records = []
     for item in _rows(table, len(_fields(table)), source):
@@ -114,7 +126,7 @@ def fetch_daily_bars(client, date: str) -> pd.DataFrame:
 # ---- 三大法人買賣超 ----
 def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
     source = "TPEx insti/dailyTrade"
-    table = _first_table(payload, source)
+    table = _first_table(payload, date, source)
     fields = _fields(table)
     if len(fields) != INSTI_COLUMN_COUNT:
         raise FormatError(f"{source} 表頭應為 {INSTI_COLUMN_COUNT} 欄，實際 {len(fields)} 欄")
@@ -143,7 +155,7 @@ def fetch_institutional(client, date: str) -> pd.DataFrame:
 # ---- 融資餘額（單位已是張） ----
 def parse_margin(payload: dict, date: str) -> pd.DataFrame:
     source = "TPEx margin/balance"
-    table = _first_table(payload, source)
+    table = _first_table(payload, date, source)
     index = _field_index(table, ["代號", "前資餘額(張)", "資餘額", "資限額"], source)
     records = []
     for item in _rows(table, len(_fields(table)), source):
@@ -168,7 +180,7 @@ def fetch_margin(client, date: str) -> pd.DataFrame:
 # ---- 本益比（本表沒有收盤價，close 留空，由後續流程從 daily_bars 補上） ----
 def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
     source = "TPEx afterTrading/peQryDate"
-    table = _first_table(payload, source)
+    table = _first_table(payload, date, source)
     index = _field_index(table, ["股票代號", "本益比"], source)
     records = []
     for item in _rows(table, len(_fields(table)), source):
@@ -201,8 +213,11 @@ def parse_foreign_holding(payload) -> pd.DataFrame:
         raise NoDataError(f"{source}：回應為空陣列")
     if not all(isinstance(item, dict) for item in payload):
         raise FormatError(f"{source} 回應含有非物件的元素")
-    require_fields(payload[0].keys(), QFII_FIELDS, source)
-    dates = {str(item.get("Date", "")).strip() for item in payload}
+    for position, item in enumerate(payload):
+        missing = [name for name in QFII_FIELDS if name not in item]
+        if missing:
+            raise FormatError(f"{source} 第 {position} 筆缺少欄位：{'、'.join(missing)}（{item!r}）")
+    dates = {str(item["Date"]).strip() for item in payload}
     if len(dates) != 1:
         raise FormatError(f"{source} 回應含有多個資料日期：{'、'.join(sorted(dates))}")
     raw_date = dates.pop()
@@ -212,13 +227,13 @@ def parse_foreign_holding(payload) -> pd.DataFrame:
         raise FormatError(f"{source} 無法辨識資料日期：{raw_date!r}") from exc
     records = []
     for item in payload:
-        stock_id = clean_id(item.get("SecuritiesCompanyCode", ""))
+        stock_id = clean_id(item["SecuritiesCompanyCode"])
         if not _keep(stock_id):
             continue
         records.append(
             {
                 "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
-                "foreign_pct": to_float(item.get("PercentageOfSharesOC/FMIHeld")),  # "29.92%" → 29.92
+                "foreign_pct": to_float(item["PercentageOfSharesOC/FMIHeld"]),  # "29.92%" → 29.92
             }
         )
     return _frame(records, "foreign_holding", source)

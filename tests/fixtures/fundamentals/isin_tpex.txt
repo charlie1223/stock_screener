@@ -1,0 +1,11 @@
+
+
+
+
+
+
+
+      <link rel="stylesheet" href="http://isin.twse.com.tw/isin/style1.css" type="text/css">
+      <body><table  align=center><h2><strong><font class='h1'>本國上櫃證券國際證券辨識號碼一覽表</font></strong></h2><h2><strong><font class='h1'><center>最近更新日期:2026/12/03  </center> </font></strong></h2><h2><font color='red'><center>掛牌日以正式公告為準</center></font></h2></table><TABLE class='h4' align=center cellSpacing=3 cellPadding=2 width=750 border=0><tr align=center><td bgcolor=#D5FFD5>有價證券代號及名稱 </td><td bgcolor=#D5FFD5>國際證券辨識號碼(ISIN Code)</td><td bgcolor=#D5FFD5>上市日</td><td bgcolor=#D5FFD5>市場別</td><td bgcolor=#D5FFD5>產業別</td><td bgcolor=#D5FFD5>CFICode</td><td bgcolor=#D5FFD5>備註</td></tr><tr><td bgcolor=#FAFAD2 colspan=7 ><B> 上櫃認購(售)權證 <B> </td></tr><tr><td bgcolor=#FAFAD2>700019　宏捷科統一5C購01</td><td bgcolor=#FAFAD2>TW25Z7000198</td><td bgcolor=#FAFAD2>2025/10/01</td><td bgcolor=#FAFAD2>上櫃</td><td bgcolor=#FAFAD2></td><td bgcolor=#FAFAD2>RWSCCA</td><td bgcolor=#FAFAD2></td></tr><tr><td bgcolor=#FAFAD2 colspan=7 ><B> ETF <B> </td></tr><tr><td bgcolor=#FAFAD2>00679B　元大美債20年</td><td bgcolor=#FAFAD2>TW00000679B0</td><td bgcolor=#FAFAD2>2017/01/17</td><td bgcolor=#FAFAD2>上櫃</td><td bgcolor=#FAFAD2></td><td bgcolor=#FAFAD2>CEOIBU</td><td bgcolor=#FAFAD2></td></tr><tr><td bgcolor=#FAFAD2 colspan=7 ><B> 股票 <B> </td></tr><tr><td bgcolor=#FAFAD2>5483　中美晶</td><td bgcolor=#FAFAD2>TW0005483002</td><td bgcolor=#FAFAD2>2001/03/02</td><td bgcolor=#FAFAD2>上櫃</td><td bgcolor=#FAFAD2>半導體業</td><td bgcolor=#FAFAD2>ESVUFR</td><td bgcolor=#FAFAD2></td></tr><tr><td bgcolor=#FAFAD2>6488　環球晶</td><td bgcolor=#FAFAD2>TW0006488000</td><td bgcolor=#FAFAD2>2015/09/25</td><td bgcolor=#FAFAD2>上櫃</td><td bgcolor=#FAFAD2>半導體業</td><td bgcolor=#FAFAD2>ESVUFR</td><td bgcolor=#FAFAD2></td></tr><tr><td bgcolor=#FAFAD2>8069　元太</td><td bgcolor=#FAFAD2>TW0008069006</td><td bgcolor=#FAFAD2>2004/03/30</td><td bgcolor=#FAFAD2>上櫃</td><td bgcolor=#FAFAD2>光電業</td><td bgcolor=#FAFAD2>ESVUFR</td><td bgcolor=#FAFAD2></td></tr></table><font color='red'><center>掛牌日以正式公告為準</center></font>
+
+

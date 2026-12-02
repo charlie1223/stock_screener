@@ -16,7 +16,7 @@ LOW_2330 = 2280.0           # 最低價 "2,280.00"
 CLOSE_2330 = 2310.0         # 收盤價 "2,310.00"（bwibbu_d.json 收盤價同為 "2,310.00"）
 SHARES_2330 = 30189343      # 成交股數 "30,189,343"
 VALUE_2330 = 69851855069    # 成交金額 "69,851,855,069"
-NO_TRADE_ID = "2321"        # 東訊：四個價格欄皆為 "--"（真實資料，非人工建立）
+NO_TRADE_ID = "2321"        # 東訊：mi_index 四個價格欄皆為 "--"；bwibbu_d 收盤價為 "0.00"（皆為真實資料）
 
 # t86.json，2330 列（單位：股）
 FOREIGN_NET_SHARES_2330 = 6172426   # 外陸資買賣超股數(不含外資自營商) "6,172,426"
@@ -78,6 +78,20 @@ def test_daily_bars_drops_rows_without_close_price(load):
     df = twse.parse_daily_bars(load("mi_index"), DATE)
     assert NO_TRADE_ID not in set(df["stock_id"])
     assert df["close"].notna().all()
+
+
+def test_daily_bars_drops_rows_with_zero_close_price(load):
+    # 人工修改：把真實的 2317 列收盤價改成 "0.00"，模擬交易所以 0 表示無成交
+    payload = load("mi_index")
+    for table in payload["tables"]:
+        if "每日收盤行情" in str(table.get("title", "")):
+            close_at = table["fields"].index("收盤價")
+            for item in table["data"]:
+                if item[0] == "2317":
+                    item[close_at] = "0.00"
+    df = twse.parse_daily_bars(payload, DATE)
+    assert "2317" not in set(df["stock_id"])
+    assert "2330" in set(df["stock_id"])
 
 
 def test_daily_bars_finds_table_by_title_not_position(load):
@@ -168,10 +182,18 @@ def test_valuation_keeps_loss_making_stock_with_null_pe(load):
     assert row["pe"] != row["pe"]  # NaN
 
 
+def test_valuation_untraded_stock_close_is_null_not_zero(load):
+    # 樣本中 2321 當日無成交，收盤價為 "0.00"：列保留、close 為空，不得變成 0 元
+    df = twse.parse_valuation(load("bwibbu_d"), DATE)
+    row = _row(df, NO_TRADE_ID)
+    assert row["close"] != row["close"]  # NaN
+
+
 # ---- foreign_spot ----
 def test_foreign_spot_picks_foreign_row_whose_name_contains_dealer_word(load):
     df = twse.parse_foreign_spot(load("bfi82u"))
-    assert list(df.columns) == list(TABLES["market_daily"]["columns"])
+    # 只回傳本來源負責的欄位，寫入時才不會把期貨來源的 futures_foreign_oi_net 覆蓋成空值
+    assert list(df.columns) == ["date", "foreign_spot_net"]
     assert len(df) == 1
     assert df.iloc[0]["date"] == BFI_DATE_ISO
     assert df.iloc[0]["foreign_spot_net"] == pytest.approx(FOREIGN_SPOT_NET)
@@ -218,6 +240,42 @@ def test_per_stock_tables_keep_common_stocks_and_index_proxy_only(load, name, pa
     assert "00878" not in ids
     assert all(len(i) == 4 and i.isdigit() or i == "0050" for i in ids)
     assert (df["date"] == DATE).all() and (df["market"] == "TWSE").all()
+
+
+def _data_rows(payload):
+    """回傳樣本中存放個股資料列的 list（頂層 data，或 tables 內有表頭的那張）。"""
+    if "data" in payload:
+        return payload["data"]
+    for table in payload["tables"]:
+        if table.get("fields") and any(k in table.get("title", "") for k in ("每日收盤行情", "融資融券彙總")):
+            return table["data"]
+    raise AssertionError("樣本中找不到資料列")
+
+
+@pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS)
+def test_ok_stat_with_empty_data_raises_format_error(load, name, parse):
+    payload = load(name)
+    _data_rows(payload).clear()
+    with pytest.raises(FormatError, match="沒有任何可用資料列"):
+        parse(payload, DATE)
+
+
+@pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS)
+def test_all_rows_filtered_out_raises_format_error(load, name, parse):
+    payload = load(name)
+    for row in _data_rows(payload):
+        row[0] = "00878"  # 每列都改成會被範圍規則濾掉的 ETF 代號
+    with pytest.raises(FormatError, match="沒有任何可用資料列"):
+        parse(payload, DATE)
+
+
+@pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS + [("bfi82u", lambda p, d: twse.parse_foreign_spot(p))])
+def test_row_shorter_than_header_raises_format_error(load, name, parse):
+    payload = load(name)
+    rows = _data_rows(payload)
+    rows[0] = rows[0][:3]
+    with pytest.raises(FormatError, match=r"TWSE \w+.*欄數"):
+        parse(payload, DATE)
 
 
 # ---- fetch 包裝 ----

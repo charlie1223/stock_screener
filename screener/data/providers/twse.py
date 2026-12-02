@@ -50,7 +50,24 @@ def _lots(shares: float | None) -> float | None:
     return None if shares is None else shares / 1000
 
 
-def _frame(records: list[dict], table: str) -> pd.DataFrame:
+def _price(raw) -> float | None:
+    """價格：佔位符號或 <= 0（無成交時交易所填 0.00）一律視為無資料。"""
+    value = to_float(raw)
+    return None if value is None or value <= 0 else value
+
+
+def _rows(table: dict, source: str):
+    """逐列取出資料；資料列比表頭短時丟 FormatError，不讓 IndexError 外漏。"""
+    width = len(table.get("fields") or [])
+    for item in table.get("data") or []:
+        if len(item) < width:
+            raise FormatError(f"{source} 資料列欄數 {len(item)} 少於表頭 {width}：{item!r}")
+        yield item
+
+
+def _frame(records: list[dict], table: str, source: str) -> pd.DataFrame:
+    if not records:
+        raise FormatError(f"{source} 沒有任何可用資料列")
     return pd.DataFrame(records, columns=list(TABLES[table]["columns"]))
 
 
@@ -65,23 +82,23 @@ def parse_daily_bars(payload: dict, date: str) -> pd.DataFrame:
     table = _find_table(payload, "每日收盤行情", source)
     index = _field_index(table, ["證券代號", "成交股數", "成交金額", "開盤價", "最高價", "最低價", "收盤價"], source)
     records = []
-    for item in table.get("data", []):
+    for item in _rows(table, source):
         stock_id = clean_id(item[index["證券代號"]])
         if not _keep(stock_id):
             continue
-        close = to_float(item[index["收盤價"]])
-        if close is None:  # 當日無成交（收盤價為佔位符號）
+        close = _price(item[index["收盤價"]])
+        if close is None:  # 當日無成交（收盤價為佔位符號或 0）
             continue
         records.append(
             {
                 "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
-                "open": to_float(item[index["開盤價"]]), "high": to_float(item[index["最高價"]]),
-                "low": to_float(item[index["最低價"]]), "close": close,
+                "open": _price(item[index["開盤價"]]), "high": _price(item[index["最高價"]]),
+                "low": _price(item[index["最低價"]]), "close": close,
                 "volume": _lots(to_float(item[index["成交股數"]])),
                 "value": to_float(item[index["成交金額"]]),
             }
         )
-    return _frame(records, "daily_bars")
+    return _frame(records, "daily_bars", source)
 
 
 def fetch_daily_bars(client, date: str) -> pd.DataFrame:
@@ -106,7 +123,7 @@ def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", *T86_FIELDS.values()], source)
     records = []
-    for item in table["data"]:
+    for item in _rows(table, source):
         stock_id = clean_id(item[index["證券代號"]])
         if not _keep(stock_id):
             continue
@@ -122,7 +139,7 @@ def parse_institutional(payload: dict, date: str) -> pd.DataFrame:
                 "dealer_net": _lots(dealer), "total_net": _lots(value["total_net"]),
             }
         )
-    return _frame(records, "institutional")
+    return _frame(records, "institutional", source)
 
 
 def fetch_institutional(client, date: str) -> pd.DataFrame:
@@ -140,7 +157,7 @@ def parse_margin(payload: dict, date: str) -> pd.DataFrame:
         if actual != name:
             raise FormatError(f"{source} 第 {position} 欄應為「{name}」，實際為「{actual}」")
     records = []
-    for item in table.get("data", []):
+    for item in _rows(table, source):
         stock_id = clean_id(item[MARGIN_POSITIONS["代號"]])
         if not _keep(stock_id):
             continue
@@ -152,7 +169,7 @@ def parse_margin(payload: dict, date: str) -> pd.DataFrame:
                 "margin_limit": to_float(item[MARGIN_POSITIONS["次一營業日限額"]]),
             }
         )
-    return _frame(records, "margin")
+    return _frame(records, "margin", source)
 
 
 def fetch_margin(client, date: str) -> pd.DataFrame:
@@ -166,7 +183,7 @@ def parse_foreign_holding(payload: dict, date: str) -> pd.DataFrame:
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", "全體外資及陸資持股比率"], source)
     records = []
-    for item in table["data"]:
+    for item in _rows(table, source):
         stock_id = clean_id(item[index["證券代號"]])
         if not _keep(stock_id):
             continue
@@ -176,7 +193,7 @@ def parse_foreign_holding(payload: dict, date: str) -> pd.DataFrame:
                 "foreign_pct": to_float(item[index["全體外資及陸資持股比率"]]),
             }
         )
-    return _frame(records, "foreign_holding")
+    return _frame(records, "foreign_holding", source)
 
 
 def fetch_foreign_holding(client, date: str) -> pd.DataFrame:
@@ -190,7 +207,7 @@ def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
     table = _top_table(payload, source)
     index = _field_index(table, ["證券代號", "本益比", "收盤價"], source)
     records = []
-    for item in table["data"]:
+    for item in _rows(table, source):
         stock_id = clean_id(item[index["證券代號"]])
         if not _keep(stock_id):
             continue
@@ -198,10 +215,10 @@ def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
             {
                 "date": date, "stock_id": stock_id, "market": MARKET_TWSE,
                 "pe": to_float(item[index["本益比"]]),  # 虧損股為佔位符號 → None，列保留
-                "close": to_float(item[index["收盤價"]]),
+                "close": _price(item[index["收盤價"]]),  # 當日無成交時為 0.00 → None，列保留
             }
         )
-    return _frame(records, "valuation")
+    return _frame(records, "valuation", source)
 
 
 def fetch_valuation(client, date: str) -> pd.DataFrame:
@@ -226,10 +243,11 @@ def parse_foreign_spot(payload: dict) -> pd.DataFrame:
     index = _field_index(table, ["單位名稱", "買賣差額"], source)
     date = _bfi_date(payload.get("date"), source)
     # 外資列名稱為「外資及陸資(不含外資自營商)」，本身含「自營」二字，只能用「外資及陸資」比對
-    for item in table["data"]:
+    for item in _rows(table, source):
         if "外資及陸資" in str(item[index["單位名稱"]]):
             net = to_float(item[index["買賣差額"]])
-            return _frame([{"date": date, "foreign_spot_net": net}], "market_daily")
+            # 只回傳本來源負責的欄位，避免寫入時覆蓋期貨來源寫的 futures_foreign_oi_net
+            return pd.DataFrame([{"date": date, "foreign_spot_net": net}], columns=["date", "foreign_spot_net"])
     raise FormatError(f"{source} 找不到單位名稱含「外資及陸資」的列")
 
 

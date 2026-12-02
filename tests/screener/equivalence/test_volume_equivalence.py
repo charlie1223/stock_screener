@@ -29,6 +29,7 @@ import src.screeners.filters as legacy_filters
 from screener.context import BAR_COLUMNS
 from screener.screeners import volume
 from screener.screeners.base import NO_DATA, PASS
+from tests.screener.equivalence.legacy import history_window_differs as _window_differs
 from tests.screener.equivalence.legacy import run_legacy
 
 PAIRS = [
@@ -43,21 +44,6 @@ MAX_WINDOW_DIFFERS_SHARE = 0.02
 
 def _id(value):
     return value.__name__ if isinstance(value, type) else value
-
-
-def _dates(frame: pd.DataFrame) -> list[str]:
-    return [] if frame.empty else [str(d) for d in frame["date"]]
-
-
-def _window_differs(screener, candidates, ctx, fetcher) -> set[str]:
-    """替身交給舊類別的歷史日期與 ctx.bars 交給新類別的歷史日期不同的候選股。不讀歷史的篩選器為空集合。"""
-    days = screener.history_days
-    if days is None:
-        return set()
-    return {
-        stock_id for stock_id in candidates["stock_id"]
-        if _dates(fetcher.get_historical_data(stock_id, days)) != _dates(ctx.bars(stock_id, days))
-    }
 
 
 def _legacy_rows_as_bars(fetcher, stock_id: str, days: int) -> pd.DataFrame:

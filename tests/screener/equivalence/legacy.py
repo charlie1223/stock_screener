@@ -18,9 +18,11 @@
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as datetime_module
 import functools
 import inspect
+import shutil
 import tempfile
 import time
 from datetime import date, datetime, timedelta
@@ -31,7 +33,12 @@ import requests
 
 import src.data.fetcher as legacy_fetcher_module
 import src.institutional_tracker as legacy_tracker_module
+import src.pipeline as legacy_pipeline_module
 import src.screeners.filters as legacy_filters_module
+from config.settings import SCREENING_PARAMS
+from screener.context import MarketContext
+from screener.data.store import Store
+from screener.screeners import chips
 
 FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
 
@@ -433,10 +440,9 @@ def _frozen_datetime(as_of: datetime) -> type:
     return FrozenDatetime
 
 
-def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str]:
-    """執行舊篩選器並回傳通過的 stock_id。
-
-    執行期間（以 monkeypatch.context() 包住，結束即全部還原，不影響同一個測試中隨後執行的新程式）：
+@contextlib.contextmanager
+def _legacy_patches(fetcher, as_of, monkeypatch):
+    """舊程式執行期間的替換（以 monkeypatch.context() 包住，離開即全部還原，不影響同一個測試中隨後執行的新程式）：
     - 舊程式讀時鐘的地方一律得到 as_of：src.screeners.filters、src.institutional_tracker、src.data.fetcher
       模組層級的 datetime（filters.py:6/:44、institutional_tracker.py:13/:45/:72-73/:298、fetcher.py:8），
       以及函式內 `from datetime import datetime` 取到的 datetime 模組屬性（filters.py:1291、:1413、:1641）。
@@ -445,12 +451,9 @@ def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str
     - time.sleep 換成不做事（fetcher.py:12 以 time_module 別名匯入的是同一個模組）。
     - src.institutional_tracker.TRACKER_DATA_DIR 指到暫存資料夾（InstitutionalTracker.__init__ 會 mkdir，:38-40）。
     - 移除環境變數 FINMIND_API_TOKEN，舊程式不會把 token 放進請求參數（filters.py:1303-1305 等）。
-    不帶 data_fetcher 參數的舊篩選器（PriceChangeScreener）直接建構。
-    替身記錄到的任何錯誤（未實作的方法、未預期的請求、組資料時的例外）在執行後一律丟 AssertionError。
     """
-    assert as_of == fetcher.as_of, f"run_legacy 的 as_of {as_of} 與替身的 {fetcher.as_of} 不同"
+    assert as_of == fetcher.as_of, f"舊程式執行的 as_of {as_of} 與替身的 {fetcher.as_of} 不同"
     frozen = _frozen_datetime(as_of)
-    errors_before = len(fetcher.errors)
     with monkeypatch.context() as patch, tempfile.TemporaryDirectory(prefix="legacy_output_") as temp_dir:
         for module in (legacy_filters_module, legacy_tracker_module, legacy_fetcher_module):
             patch.setattr(module, "datetime", frozen)
@@ -459,7 +462,22 @@ def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str
         patch.setattr(time, "sleep", lambda *args, **kwargs: None)
         patch.setattr(legacy_tracker_module, "TRACKER_DATA_DIR", Path(temp_dir) / "institutional_tracker")
         patch.delenv("FINMIND_API_TOKEN", raising=False)
+        yield
 
+
+def _ids(frame: pd.DataFrame) -> set[str]:
+    if frame.empty or "stock_id" not in frame.columns:
+        return set()
+    return set(frame["stock_id"].astype(str))
+
+
+def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str]:
+    """執行舊篩選器並回傳通過的 stock_id。執行期間的替換見 _legacy_patches。
+    不帶 data_fetcher 參數的舊篩選器（PriceChangeScreener）直接建構。
+    替身記錄到的任何錯誤（未實作的方法、未預期的請求、組資料時的例外）在執行後一律丟 AssertionError。
+    """
+    errors_before = len(fetcher.errors)
+    with _legacy_patches(fetcher, as_of, monkeypatch):
         if "data_fetcher" in inspect.signature(screener_cls.__init__).parameters:
             screener = screener_cls(fetcher)
         else:
@@ -468,9 +486,143 @@ def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str
 
     new_errors = fetcher.errors[errors_before:]
     assert not new_errors, f"{screener_cls.__name__} 執行時替身出錯：{new_errors[:5]}"
-    if result.empty or "stock_id" not in result.columns:
+    return _ids(result)
+
+
+def run_legacy_pipeline(mode, candidates, fetcher, as_of, monkeypatch) -> list[set[str]]:
+    """依舊流水線的步驟執行舊篩選器，回傳每一步通過的 stock_id 集合（第 1 步在索引 0）。
+
+    - 以 ScreeningPipeline.__new__ 建立實例，只設定 mode 與 data_fetcher（替身），再呼叫
+      _init_screeners（src/pipeline.py:166-170 → 左側 :172-218、右側 :220-254），篩選器的種類與順序與生產環境相同。
+      不呼叫 __init__（:151-160）：它會建立真的 DataFetcher、MarketMonitor、ForeignSentimentAnalyzer，
+      這三個的建構本身不連網，但後續任何呼叫都會打真實 API；用 __new__ 確保只有替身被用到。
+    - 逐步把上一步的輸出 DataFrame（含舊篩選器加上的欄位）交給下一步；候選股變空時停止，
+      不執行後面的步驟（與 src/pipeline.py:298-301 相同）。不執行外資氛圍、大盤檢查、即時報價、產業分類
+      （run() 的 :267-292），候選股（含 industry 欄）由呼叫端提供。
+    - 執行期間的替換見 _legacy_patches（時鐘、requests.get、time.sleep、tracker 資料夾、token）。
+    """
+    assert mode in ("left", "right"), f"未知的模式：{mode}"
+    pipeline = legacy_pipeline_module.ScreeningPipeline.__new__(legacy_pipeline_module.ScreeningPipeline)
+    pipeline.mode = mode
+    pipeline.data_fetcher = fetcher
+    errors_before = len(fetcher.errors)
+    steps: list[set[str]] = []
+    with _legacy_patches(fetcher, as_of, monkeypatch):
+        frame = candidates.copy()
+        for screener in pipeline._init_screeners():
+            if frame.empty:
+                break
+            frame = screener(frame)
+            steps.append(_ids(frame))
+    new_errors = fetcher.errors[errors_before:]
+    assert not new_errors, f"舊流水線（{mode}）執行時替身出錯：{new_errors[:5]}"
+    return steps
+
+
+# ---------- 私有複本（tmp_path 下）：補人工資料後重建 Store、MarketContext 與替身 ----------
+
+def private_copy(eq_meta, tmp_path) -> Path:
+    """樣本資料庫複製到 tmp_path；呼叫端寫入資料後再以 private_context 建 MarketContext 與替身。
+    已提交的樣本與 session 共用的 eq_ctx 複本都不會被寫入。"""
+    path = tmp_path / "market.db"
+    shutil.copyfile(eq_meta["path"] / "market.db", path)
+    return path
+
+
+def private_context(eq_meta, path):
+    """回傳 (store, ctx, candidates, fetcher)；候選股與 conftest 的 eq_candidates 相同做法（含 industry 欄）。
+    呼叫端負責 store.close()。"""
+    store = Store(path)
+    quotes = pd.read_csv(eq_meta["path"] / "quotes.csv", dtype={"stock_id": str})
+    ctx = MarketContext(store, quotes, eq_meta["session_date"], datetime.fromisoformat(eq_meta["as_of"]), SCREENING_PARAMS)
+    candidates = ctx.quotes.copy()
+    candidates["industry"] = [(ctx.stock_info(sid) or {}).get("industry", "未分類") for sid in candidates["stock_id"]]
+    return store, ctx, candidates, FakeDataFetcher(ctx)
+
+
+# ---------- 「資料視窗不同」的股票（由資料算出，不寫死代號） ----------
+
+def _frame_dates(frame: pd.DataFrame) -> list[str]:
+    return [] if frame.empty else [str(d) for d in frame["date"]]
+
+
+def history_window_differs(screener, candidates, ctx, fetcher) -> set[str]:
+    """讀歷史 K 線的篩選器（量能類）：替身交給舊類別的歷史日期（get_historical_data，days×2 個日曆天內
+    最後 days 筆，src/data/fetcher.py:504-505）與 ctx.bars 交給新類別的歷史日期不同的候選股。
+    各類別用自己要求的筆數 history_days；不讀歷史的篩選器（history_days 為 None）為空集合。"""
+    days = getattr(screener, "history_days", None)
+    if days is None:
         return set()
-    return set(result["stock_id"].astype(str))
+    return {
+        stock_id for stock_id in candidates["stock_id"]
+        if _frame_dates(fetcher.get_historical_data(stock_id, days)) != _frame_dates(ctx.bars(stock_id, days))
+    }
+
+
+def _finmind_dates(fetcher, dataset: str, stock_id: str, calendar_days: int) -> list[str]:
+    """舊程式以 start_date = 現在 − calendar_days、end_date = 現在 查 FinMind 時，替身回的日期（排序、去重）。"""
+    params = {
+        "dataset": dataset, "data_id": stock_id,
+        "start_date": (fetcher.as_of - timedelta(days=calendar_days)).strftime("%Y-%m-%d"),
+        "end_date": fetcher.as_of.strftime("%Y-%m-%d"),
+    }
+    return sorted({record["date"] for record in fetcher.finmind_get(FINMIND_URL, params=params).json()["data"]})
+
+
+def _legacy_institutional_walk_dates(fetcher, stock_id: str, days: int) -> list[str]:
+    """法人未賣超：替身照 fetcher.py:1686-1705 從現在往回 days×2 個日曆天、收集到 days 天就停（get_institutional_investors）。"""
+    group = fetcher._by_stock("institutional").get(stock_id)
+    available = set() if group is None else set(group["date"])
+    collected = []
+    for offset in range(days * 2):
+        day = fetcher._days_ago(offset)
+        if day in available:
+            collected.append(day)
+            if len(collected) >= days:
+                break
+    return sorted(collected)
+
+
+def _legacy_margin_dates(fetcher, row) -> list[str]:
+    """融資：替身挑的那一天（全市場同一天）該股有列時為 [那天]，否則為 []。"""
+    table = fetcher.get_margin_trading()
+    if table.empty or row["stock_id"] not in set(table["stock_id"]):
+        return []
+    frame = fetcher.ctx.store.read("margin", end=fetcher.history_end)
+    frame = frame[frame["market"] == "TWSE"]
+    for offset in range(0, 6):
+        day = fetcher._days_ago(offset)
+        if (frame["date"] == day).any():
+            return [day]
+    return []
+
+
+def chips_legacy_dates(screener, fetcher, row) -> list[str]:
+    """籌碼篩選器：替身交給舊類別的資料日期。"""
+    stock_id = row["stock_id"]
+    if isinstance(screener, chips.QuietAccumulationScreener):
+        dates = _finmind_dates(fetcher, "TaiwanStockInstitutionalInvestorsBuySell", stock_id, screener.history_days * 2)
+        return dates[-screener.history_days:]
+    if isinstance(screener, chips.InstitutionalNotSellingScreener):
+        return _legacy_institutional_walk_dates(fetcher, stock_id, screener.window_days)
+    if isinstance(screener, chips.MajorHolderScreener):
+        return _finmind_dates(fetcher, "TaiwanStockHoldingSharesPer", stock_id, 60)[-screener.weeks:]
+    return _legacy_margin_dates(fetcher, row)
+
+
+def _chips_new_dates(screener, ctx, row) -> list[str]:
+    frame = screener.rows(row, ctx)
+    if frame is None or frame.empty:
+        return []
+    return sorted({str(d) for d in frame["date"]})
+
+
+def chips_window_differs(screener, candidates, ctx, fetcher) -> set[str]:
+    """籌碼篩選器：替身交給舊類別的資料日期與新類別讀到的日期不同的候選股。"""
+    return {
+        row["stock_id"] for _, row in candidates.iterrows()
+        if chips_legacy_dates(screener, fetcher, row) != _chips_new_dates(screener, ctx, row)
+    }
 
 
 def assert_equivalent(legacy_ids: set[str], result) -> None:

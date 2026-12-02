@@ -25,20 +25,20 @@
 - 視窗不同的股票：用舊程式拿到的那幾列，經新篩選器真正的判斷程式（decide）重算，結果必須與舊程式相同。
 - 視窗不同的股票不得超過各類別的上限 MAX_WINDOW_DIFFERS_SHARE。
 """
-import shutil
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pandas as pd
 import pytest
 
 import src.screeners.filters as legacy_filters
-from config.settings import SCREENING_PARAMS
-from screener.context import MarketContext
-from screener.data.store import Store
 from screener.screeners import chips
 from screener.screeners.base import NO_DATA, PASS
-from tests.screener.equivalence.legacy import FINMIND_URL, FakeDataFetcher, assert_equivalent, run_legacy
+from tests.screener.equivalence.legacy import assert_equivalent, run_legacy
+from tests.screener.equivalence.legacy import chips_legacy_dates as _legacy_dates
+from tests.screener.equivalence.legacy import chips_window_differs as _window_differs
+from tests.screener.equivalence.legacy import private_context as _context
+from tests.screener.equivalence.legacy import private_copy as _private_copy
 
 PAIRS = [
     (legacy_filters.MajorHolderScreener, chips.MajorHolderScreener, "drop"),
@@ -61,64 +61,7 @@ def _id(value):
     return value.__name__ if isinstance(value, type) else value
 
 
-# ---------- 舊程式實際拿到的資料列（由替身算出） ----------
-
-def _finmind_dates(fetcher, dataset: str, stock_id: str, calendar_days: int) -> list[str]:
-    """舊程式以 start_date = 現在 − calendar_days、end_date = 現在 查 FinMind 時，替身回的日期（排序、去重）。"""
-    params = {
-        "dataset": dataset, "data_id": stock_id,
-        "start_date": (fetcher.as_of - timedelta(days=calendar_days)).strftime("%Y-%m-%d"),
-        "end_date": fetcher.as_of.strftime("%Y-%m-%d"),
-    }
-    return sorted({record["date"] for record in fetcher.finmind_get(FINMIND_URL, params=params).json()["data"]})
-
-
-def _legacy_institutional_walk_dates(fetcher, stock_id: str, days: int) -> list[str]:
-    """法人未賣超：替身照 fetcher.py:1686-1705 從現在往回 days×2 個日曆天、收集到 days 天就停（legacy.py:252-265）。"""
-    group = fetcher._by_stock("institutional").get(stock_id)
-    available = set() if group is None else set(group["date"])
-    collected = []
-    for offset in range(days * 2):
-        day = fetcher._days_ago(offset)
-        if day in available:
-            collected.append(day)
-            if len(collected) >= days:
-                break
-    return sorted(collected)
-
-
-def _legacy_margin_dates(fetcher, row) -> list[str]:
-    """融資：替身挑的那一天（全市場同一天）該股有列時為 [那天]，否則為 []。"""
-    table = fetcher.get_margin_trading()
-    if table.empty or row["stock_id"] not in set(table["stock_id"]):
-        return []
-    frame = fetcher.ctx.store.read("margin", end=fetcher.history_end)
-    frame = frame[frame["market"] == "TWSE"]
-    for offset in range(0, 6):
-        day = fetcher._days_ago(offset)
-        if (frame["date"] == day).any():
-            return [day]
-    return []
-
-
-def _legacy_dates(screener, fetcher, row) -> list[str]:
-    stock_id = row["stock_id"]
-    if isinstance(screener, chips.QuietAccumulationScreener):
-        dates = _finmind_dates(fetcher, "TaiwanStockInstitutionalInvestorsBuySell", stock_id, screener.history_days * 2)
-        return dates[-screener.history_days:]
-    if isinstance(screener, chips.InstitutionalNotSellingScreener):
-        return _legacy_institutional_walk_dates(fetcher, stock_id, screener.window_days)
-    if isinstance(screener, chips.MajorHolderScreener):
-        return _finmind_dates(fetcher, "TaiwanStockHoldingSharesPer", stock_id, 60)[-screener.weeks:]
-    return _legacy_margin_dates(fetcher, row)
-
-
-def _new_dates(screener, ctx, row) -> list[str]:
-    frame = screener.rows(row, ctx)
-    if frame is None or frame.empty:
-        return []
-    return sorted({str(d) for d in frame["date"]})
-
+# ---------- 舊程式實際拿到的資料列（日期由 legacy.chips_legacy_dates 算出） ----------
 
 def _legacy_rows(screener, ctx, fetcher, row) -> pd.DataFrame:
     """舊程式拿到的那幾天，以新篩選器讀到的格式（MarketContext 的欄位與單位）交給 decide。"""
@@ -131,13 +74,6 @@ def _legacy_rows(screener, ctx, fetcher, row) -> pd.DataFrame:
     else:
         frame = ctx.margin(stock_id, days=100_000)
     return frame[frame["date"].isin(dates)].reset_index(drop=True)
-
-
-def _window_differs(screener, candidates, ctx, fetcher) -> set[str]:
-    return {
-        row["stock_id"] for _, row in candidates.iterrows()
-        if _legacy_dates(screener, fetcher, row) != _new_dates(screener, ctx, row)
-    }
 
 
 def _kept(status: str, on_no_data: str) -> bool:
@@ -237,23 +173,6 @@ def test_sample_holder_and_quiet_results_are_all_rejected_or_no_data(eq_candidat
 
 
 # ---------- 私有複本（tmp_path 下）：補人工資料，比對通過路徑 ----------
-
-def _private_copy(eq_meta, tmp_path):
-    """樣本資料庫複製到 tmp_path，另建 Store；呼叫端寫入資料後再以 _context 建 MarketContext 與替身。
-    已提交的樣本與 session 共用的 eq_ctx 複本都不會被寫入。"""
-    path = tmp_path / "market.db"
-    shutil.copyfile(eq_meta["path"] / "market.db", path)
-    return path
-
-
-def _context(eq_meta, path):
-    store = Store(path)
-    quotes = pd.read_csv(eq_meta["path"] / "quotes.csv", dtype={"stock_id": str})
-    ctx = MarketContext(store, quotes, eq_meta["session_date"], datetime.fromisoformat(eq_meta["as_of"]), SCREENING_PARAMS)
-    candidates = ctx.quotes.copy()
-    candidates["industry"] = [(ctx.stock_info(sid) or {}).get("industry", "未分類") for sid in candidates["stock_id"]]
-    return store, ctx, candidates, FakeDataFetcher(ctx)
-
 
 # 法人吸籌的人工資料：最後 20 天的外資、投信買賣超（張，由舊到新）與舊程式的預期結果。
 # 門檻（config/settings.py）：連買 >= accumulation_min_days（2）、穩定度 < 2.0、20 日累計 > 0，外資與投信都要成立。

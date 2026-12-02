@@ -44,7 +44,7 @@ class VolumeRatioScreener(_HistoryScreener):
     移植自 `src/screeners/filters.py` 第 29–77 行（VolumeRatioScreener）：
     - :33 名稱寫死為「量比 > 1」（不隨門檻變動），照舊。:34 門檻 volume_ratio_min。
     - :43-55 已交易時間比例（09:00–13:30、13:30 整視為收盤、下限 0.1）→ `trading_elapsed_fraction(ctx.as_of)`；
-      舊程式讀 datetime.now()，新程式只用 ctx.as_of。
+      舊程式直接讀系統時鐘，新程式只用 ctx.as_of。
     - :63 取 5 筆歷史（volume_ratio_avg_days）；:64-66 歷史為空 → NaN → :77 剔除 → 新程式為無資料
       （舊程式此時淘汰：步驟應設 on_no_data="drop"）。歷史只有 1–4 筆時照樣取平均（舊程式同）。
     - :68 均量 = 歷史量平均（pandas mean，跳過 NaN）。單位：舊程式歷史量為股，÷1000 成張後與即時量（張）比較；

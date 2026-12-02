@@ -31,7 +31,10 @@ class Store:
     def _create_tables(self) -> None:
         with self._conn:
             for name, spec in TABLES.items():
-                columns = ", ".join(f"{col} {kind}" for col, kind in spec["columns"].items())
+                columns = ", ".join(
+                    f"{col} {kind} NOT NULL" if col in spec["pk"] else f"{col} {kind}"
+                    for col, kind in spec["columns"].items()
+                )
                 keys = ", ".join(spec["pk"])
                 self._conn.execute(f"CREATE TABLE IF NOT EXISTS {name} ({columns}, PRIMARY KEY ({keys}))")
 
@@ -45,8 +48,14 @@ class Store:
         missing_keys = [key for key in spec["pk"] if key not in df.columns]
         if missing_keys:
             raise ValueError(f"{table} 缺少主鍵欄位：{', '.join(missing_keys)}")
+        unknown = [str(column) for column in df.columns if column not in spec["columns"]]
+        if unknown:
+            raise ValueError(f"{table} 沒有這些欄位：{', '.join(unknown)}")
         if df.empty:
             return 0
+        null_keys = [key for key in spec["pk"] if df[key].isna().any()]
+        if null_keys:
+            raise ValueError(f"{table} 的主鍵欄位有空值：{', '.join(null_keys)}")
         columns = [column for column in spec["columns"] if column in df.columns]
         updates = [column for column in columns if column not in spec["pk"]]
         frame = df[columns]

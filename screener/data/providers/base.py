@@ -76,7 +76,7 @@ class HttpClient:
                 last_error = ProviderError(f"HTTP {response.status_code}")
                 continue
             return response
-        raise ProviderError(f"{url} 連線失敗（已重試 {self._retries} 次）：{last_error}")
+        raise ProviderError(f"{url} 連線失敗（已重試 {self._retries} 次）：{last_error}") from last_error
 
     def get_json(self, url: str, params=None):
         response = self._get(url, params)

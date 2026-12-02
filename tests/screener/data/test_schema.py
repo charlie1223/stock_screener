@@ -57,6 +57,12 @@ def test_roc_to_iso_rejects_garbage():
         schema.roc_to_iso("2026-12-02")
 
 
+@pytest.mark.parametrize("raw", ["115/13/45", "115/02/30", "1150000", "115年00月10日"])
+def test_roc_to_iso_rejects_impossible_dates(raw):
+    with pytest.raises(ValueError, match="民國日期"):
+        schema.roc_to_iso(raw)
+
+
 def test_iso_formatters():
     assert schema.iso_to_compact("2026-12-02") == "20261202"
     assert schema.iso_to_slash("2026-12-02") == "2026/12/02"

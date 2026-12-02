@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import re
 
 import pandas as pd
@@ -128,7 +129,10 @@ def roc_to_iso(raw: str) -> str:
         match = pattern.match(text)
         if match:
             year, month, day = (int(part) for part in match.groups())
-            return f"{year + 1911:04d}-{month:02d}-{day:02d}"
+            try:
+                return datetime.date(year + 1911, month, day).isoformat()
+            except ValueError:
+                raise ValueError(f"無法辨識的民國日期：{raw!r}") from None
     raise ValueError(f"無法辨識的民國日期：{raw!r}")
 
 

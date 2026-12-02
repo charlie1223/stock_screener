@@ -92,6 +92,14 @@ def test_raises_provider_error_after_retries_exhausted():
     assert len(session.calls) == 3
 
 
+def test_provider_error_chains_last_underlying_error():
+    last = requests.Timeout("slow")
+    client, _, _ = _client([requests.ConnectionError("boom"), last], retries=1)
+    with pytest.raises(ProviderError) as excinfo:
+        client.get_json("https://a.example/x")
+    assert excinfo.value.__cause__ is last
+
+
 def test_non_json_body_raises_format_error():
     client, _, _ = _client([FakeResponse(text="<html>error</html>", raise_json=True)])
     with pytest.raises(FormatError, match="不是 JSON"):

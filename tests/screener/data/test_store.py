@@ -136,3 +136,28 @@ def test_data_survives_reopen(tmp_path):
     second = Store(path)
     assert len(second.read("daily_bars")) == 1
     second.close()
+
+
+def test_upsert_rejects_unknown_columns(store):
+    df = pd.DataFrame({"date": ["2026-12-01"], "stock_id": ["2330"], "Close": [10.0]})
+    with pytest.raises(ValueError, match="daily_bars.*Close"):
+        store.upsert("daily_bars", df)
+    assert store.read("daily_bars").empty
+
+
+@pytest.mark.parametrize("bad_id", [None, np.nan])
+def test_upsert_rejects_null_primary_key_and_writes_nothing(store, bad_id):
+    df = pd.DataFrame(
+        {"date": ["2026-12-01", "2026-12-01"], "stock_id": ["2330", bad_id], "market": ["TWSE", "TWSE"],
+         "close": [1.0, 2.0]}
+    )
+    with pytest.raises(ValueError, match="daily_bars.*stock_id"):
+        store.upsert("daily_bars", df)
+    assert store.read("daily_bars").empty
+
+
+def test_primary_key_columns_are_not_null_in_database(store):
+    import sqlite3
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute("INSERT INTO daily_bars (date, stock_id) VALUES ('2026-12-01', NULL)")

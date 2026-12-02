@@ -13,7 +13,7 @@ import requests
 
 import src.foreign_sentiment as legacy_sentiment
 from screener.context import MarketContext
-from screener.data.providers import twse
+from screener.data.providers import taifex, twse
 from screener.data.store import Store
 from screener.market import sentiment
 
@@ -113,17 +113,76 @@ def test_analyze_reads_latest_two_days_from_context(tmp_path, monkeypatch):
     assert result == _legacy(-2.67, 2509, spot_date="2026-12-02", monkeypatch=monkeypatch)
 
 
-@pytest.mark.parametrize("rows", [
-    [("2026-12-02", 3.21e8, -108075.0)],                                     # 只有一天期貨
-    [("2026-12-01", 1.0e8, -110584.0), ("2026-12-02", 3.21e8, None)],      # 最新一筆沒有期貨
-    [("2026-12-01", 1.0e8, None), ("2026-12-02", 3.21e8, -108075.0)],      # 前一筆沒有期貨
-])
-def test_analyze_with_missing_futures_data_follows_legacy(rows, tmp_path, monkeypatch):
-    result = sentiment.analyze(_ctx(tmp_path, rows))
+def _assert_futures_missing(result, monkeypatch):
+    """期貨視為抓不到時的回傳：與舊程式期貨抓不到（_fetch_futures_data 回 None）時相同。"""
     assert result["detail"] == "現貨買超 3.2億 (期貨資料不足)"
     assert result["sentiment"] == "資料不足" and result["futures_oi_change"] == 0
     assert result["date"] == "2026-12-02"
     assert result == _legacy(3.21, None, spot_date="2026-12-02", monkeypatch=monkeypatch)
+
+
+def test_analyze_newest_row_with_spot_but_null_futures_is_futures_missing(tmp_path, monkeypatch):
+    """最新一筆有現貨、期貨為空 → 期貨資料不足（不拿前一筆期貨與更早的資料相減）。"""
+    rows = [("2026-12-01", 1.0e8, -110584.0), ("2026-12-02", 3.21e8, None)]
+    _assert_futures_missing(sentiment.analyze(_ctx(tmp_path, rows)), monkeypatch)
+
+
+def test_analyze_previous_row_with_null_futures_is_futures_missing(tmp_path, monkeypatch):
+    """控制者裁定：期貨增減只用 market_daily 最新兩筆；前一筆期貨為空就是期貨資料不足。
+    舊程式的期貨是獨立抓取的，會往前找最近兩個有資料的日子（foreign_sentiment.py:261-299），
+    所以這種情況舊程式可能算得出增減；新程式不往更早的列找。"""
+    rows = [("2026-12-01", 1.0e8, None), ("2026-12-02", 3.21e8, -108075.0)]
+    _assert_futures_missing(sentiment.analyze(_ctx(tmp_path, rows)), monkeypatch)
+
+
+class _Response:
+    def __init__(self, status_code=200, payload=None, text=""):
+        self.status_code, self._payload, self.text = status_code, payload, text
+
+    def json(self):
+        return self._payload
+
+
+def test_single_futures_day_is_a_ruled_difference_from_legacy(tmp_path, monkeypatch):
+    """控制者裁定的差異：只有一天期貨資料。
+
+    舊程式（以同一份 BFI82U、期交所樣本實際執行，requests.get 換成替身、不連網）：FinMind 期貨失敗後走期交所，
+    往回 5 天只抓到一天時，以當天的淨未平倉當作「增減」（src/foreign_sentiment.py:301-311；FinMind 路徑 :216-226 相同），
+    得到「空單增 108,075口」並判為絕對看空。新程式：market_daily 只有一筆期貨，視為期貨資料不足。"""
+    bfi = json.loads((FIXTURES / "twse" / "bfi82u.json").read_text(encoding="utf-8"))
+    taifex_html = (FIXTURES / "taifex" / "fut_contracts.txt").read_text(encoding="utf-8")
+    taifex_calls = []
+
+    def fake_get(url, params=None, **kwargs):
+        if "BFI82U" in url:
+            return _Response(payload=bfi)
+        if "finmindtrade" in url:
+            return _Response(payload={"status": 402, "msg": "需付費方案", "data": []})
+        assert "taifex" in url, url
+        taifex_calls.append(params["queryDate"])
+        return _Response(text=taifex_html) if len(taifex_calls) == 1 else _Response(status_code=404)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return AS_OF
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(legacy_sentiment, "datetime", Frozen)
+    analyzer = legacy_sentiment.ForeignSentimentAnalyzer.__new__(legacy_sentiment.ForeignSentimentAnalyzer)
+    analyzer._token = ""
+    old = analyzer.analyze()
+    assert len(taifex_calls) == 5   # 往回 5 天，只有第一天有資料
+    assert old["futures_oi_change"] == -108075 and old["sentiment"] == "絕對看空"
+    assert old["detail"] == "現貨賣超 2.7億 / 期貨空單增 108,075口"
+
+    ctx = _ctx(tmp_path, [])
+    ctx.store.upsert("market_daily", twse.parse_foreign_spot(bfi))
+    ctx.store.upsert("market_daily", taifex.parse_futures_oi(taifex_html, "2026-12-02"))
+    new = sentiment.analyze(ctx)
+    assert new["futures_oi_change"] == 0 and new["futures_direction"] == "N/A"
+    assert new["sentiment"] == "資料不足" and new["detail"] == "現貨賣超 2.7億 (期貨資料不足)"
+    assert new["spot_net"] == old["spot_net"] == -2.67 and new["date"] == old["date"] == "2026-12-02"
 
 
 def test_analyze_with_missing_spot_uses_futures_and_as_of_date(tmp_path, monkeypatch):

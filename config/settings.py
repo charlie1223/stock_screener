@@ -156,4 +156,11 @@ SCREENING_PARAMS.update({
     "vp_exhaustion_near_max_ratio": 0.95,    # 量價健康：竭盡量「接近區間最大量」的比例（filters.py:822）
     "vp_close_high_position": 0.7,           # 量價健康：換手量「收高檔」的收盤位置門檻（filters.py:845）
     "vp_history_extra_days": 5,              # 量價健康取 exhaustion_lookback_days + 5 天歷史（filters.py:788）
+    "major_holder_level": 15,                # 大戶持股只讀集保第 15 級（1,000,001 股以上）（filters.py:1669）
+    "major_holder_weeks": 4,                 # 大戶持股取最近 4 週計算連增週數（filters.py:1682）
+    "accumulation_history_days": 20,         # 法人吸籌取最近 20 個交易日的法人買賣超（filters.py:1178、institutional_tracker.py:139）
+    "accumulation_min_history_days": 5,      # 法人吸籌資料少於 5 天不判斷（institutional_tracker.py:162）
+    "accumulation_stability_days": 10,       # 法人吸籌穩定度以最近 10 天計算（institutional_tracker.py:202-207）
+    "inst_not_selling_window_days": 3,       # 法人未賣超累計近 3 日（filters.py:1837）
+    "margin_check_markets": ["TWSE"],        # 融資未暴增只判斷上市股票，舊報表 TWT93U 只有上市（src/data/fetcher.py:910）
 })

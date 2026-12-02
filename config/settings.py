@@ -148,4 +148,12 @@ SCREENING_PARAMS.update({
     "pullback_min_history_days": 60,         # 回調狀態歷史少於 60 筆不判斷（filters.py:1000）
     "rsi_history_extra_days": 15,            # RSI 取 rsi_period + 15 天歷史（filters.py:1545）
     "rsi_ma_period": 5,                      # RSI 篩選站回的均線週期 MA5（filters.py:1552）
+    "volume_ratio_avg_days": 5,              # 量比使用的均量天數（filters.py:63）
+    "vol_vs_yesterday_history_days": 3,      # 量能正常取 3 天歷史，昨量為最後一筆（filters.py:1745、:1751）
+    "volume_shrink_day_tolerance": 1.05,     # 連續縮量：當日量 < 前日量 × 此值（filters.py:1111）
+    "volume_shrink_history_extra_days": 5,   # 連續縮量取 volume_avg_days + 5 天歷史（filters.py:1096）
+    "vp_near_high_ratio": 0.98,              # 量價健康：接近 20 日最高價的判定比例（filters.py:811）
+    "vp_exhaustion_near_max_ratio": 0.95,    # 量價健康：竭盡量「接近區間最大量」的比例（filters.py:822）
+    "vp_close_high_position": 0.7,           # 量價健康：換手量「收高檔」的收盤位置門檻（filters.py:845）
+    "vp_history_extra_days": 5,              # 量價健康取 exhaustion_lookback_days + 5 天歷史（filters.py:788）
 })

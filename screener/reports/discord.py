@@ -8,6 +8,7 @@
 - 網址不出現在任何 log、例外訊息或回傳值：失敗時只記錄狀態碼或例外類別名稱
   （requests 的例外訊息會含網址，所以不記錄例外內容）。
 - 只發送最終結果；舊程式另外發送的逐步摘要（:182-226，src/main.py:142-143）未移植。
+- 呼叫端傳入資料同步的問題（sync_problems）時，說明文字最前面加一行「⚠️ 資料警示：…」（舊程式沒有）。
 """
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ MAX_FIELDS = 25          # src/notifier.py:89
 COLOR_MATCH = 0x00FF00
 COLOR_EMPTY = 0x808080
 FOOTER = {"text": "台股選股機器人"}
+WARNING_PREFIX = "⚠️ 資料警示："
+MAX_WARNING_CHARS = 500   # 警示行的長度上限（Discord 說明文字上限 4096 字）
 
 
 def _post(url: str, payload: dict) -> int:
@@ -50,13 +53,26 @@ def _fields(final: pd.DataFrame) -> list[dict]:
     return fields
 
 
-def build_payload(final: pd.DataFrame, strategy_name: str, as_of: datetime | None = None) -> dict:
+def _warning_line(sync_problems) -> str | None:
+    """資料同步問題合成一行警示；沒有問題時回 None。超過長度上限時截斷並以「…」結尾。"""
+    if not sync_problems:
+        return None
+    line = WARNING_PREFIX + "；".join(sync_problems)
+    return line if len(line) <= MAX_WARNING_CHARS else line[: MAX_WARNING_CHARS - 1] + "…"
+
+
+def build_payload(final: pd.DataFrame, strategy_name: str, as_of: datetime | None = None, *,
+                  sync_problems: list[str] | None = None) -> dict:
+    """組出 webhook 內容。sync_problems 不為空時，說明文字第一行是資料警示。"""
     embed = {"title": f"📊 {strategy_name} - 今日選股結果"}
     if final.empty:
         embed.update(description="今日無符合條件的股票", color=COLOR_EMPTY)
     else:
         embed.update(description=f"篩選時間: {as_of:%Y-%m-%d %H:%M}" if as_of else "", color=COLOR_MATCH,
                      fields=_fields(final)[:MAX_FIELDS])
+    warning = _warning_line(sync_problems)
+    if warning is not None:
+        embed["description"] = f"{warning}\n{embed['description']}" if embed["description"] else warning
     if as_of is not None:
         # 舊程式為 datetime.utcnow().isoformat()（不帶時區的 UTC）；as_of 為本地時間，換算成同樣格式
         embed["timestamp"] = as_of.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
@@ -65,12 +81,12 @@ def build_payload(final: pd.DataFrame, strategy_name: str, as_of: datetime | Non
 
 
 def notify(final: pd.DataFrame, strategy_name: str, webhook_url: str | None, *,
-           as_of: datetime | None = None, post=None) -> bool:
-    """送出選股結果；成功（HTTP 204，同 src/notifier.py:98）回 True。"""
+           as_of: datetime | None = None, sync_problems: list[str] | None = None, post=None) -> bool:
+    """送出選股結果；成功（HTTP 204，同 src/notifier.py:98）回 True。sync_problems 見 build_payload。"""
     if not webhook_url:
         logger.warning("Discord Webhook 網址未設定，不發送通知")
         return False
-    payload = build_payload(final, strategy_name, as_of)
+    payload = build_payload(final, strategy_name, as_of, sync_problems=sync_problems)
     try:
         status = (post or _post)(webhook_url, payload)
     except Exception as exc:

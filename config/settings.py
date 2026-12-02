@@ -163,4 +163,6 @@ SCREENING_PARAMS.update({
     "accumulation_stability_days": 10,       # 法人吸籌穩定度以最近 10 天計算（institutional_tracker.py:202-207）
     "inst_not_selling_window_days": 3,       # 法人未賣超累計近 3 日（filters.py:1837）
     "margin_check_markets": ["TWSE"],        # 融資未暴增只判斷上市股票，舊報表 TWT93U 只有上市（src/data/fetcher.py:910）
+    "holders_max_age_days": 21,              # 集保最新一週比交易日早超過 21 個日曆天即視為過期（無資料）
+    "quote_min_coverage": 0.9,               # 即時報價每個市場的取得比例下限，低於此值中止選股
 })

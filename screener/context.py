@@ -2,6 +2,15 @@
 
 把「當下的即時報價」與「本機資料庫裡的歷史資料」包成唯讀物件。
 篩選器只透過它取資料，所以不需要連網，也不需要知道資料存在哪裡。
+
+過期資料一律當成無資料。參考交易日（reference_day）＝建構時傳入的 latest_trading_day；
+沒有傳入時，取 session 之前日K的最新日期（不分市場）；資料庫沒有任何日K時沒有參考交易日，不做過期檢查。
+有參考交易日時，股票所屬市場的資料落後參考交易日，下列查詢回空表：
+- bars：該市場 session 前最新的日K日期早於參考交易日。
+- institutional、margin：該市場 session 前最新的報表日早於參考交易日。
+- market_daily：session 前最新一列早於參考交易日。
+holders 另有規則：該股最新一週比 session 日早超過 params["holders_max_age_days"] 個日曆天時回空表。
+valuation 不檢查：用到的是由當天收盤價與本益比換算的近四季 EPS，不會逐日變動。
 """
 from __future__ import annotations
 
@@ -29,7 +38,8 @@ def _as_float(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
 
 
 class MarketContext:
-    def __init__(self, store: Store, quotes: pd.DataFrame, session_date: str, as_of: datetime, params: dict):
+    def __init__(self, store: Store, quotes: pd.DataFrame, session_date: str, as_of: datetime, params: dict,
+                 *, latest_trading_day: str | None = None):
         self.store = store
         self.quotes = quotes
         self.session_date = session_date
@@ -39,6 +49,7 @@ class MarketContext:
         self._quotes_by_id = quotes.set_index("stock_id").to_dict("index") if not quotes.empty else {}
         self._groups: dict[str, dict[str, pd.DataFrame]] = {}
         self._report_dates: dict[str, dict[str | None, list[str]]] = {}
+        self._latest_trading_day = latest_trading_day
 
     def _by_stock(self, table: str, date_column: str = "date") -> dict[str, pd.DataFrame]:
         """整張表讀一次，依股票分組後快取。"""
@@ -46,7 +57,7 @@ class MarketContext:
             end = self._history_end if date_column == "date" else None
             frame = self.store.read(table, end=end, date_column=date_column)
             self._groups[table] = {stock_id: group for stock_id, group in frame.groupby("stock_id", sort=False)}
-            if table in ("institutional", "margin"):
+            if table in ("daily_bars", "institutional", "margin"):
                 # 報表日期：各市場（None 為全表）在 session 前出現過的日期，由舊到新
                 dates = {market: sorted(group["date"].unique()) for market, group in frame.groupby("market")}
                 dates[None] = sorted(frame["date"].unique())
@@ -62,6 +73,23 @@ class MarketContext:
             market = group["market"].iloc[-1]
         return dates.get(market, dates[None])
 
+    @property
+    def reference_day(self) -> str | None:
+        """參考交易日：傳入的 latest_trading_day；否則 session 前日K的最新日期；沒有任何日K時為 None。"""
+        if self._latest_trading_day is not None:
+            return self._latest_trading_day
+        self._by_stock("daily_bars")
+        all_dates = self._report_dates["daily_bars"][None]
+        return all_dates[-1] if all_dates else None
+
+    def _market_is_stale(self, table: str, stock_id: str, group: pd.DataFrame) -> bool:
+        """該股所屬市場在這張表 session 前的最新日期早於參考交易日時為 True；沒有參考交易日時一律 False。"""
+        reference = self.reference_day
+        if reference is None:
+            return False
+        dates = self._market_report_dates(table, stock_id, group)
+        return not dates or dates[-1] < reference
+
     def _tail(self, table: str, stock_id: str, rows: int, columns: list[str], date_column: str = "date") -> pd.DataFrame:
         group = self._by_stock(table, date_column).get(stock_id)
         if group is None:
@@ -69,6 +97,11 @@ class MarketContext:
         return group[columns].tail(rows).reset_index(drop=True)
 
     def bars(self, stock_id: str, days: int, include_today: bool = False) -> pd.DataFrame:
+        """該股 session 前最後 days 列日K（由舊到新）；include_today 時以即時報價作為最後一列。
+        該股市場的日K落後參考交易日時回空表（含 include_today）。"""
+        group = self._by_stock("daily_bars").get(stock_id)
+        if group is not None and self._market_is_stale("daily_bars", stock_id, group):
+            return _as_float(pd.DataFrame(columns=BAR_COLUMNS), BAR_COLUMNS)
         history = self._tail("daily_bars", stock_id, days, BAR_COLUMNS)
         quote = self._quotes_by_id.get(stock_id) if include_today else None
         if quote is None:
@@ -81,9 +114,9 @@ class MarketContext:
     def institutional(self, stock_id: str, days: int) -> pd.DataFrame:
         """該股落在其市場 session 前最後 days 個法人報表日的列（不補 0；視窗內沒有列 → 空表）。
         視窗以報表日期而不是該股自己的列定義：全市場每日報表中沒有某股，代表當天法人沒有交易，
-        若取該股「最後 days 列」會回溯到更早、已過時的日子。"""
+        若取該股「最後 days 列」會回溯到更早、已過時的日子。該股市場的報表落後參考交易日時回空表。"""
         group = self._by_stock("institutional").get(stock_id)
-        if group is None or days <= 0:
+        if group is None or days <= 0 or self._market_is_stale("institutional", stock_id, group):
             return _as_float(pd.DataFrame(columns=INSTITUTIONAL_COLUMNS), INSTITUTIONAL_COLUMNS)
         window = self._market_report_dates("institutional", stock_id, group)[-days:]
         rows = group[group["date"].isin(window)][INSTITUTIONAL_COLUMNS].reset_index(drop=True)
@@ -91,21 +124,29 @@ class MarketContext:
 
     def margin(self, stock_id: str, days: int = 2) -> pd.DataFrame:
         """該股最後 days 列融資資料；但該股最新一列不在其市場 session 前最新的融資報表日時回空表。
-        全市場融資報表中沒有某股，代表它當天不在報表內（例如已失去融資資格），舊的列不能當成現況。"""
+        全市場融資報表中沒有某股，代表它當天不在報表內（例如已失去融資資格），舊的列不能當成現況。
+        該股市場的融資報表落後參考交易日時也回空表。"""
         group = self._by_stock("margin").get(stock_id)
         if group is not None and not group.empty:
             report_dates = self._market_report_dates("margin", stock_id, group)
-            if group["date"].max() != report_dates[-1]:
+            if group["date"].max() != report_dates[-1] or self._market_is_stale("margin", stock_id, group):
                 group = None
         if group is None:
             return _as_float(pd.DataFrame(columns=MARGIN_COLUMNS), MARGIN_COLUMNS)
         return _as_float(group[MARGIN_COLUMNS].tail(days).reset_index(drop=True), MARGIN_COLUMNS)
 
     def holders(self, stock_id: str, weeks: int = 4) -> pd.DataFrame:
+        """該股 session 前最近 weeks 週的集保資料。最新一週比 session 日早超過
+        params["holders_max_age_days"] 個日曆天時回空表（params 沒有這個鍵時不檢查）。"""
         group = self._by_stock("holders_weekly").get(stock_id)
         if group is None:
             return pd.DataFrame(columns=HOLDER_COLUMNS)
         recent_dates = sorted(group["date"].unique())[-weeks:]
+        max_age = self.params.get("holders_max_age_days")
+        if max_age is not None and recent_dates:
+            age = date.fromisoformat(self.session_date) - date.fromisoformat(recent_dates[-1])
+            if age.days > max_age:
+                return pd.DataFrame(columns=HOLDER_COLUMNS)
         return group[group["date"].isin(recent_dates)][HOLDER_COLUMNS].reset_index(drop=True)
 
     def revenue(self, stock_id: str, months: int = 13) -> pd.DataFrame:
@@ -138,4 +179,9 @@ class MarketContext:
         return None if quote is None else {"stock_id": stock_id, **quote}
 
     def market_daily(self, days: int = 2) -> pd.DataFrame:
-        return self.store.read("market_daily", end=self._history_end).tail(days).reset_index(drop=True)
+        """session 前最近 days 列大盤資料；最新一列早於參考交易日時回空表（外資動向因此判為資料不足）。"""
+        rows = self.store.read("market_daily", end=self._history_end).tail(days).reset_index(drop=True)
+        reference = self.reference_day
+        if reference is not None and not rows.empty and rows["date"].iloc[-1] < reference:
+            return rows.iloc[0:0]
+        return rows

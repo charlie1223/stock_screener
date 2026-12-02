@@ -283,3 +283,128 @@ def test_margin_stale_latest_row_gives_empty_frame(report_ctx):
         frame = report_ctx.margin(stock_id)
         assert frame.empty and list(frame.columns) == ["date", "margin_prev", "margin_balance", "margin_limit"], stock_id
         _assert_float(frame, ["margin_prev", "margin_balance", "margin_limit"])
+
+
+# ---- 過期資料：某市場的資料落後參考交易日時回空表（見 MarketContext 說明） ----
+
+STALE_TWSE_INST = "2026-11-20"   # 上市法人報表停在 11-20，其他資料持續到 12-02
+
+
+def _bdays(end: str, count: int) -> list[str]:
+    return [day.strftime("%Y-%m-%d") for day in pd.bdate_range(end=end, periods=count)]
+
+
+@pytest.fixture
+def stale_store(tmp_path):
+    """上市 2330 與上櫃 6488 的日K都到 12-02；上市法人停在 11-20、上櫃法人到 12-02；
+    融資兩市場都到 12-02；market_daily 到 12-02；集保最新一週 11-27。"""
+    s = Store(tmp_path / "stale.db")
+    bars = [[d, sid, market, 10.0, 11.0, 9.0, 10.0, 100.0, 1e6]
+            for sid, market in (("2330", "TWSE"), ("6488", "TPEX")) for d in _bdays("2026-12-02", 10)]
+    s.upsert("daily_bars", pd.DataFrame(bars, columns=["date", "stock_id", "market", "open", "high", "low", "close",
+                                                       "volume", "value"]))
+    inst = _inst_rows("2330", "TWSE", _bdays(STALE_TWSE_INST, 5), 10.0) \
+        + _inst_rows("6488", "TPEX", _bdays("2026-12-02", 5), 10.0)
+    s.upsert("institutional", pd.DataFrame(inst, columns=["date", "stock_id", "market", "foreign_net", "trust_net",
+                                                          "dealer_net", "total_net"]))
+    margin = [[d, sid, market, 100.0, 101.0, 1000.0]
+              for sid, market in (("2330", "TWSE"), ("6488", "TPEX")) for d in _bdays("2026-12-02", 3)]
+    s.upsert("margin", pd.DataFrame(margin, columns=["date", "stock_id", "market", "margin_prev", "margin_balance",
+                                                     "margin_limit"]))
+    s.upsert("market_daily", pd.DataFrame({"date": _bdays("2026-12-02", 3), "foreign_spot_net": [1e9, 2e9, 3e9],
+                                           "futures_foreign_oi_net": [100.0, 200.0, 300.0]}))
+    s.upsert("holders_weekly", pd.DataFrame({"date": ["2026-11-20", "2026-11-27"], "stock_id": "2330", "level": 15,
+                                             "holders": 10, "shares": 1e6, "pct": [50.0, 51.0]}))
+    s.upsert("stock_info", pd.DataFrame(
+        [["2330", "台積電", "TWSE", "半導體業", 1e9, "2026-12-02"], ["6488", "環球晶", "TPEX", "半導體業", 1e9, "2026-12-02"]],
+        columns=["stock_id", "name", "market", "industry", "shares_issued", "updated_at"]))
+    yield s
+    s.close()
+
+
+QUOTES_2 = pd.DataFrame(
+    [["2330", "台積電", 10.0, 10.0, 10.0, 10.0, 100.0, 10.0, 0.0, "TWSE"],
+     ["6488", "環球晶", 10.0, 10.0, 10.0, 10.0, 100.0, 10.0, 0.0, "TPEX"]],
+    columns=["stock_id", "stock_name", "price", "open", "high", "low", "volume", "prev_close", "change_pct", "market"],
+)
+
+
+def _stale_ctx(store, params=None, **kwargs):
+    return MarketContext(store, QUOTES_2, SESSION, AS_OF, params or {"holders_max_age_days": 21}, **kwargs)
+
+
+def test_institutional_of_a_market_behind_the_reference_day_is_empty(stale_store):
+    ctx = _stale_ctx(stale_store)        # 參考交易日＝日K最新日期 12-02
+    assert ctx.institutional("2330", days=3).empty                      # 上市法人停在 11-20
+    assert _dates(ctx.institutional("6488", days=3)) == _bdays("2026-12-02", 3)   # 上櫃不受影響
+
+
+def test_institutional_not_selling_reports_no_data_for_the_stale_market(stale_store):
+    from config.settings import SCREENING_PARAMS
+    from screener.screeners.base import NO_DATA, PASS
+    from screener.screeners.chips import InstitutionalNotSellingScreener
+
+    ctx = _stale_ctx(stale_store, params=dict(SCREENING_PARAMS))
+    screener = InstitutionalNotSellingScreener(dict(SCREENING_PARAMS))
+    verdicts = {}
+    for stock_id in ("2330", "6488"):
+        row = QUOTES_2.set_index("stock_id").loc[stock_id].copy()
+        row["stock_id"] = stock_id
+        verdicts[stock_id] = screener.evaluate(row, ctx).status
+    assert verdicts == {"2330": NO_DATA, "6488": PASS}
+
+
+def test_bars_are_empty_when_latest_trading_day_is_newer_than_the_bars(stale_store):
+    assert not _stale_ctx(stale_store).bars("2330", days=5).empty
+    ctx = _stale_ctx(stale_store, latest_trading_day="2026-12-03")
+    assert ctx.bars("2330", days=5).empty and ctx.bars("6488", days=5).empty
+    _assert_float(ctx.bars("2330", days=5), BAR_NUMERIC)
+
+
+def test_bars_of_one_lagging_market_are_empty(stale_store):
+    stale_store.upsert("daily_bars", pd.DataFrame(
+        [["2026-12-03", "2330", "TWSE", 10.0, 11.0, 9.0, 10.0, 100.0, 1e6]],
+        columns=["date", "stock_id", "market", "open", "high", "low", "close", "volume", "value"]))
+    ctx = MarketContext(stale_store, QUOTES_2, "2026-12-04", datetime(2026, 12, 4, 13, 5), {"holders_max_age_days": 21})
+    assert len(ctx.bars("2330", days=5)) == 5          # 上市日K到 12-03（參考交易日）
+    assert ctx.bars("6488", days=5).empty              # 上櫃日K停在 12-02
+    assert ctx.bars("6488", days=5, include_today=True).empty
+
+
+def test_margin_of_a_market_behind_the_reference_day_is_empty(stale_store):
+    ctx = _stale_ctx(stale_store)
+    assert len(ctx.margin("2330")) == 2
+    ctx = _stale_ctx(stale_store, latest_trading_day="2026-12-03")
+    assert ctx.margin("2330").empty and ctx.margin("6488").empty
+
+
+def test_market_daily_older_than_the_reference_day_is_empty(stale_store):
+    assert len(_stale_ctx(stale_store).market_daily(days=2)) == 2
+    assert _stale_ctx(stale_store, latest_trading_day="2026-12-03").market_daily(days=2).empty
+
+
+def test_sentiment_reports_insufficient_data_when_market_daily_is_stale(stale_store):
+    from screener.market import sentiment
+
+    result = sentiment.analyze(_stale_ctx(stale_store, latest_trading_day="2026-12-03"))
+    assert result["sentiment"] == sentiment.SENTIMENT_UNKNOWN
+
+
+def test_holders_older_than_the_limit_are_empty(stale_store):
+    # 最新一週 11-27，session 12-03：相差 6 天
+    assert len(_stale_ctx(stale_store, params={"holders_max_age_days": 21}).holders("2330")) == 2
+    assert len(_stale_ctx(stale_store, params={"holders_max_age_days": 6}).holders("2330")) == 2
+    frame = _stale_ctx(stale_store, params={"holders_max_age_days": 5}).holders("2330")
+    assert frame.empty and list(frame.columns) == ["date", "level", "holders", "shares", "pct"]
+
+
+def test_without_bars_and_without_latest_trading_day_no_staleness_check_is_made(report_ctx):
+    # report_ctx 沒有日K：沒有參考交易日，法人與融資照舊（同上方 report_ctx 的各案例）
+    assert report_ctx.reference_day is None
+    assert _dates(report_ctx.institutional("FULL", days=3)) == ["2026-11-27", "2026-12-01", "2026-12-02"]
+    assert _dates(report_ctx.margin("OTC")) == ["2026-11-30", "2026-12-01"]
+
+
+def test_reference_day_is_latest_bar_before_session_or_the_given_day(stale_store):
+    assert _stale_ctx(stale_store).reference_day == "2026-12-02"
+    assert _stale_ctx(stale_store, latest_trading_day="2026-12-01").reference_day == "2026-12-01"

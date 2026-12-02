@@ -71,3 +71,32 @@ def test_failure_returns_false_and_never_reveals_webhook(caplog):
     assert discord.notify(_final(1), "策略", FAKE_URL, post=FakePost(error=error)) is False
     assert "example.invalid" not in caplog.text
     assert "404" in caplog.text and "RuntimeError" in caplog.text
+
+
+PROBLEMS = ["已略過資料同步", "缺最近一個交易日的資料集：twse_institutional、tpex_margin", "同步錯誤 2 則"]
+
+
+def _description(final, **kwargs):
+    post = FakePost()
+    assert discord.notify(final, "策略", FAKE_URL, as_of=AS_OF, post=post, **kwargs) is True
+    (embed,) = post.calls[0][1]["embeds"]
+    return embed["description"]
+
+
+def test_payload_has_one_warning_line_when_given_sync_problems():
+    for final in (_final(3), pd.DataFrame()):
+        lines = _description(final, sync_problems=PROBLEMS).split("\n")
+        warnings = [line for line in lines if line.startswith("⚠️ 資料警示")]
+        assert warnings == ["⚠️ 資料警示：已略過資料同步；缺最近一個交易日的資料集：twse_institutional、tpex_margin；同步錯誤 2 則"]
+        assert lines[0] == warnings[0]
+
+
+def test_payload_has_no_warning_line_when_clean():
+    assert _description(_final(3), sync_problems=[]) == "篩選時間: 2026-12-03 13:05"
+    assert _description(pd.DataFrame(), sync_problems=None) == "今日無符合條件的股票"
+    assert "資料警示" not in str(discord.build_payload(_final(3), "策略", AS_OF))
+
+
+def test_warning_line_is_capped_in_length():
+    line = _description(_final(1), sync_problems=["x" * 3000]).split("\n")[0]
+    assert line.startswith("⚠️ 資料警示：") and len(line) <= discord.MAX_WARNING_CHARS

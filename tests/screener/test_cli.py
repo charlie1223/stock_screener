@@ -159,7 +159,8 @@ def test_run_aborts_with_code_3_when_quotes_are_stale(tmp_path, small_db, fake_s
 def test_run_continues_with_stale_quotes_when_allowed(tmp_path, small_db, fake_sync, monkeypatch, capsys):
     contexts = []
     real_context = cli.MarketContext
-    monkeypatch.setattr(cli, "MarketContext", lambda *args: contexts.append(args) or real_context(*args))
+    monkeypatch.setattr(cli, "MarketContext",
+                        lambda *args, **kwargs: contexts.append(args) or real_context(*args, **kwargs))
     out = tmp_path / "out"
     code = _run("left", small_db, out, FakeClient(SMALL_QUOTES), as_of=NEXT_DAY, allow_stale_quotes=True)
     assert code == 0
@@ -220,7 +221,7 @@ def test_run_notifies_with_flag_using_webhook_from_environment(tmp_path, small_d
     assert _run("right", small_db, tmp_path / "out", FakeClient(SMALL_QUOTES), notify=True) == 0
     ((args, kwargs),) = no_notify
     assert args[1] == right.NAME and args[2] == "https://example.invalid/fake-webhook"
-    assert kwargs == {"as_of": EQ_AS_OF}
+    assert kwargs == {"as_of": EQ_AS_OF, "sync_problems": []}
 
 
 def test_run_right_mode_adds_rank_column(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
@@ -405,3 +406,57 @@ def test_only_cli_reads_current_time():
         for line in clock_reads(path.read_text(encoding="utf-8"))
     ]
     assert offenders == [], f"這些位置直接讀取了現在時間：{offenders}"
+
+
+# ---- 同步缺漏：執行繼續、輸出照寫，結束碼 5；參考交易日交給 MarketContext；通知附警示 ----
+
+def _capture_context(monkeypatch):
+    contexts = []
+    real_context = cli.MarketContext
+    monkeypatch.setattr(cli, "MarketContext",
+                        lambda *args, **kwargs: contexts.append((args, kwargs)) or real_context(*args, **kwargs))
+    return contexts
+
+
+@pytest.mark.parametrize("report", [
+    SyncReport(trading_days=["2026-12-01"], errors=["twse_margin 2026-12-01：連線逾時"]),
+    SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_institutional"]),
+], ids=["error", "missing_latest"])
+def test_run_returns_5_and_still_writes_outputs_when_sync_has_problems(tmp_path, sample_db, sample_quotes,
+                                                                       monkeypatch, report, capsys):
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == cli.EXIT_INCOMPLETE_DATA == 5
+    files = _files(out)
+    assert "20261202/foreign_sentiment.csv" in files
+    assert "20261202/screener_left_131000.csv" in files
+    assert "20261202/steps_left_131000/summary.csv" in files
+    assert "⚠️" in capsys.readouterr().out
+
+
+def test_run_returns_0_when_sync_is_clean_and_when_sync_is_skipped(tmp_path, small_db, monkeypatch):
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(trading_days=["2026-12-01"])))
+    assert _run("left", small_db, tmp_path / "a", FakeClient(SMALL_QUOTES)) == 0
+    assert _run("left", small_db, tmp_path / "b", FakeClient(SMALL_QUOTES), skip_sync=True) == 0
+
+
+def test_run_passes_latest_trading_day_of_this_runs_sync_to_the_context(tmp_path, small_db, monkeypatch):
+    contexts = _capture_context(monkeypatch)
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(trading_days=["2026-12-01", "2026-11-30"])))
+    assert _run("left", small_db, tmp_path / "a", FakeClient(SMALL_QUOTES)) == 0
+    # 同步沒找到交易日（真正的 sync 此時會把日K列為缺最新資料）
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(missing_latest=["twse_daily_bars"])))
+    assert _run("left", small_db, tmp_path / "b", FakeClient(SMALL_QUOTES)) == 5
+    assert _run("left", small_db, tmp_path / "c", FakeClient(SMALL_QUOTES), skip_sync=True) == 0
+    assert [kwargs["latest_trading_day"] for _, kwargs in contexts] == ["2026-12-01", None, None]
+
+
+def test_run_notification_carries_sync_problems(tmp_path, small_db, no_notify, monkeypatch):
+    monkeypatch.setenv(cli.WEBHOOK_ENV, "https://example.invalid/fake-webhook")
+    report = SyncReport(trading_days=["2026-12-01"], errors=["e1", "e2"], missing_latest=["twse_margin"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    assert _run("left", small_db, tmp_path / "a", FakeClient(SMALL_QUOTES), notify=True) == 5
+    assert _run("left", small_db, tmp_path / "b", FakeClient(SMALL_QUOTES), notify=True, skip_sync=True) == 0
+    (_, first), (_, second) = no_notify
+    assert first["sync_problems"] == ["缺最近一個交易日的資料集：twse_margin", "同步錯誤 2 則"]
+    assert second["sync_problems"] == ["已略過資料同步（--skip-sync）"]

@@ -42,6 +42,7 @@ EXIT_SYNC_ERRORS = 1          # 只用於 sync 子指令：同步回報有錯誤
 EXIT_NO_STOCK_LIST = 2
 EXIT_STALE_QUOTES = 3
 EXIT_QUOTES_FAILED = 4
+EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步有錯誤或缺最近一個交易日的資料
 
 
 def _stock_list(store: Store) -> pd.DataFrame:
@@ -57,9 +58,22 @@ def _candidates(store: Store, quotes_frame: pd.DataFrame) -> pd.DataFrame:
     return candidates.reset_index(drop=True)
 
 
+def _sync_problems(sync_report) -> list[str]:
+    """本次同步的問題，給通知用的簡短文字；None 表示略過同步。沒有問題時回空清單。"""
+    if sync_report is None:
+        return ["已略過資料同步（--skip-sync）"]
+    problems = []
+    if sync_report.missing_latest:
+        problems.append(f"缺最近一個交易日的資料集：{'、'.join(sync_report.missing_latest)}")
+    if sync_report.errors:
+        problems.append(f"同步錯誤 {len(sync_report.errors)} 則")
+    return problems
+
+
 def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, client,
         allow_stale_quotes: bool = False, skip_sync: bool = False, notify: bool = False) -> int:
-    """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何 CSV。"""
+    """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何 CSV。
+    本次同步有錯誤或缺最近一個交易日的資料時，選股照常完成並寫出輸出，但回 5（EXIT_INCOMPLETE_DATA）。"""
     strategy = STRATEGIES[mode]
     today = as_of.date().isoformat()
     # 1. 開啟資料庫
@@ -87,13 +101,16 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
                 print(f"{message}；非交易時段請加 --allow-stale-quotes")
                 return EXIT_STALE_QUOTES
             print(f"⚠️  {message}；依 --allow-stale-quotes 以 {quotes.session_date} 作為交易日繼續")
-        # 5. 補齊歷史資料
+        # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料
+        latest_trading_day = None
         if not skip_sync:
             sync_report = sync_store(store, client, quotes.session_date, as_of)
+            latest_trading_day = sync_report.trading_days[0] if sync_report.trading_days else None
         # 6. 候選股
         candidates = _candidates(store, quotes.frame)
         # 7. 市場資料與大盤
-        ctx = MarketContext(store, quotes.frame, quotes.session_date, as_of, settings.SCREENING_PARAMS)
+        ctx = MarketContext(store, quotes.frame, quotes.session_date, as_of, settings.SCREENING_PARAMS,
+                            latest_trading_day=latest_trading_day)
         market_sentiment = sentiment.analyze(ctx)
         market_index = index_status.check(ctx)
         # 8. 篩選；右側依漲幅排名
@@ -113,9 +130,11 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         print(f"最終結果已儲存至: {final_path}")         # src/main.py:135
         # 11. 通知（只有指定 --notify 才發送）
         if notify:
-            discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of)
-        # 12. 完成
-        return EXIT_OK
+            discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
+                           sync_problems=_sync_problems(sync_report))
+        # 12. 完成；同步有缺漏時以結束碼 5 標示
+        incomplete = sync_report is not None and bool(sync_report.errors or sync_report.missing_latest)
+        return EXIT_INCOMPLETE_DATA if incomplete else EXIT_OK
     finally:
         store.close()
 

@@ -1,0 +1,461 @@
+"""舊程式（src/）的測試替身與執行器，供新舊篩選器等價測試使用。
+
+原則：替身交給舊程式的資料，格式、單位、日期範圍都要和生產環境中舊程式實際收到的一樣，
+只把來源換成等價測試資料庫（經 MarketContext 讀取）。每個方法的 docstring 註明對應的舊程式位置。
+
+舊程式取資料有兩條路：
+1. DataFetcher 的方法（get_historical_data 等）→ 由 FakeDataFetcher 的同名方法回答。
+2. 篩選器與 InstitutionalTracker 直接以 requests.get 打 FinMind → run_legacy 把 requests.get
+   換成 FakeDataFetcher.finmind_get，依 dataset 參數組出 FinMind 格式的回應。
+
+資料來源本身的已知差異（不是邏輯差異）見設計文件 8.4 節與任務 11 回報。
+"""
+from __future__ import annotations
+
+import datetime as datetime_module
+import functools
+import inspect
+import tempfile
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+import src.data.fetcher as legacy_fetcher_module
+import src.institutional_tracker as legacy_tracker_module
+import src.screeners.filters as legacy_filters_module
+
+FINMIND_URL = "https://api.finmindtrade.com/api/v4/data"
+
+
+def _shares(lots) -> int:
+    """張 → 股。資料庫的張數由交易所股數 ÷ 1000 而來，四捨五入即可還原原始股數。"""
+    return int(round(float(lots) * 1000))
+
+
+def _recorded(method):
+    """替身方法出錯時先記下來再丟出：舊程式多處以 except Exception 吞掉例外（例如 filters.py:1575），
+    不記下來的話替身的錯誤會被當成「無資料」而默默通過測試。"""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as exc:
+            self.errors.append(f"{method.__name__}{args}: {exc!r}")
+            raise
+
+    return wrapper
+
+
+class _FinMindResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+        self.status_code = 200
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class FakeDataFetcher:
+    """以等價測試資料庫供應資料的 DataFetcher 替身。方法名稱、參數、回傳格式與單位都要和
+    src/data/fetcher.py 的同名方法一致；每個方法的 docstring 註明對應的舊程式行號。
+
+    「現在」一律是 ctx.as_of；歷史資料只到 session_date 的前一天（盤中 FinMind 與交易所盤後報表
+    都還沒有當日資料）。"""
+
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.as_of: datetime = ctx.as_of
+        self.session_date: str = ctx.session_date
+        self.history_end = (date.fromisoformat(ctx.session_date) - timedelta(days=1)).isoformat()
+        self.errors: list[str] = []
+        self.calls: list[str] = []
+        self._tables: dict[str, dict[str, pd.DataFrame]] = {}
+        self._hist_cache: dict[tuple[str, int], pd.DataFrame] = {}
+        self._margin_cache: pd.DataFrame | None = None
+
+    # ---------- 內部 ----------
+
+    def __getattr__(self, name):
+        # 舊程式呼叫了替身沒有實作的 DataFetcher 方法：記下來，讓 run_legacy 事後報錯
+        if name.startswith("_"):
+            raise AttributeError(name)
+        self.__dict__.setdefault("errors", []).append(f"替身沒有實作 DataFetcher.{name}")
+        raise AttributeError(f"FakeDataFetcher 沒有實作 {name}")
+
+    def _by_stock(self, table: str, date_column: str = "date") -> dict[str, pd.DataFrame]:
+        if table not in self._tables:
+            end = self.history_end if date_column == "date" else None
+            frame = self.ctx.store.read(table, end=end, date_column=date_column)
+            self._tables[table] = {sid: group.reset_index(drop=True) for sid, group in frame.groupby("stock_id", sort=False)}
+        return self._tables[table]
+
+    def _rows(self, table: str, stock_id: str, start: str, end: str) -> pd.DataFrame:
+        group = self._by_stock(table).get(stock_id)
+        if group is None:
+            return pd.DataFrame()
+        return group[(group["date"] >= start) & (group["date"] <= end)].reset_index(drop=True)
+
+    def _today(self) -> str:
+        return self.as_of.strftime("%Y-%m-%d")
+
+    def _days_ago(self, days: int) -> str:
+        return (self.as_of - timedelta(days=days)).strftime("%Y-%m-%d")
+
+    # ---------- DataFetcher 方法 ----------
+
+    @_recorded
+    def get_historical_data(self, stock_id: str, days: int = 60) -> pd.DataFrame:
+        """對應 src/data/fetcher.py:476-499 與 FinMind 路徑 :501-548。
+
+        - 查詢區間：start_date = 現在 − days×2 個日曆天、end_date = 現在（:504-505），兩端含。
+          盤中 FinMind 尚無當日資料，因此實際上只到 session_date 前一天。
+        - 欄位：FinMind 的 Trading_Volume／max／min 改名為 volume／high／low（:540-546），
+          只留 [date, open, high, low, close, volume]，依日期由舊到新，再取最後 days 筆（:548）；
+          tail 保留原索引，與生產環境相同。
+        - 單位：volume 是**股**（FinMind Trading_Volume，int）；舊篩選器自己 ÷1000（filters.py:68、:798、:1104、:1751）。
+          資料庫存張，這裡 ×1000 還原。
+        - date 是 YYYY-MM-DD 字串；價格為 float。
+        - 查無資料：空 DataFrame（:486、:533-535；生產環境此時會改打 TWSE 備援 :493-494，替身不模擬網路備援）。
+        """
+        self.calls.append(f"get_historical_data({stock_id}, {days})")
+        key = (stock_id, days)
+        if key in self._hist_cache:
+            return self._hist_cache[key]
+        rows = self._rows("daily_bars", stock_id, self._days_ago(days * 2), self._today())
+        if rows.empty:
+            return pd.DataFrame()
+        frame = pd.DataFrame({
+            "date": rows["date"].astype(str),
+            "open": rows["open"].astype("float64"),
+            "high": rows["high"].astype("float64"),
+            "low": rows["low"].astype("float64"),
+            "close": rows["close"].astype("float64"),
+            "volume": [_shares(v) if pd.notna(v) else None for v in rows["volume"]],
+        })
+        if frame["volume"].notna().all():
+            frame["volume"] = frame["volume"].astype("int64")
+        frame = frame.tail(days)
+        self._hist_cache[key] = frame
+        return frame
+
+    @_recorded
+    def get_market_cap_data(self) -> pd.DataFrame:
+        """對應 src/data/fetcher.py:718-746（FinMind 路徑 :724-741）。
+
+        回傳 [stock_id, market_cap]，market_cap 單位億元（:740 market_value ÷ 1e8），每檔一列。
+        替身的市值＝發行股數（stock_info.shares_issued）× 即時報價現價 ÷ 1e8，與新程式（任務 13）同一個定義，
+        讓等價測試比對的是篩選邏輯。生產環境的實況不同：FinMind 免費方案拒絕此資料集，
+        備援 :746→:753 呼叫未定義的 _get_headers 而回空表，舊篩選器改走成交額估算（filters.py:162-171）；
+        見設計文件 8.4。查不到股數或報價的股票不列出（舊篩選器 merge 後 dropna 淘汰，filters.py:158-160）。
+        """
+        self.calls.append("get_market_cap_data()")
+        info = self.ctx.store.read("stock_info")
+        rows = []
+        for stock_id, shares in zip(info["stock_id"], info["shares_issued"]):
+            quote = self.ctx.quote(stock_id)
+            if pd.isna(shares) or quote is None or pd.isna(quote.get("price")):
+                continue
+            rows.append({"stock_id": stock_id, "market_cap": float(shares) * float(quote["price"]) / 100_000_000})
+        return pd.DataFrame(rows, columns=["stock_id", "market_cap"])
+
+    @_recorded
+    def get_shares_outstanding(self) -> pd.DataFrame:
+        """對應 src/data/fetcher.py:859-888（FinMind TaiwanStockShareholding，取最近 30 天內最新一天）。
+
+        回傳 [stock_id, NumberOfSharesIssued]（:884），股數單位為股（int）。
+        替身取 stock_info.shares_issued；查不到股數的股票不列出，舊篩選器改用歷史量估算（filters.py:117-125）。
+        """
+        self.calls.append("get_shares_outstanding()")
+        info = self.ctx.store.read("stock_info")
+        info = info[info["shares_issued"].notna()]
+        return pd.DataFrame({
+            "stock_id": info["stock_id"].astype(str).tolist(),
+            "NumberOfSharesIssued": [int(round(v)) for v in info["shares_issued"]],
+        }, columns=["stock_id", "NumberOfSharesIssued"])
+
+    @_recorded
+    def get_margin_trading(self) -> pd.DataFrame:
+        """對應 src/data/fetcher.py:890-958（TWSE TWT93U，只有上市）。
+
+        - 從「今天」往回試 0–5 個日曆天（:908-909），取第一個有資料的日子。盤中當日報表尚未公布，
+          所以實際取到 session_date 之前最近一個有資料的交易日。
+        - 回傳 [stock_id, stock_name, margin_prev, margin_today, margin_change, margin_change_pct]（:938-945）；
+          餘額為 int（parse_int，:926-934），margin_change = 今日 − 前日，
+          margin_change_pct = 前日 > 0 時 (今日−前日)/前日×100 否則 0.0，round 2 位（:936、:944）。
+        - 只含上市（TWT93U 是證交所報表）；上櫃股票不在表中，舊篩選器 merge 後視為無資料保留。
+        - 一次抓完後快取（:904-905、:949）；完全抓不到回空 DataFrame（:957）。
+        替身的資料取自資料庫 margin 表（證交所 MI_MARGN 融資「前日餘額」「今日餘額」）。
+        """
+        self.calls.append("get_margin_trading()")
+        if self._margin_cache is not None:
+            return self._margin_cache
+        columns = ["stock_id", "stock_name", "margin_prev", "margin_today", "margin_change", "margin_change_pct"]
+        frame = self.ctx.store.read("margin", end=self.history_end)
+        frame = frame[frame["market"] == "TWSE"]
+        names = self.ctx.store.read("stock_info").set_index("stock_id")["name"].to_dict()
+        for offset in range(0, 6):
+            day = self._days_ago(offset)
+            today = frame[frame["date"] == day]
+            if today.empty:
+                continue
+            rows = []
+            for stock_id, prev, balance in zip(today["stock_id"], today["margin_prev"], today["margin_balance"]):
+                margin_prev = 0 if pd.isna(prev) else int(round(prev))
+                margin_today = 0 if pd.isna(balance) else int(round(balance))
+                change = margin_today - margin_prev
+                pct = (change / margin_prev * 100) if margin_prev > 0 else 0.0
+                rows.append({
+                    "stock_id": stock_id, "stock_name": names.get(stock_id, ""),
+                    "margin_prev": margin_prev, "margin_today": margin_today,
+                    "margin_change": change, "margin_change_pct": round(pct, 2),
+                })
+            self._margin_cache = pd.DataFrame(rows, columns=columns)
+            return self._margin_cache
+        self._margin_cache = pd.DataFrame()
+        return self._margin_cache
+
+    @_recorded
+    def get_institutional_investors(self, stock_id: str, days: int = 5) -> dict:
+        """對應 src/data/fetcher.py:1079-1102 的回傳約定（單位張），計算方式照官方報表路徑 :1678-1751。
+
+        - 從「今天」往回看 days×2 個日曆天（:1687-1688），收集有該股資料的日子，滿 days 天就停（:1704-1705）。
+        - 每天各類法人淨額 = 股數 // 1000（向下取整，:1699-1702），today 為最近一天（:1738-1742），
+          sum_days 為各天取整後相加（:1745-1749）。total 取報表的三大法人合計（:1702），不是三類相加。
+        - 一天都沒有回 {}（:1726-1727）。
+        生產環境中兩條路都拿不到這個結果：FinMind 路徑（:1104-1170）以中文「外資／投信／自營商」比對
+        FinMind 的英文 name（Foreign_Investor 等），恆為 0；官方路徑呼叫未定義的 _get_headers（:1547）而回 {}。
+        替身依方法 docstring 的約定與官方路徑的算法供應資料，讓等價測試比對的是篩選邏輯。
+        """
+        self.calls.append(f"get_institutional_investors({stock_id}, {days})")
+        group = self._by_stock("institutional").get(stock_id)
+        if group is None:
+            return {}
+        by_date = group.set_index("date")
+        collected = []
+        for offset in range(days * 2):
+            day = self._days_ago(offset)
+            if day not in by_date.index:
+                continue
+            row = by_date.loc[day]
+            collected.append({
+                key: (0 if pd.isna(row[column]) else _shares(row[column])) // 1000
+                for key, column in (("foreign", "foreign_net"), ("investment_trust", "trust_net"),
+                                    ("dealer", "dealer_net"), ("total", "total_net"))
+            })
+            if len(collected) >= days:
+                break
+        if not collected:
+            return {}
+        return {
+            key: {"today": int(collected[0][key]), "sum_days": int(sum(day[key] for day in collected))}
+            for key in ("foreign", "investment_trust", "dealer", "total")
+        }
+
+    # ---------- FinMind 直接呼叫（requests.get 的替身） ----------
+
+    def finmind_get(self, url, params=None, timeout=None, **kwargs):
+        """取代 requests.get。只回答舊篩選器與 InstitutionalTracker 直接打的四個 FinMind 資料集；
+        其他網址一律記錄為錯誤（舊程式會吞掉例外，所以不能只靠丟例外）。"""
+        params = dict(params or {})
+        dataset = params.get("dataset")
+        self.calls.append(f"requests.get({url}, dataset={dataset}, data_id={params.get('data_id')})")
+        builders = {
+            "TaiwanStockMonthRevenue": self._finmind_revenue,
+            "TaiwanStockFinancialStatements": self._finmind_eps,
+            "TaiwanStockHoldingSharesPer": self._finmind_holders,
+            "TaiwanStockInstitutionalInvestorsBuySell": self._finmind_institutional,
+        }
+        if url != FINMIND_URL or dataset not in builders:
+            self.errors.append(f"未預期的 requests.get：{url} {params}")
+            raise AssertionError(f"等價測試替身不支援的請求：{url} dataset={dataset}")
+        try:
+            records = builders[dataset](str(params["data_id"]))
+        except Exception as exc:
+            self.errors.append(f"finmind {dataset} {params.get('data_id')}: {exc!r}")
+            raise
+        start, end = params.get("start_date", "0000-00-00"), params.get("end_date", "9999-99-99")
+        records = [r for r in records if start <= r["date"] <= end]
+        return _FinMindResponse({"msg": "success", "status": 200, "data": records})
+
+    def _finmind_revenue(self, stock_id: str) -> list[dict]:
+        """TaiwanStockMonthRevenue，舊程式 src/screeners/filters.py:1286-1346 讀取。
+
+        FinMind 每月一列：date＝營收月份的次月 1 日、revenue（元）、revenue_month、revenue_year，
+        沒有年增率欄位，所以舊程式走手動計算（:1320-1328）：第 i 列與第 i−12 列比較，至少要 13 列。
+        資料庫每檔只有交易所月報給的「當月營收、去年同月營收」（千元）。替身組出連續月份：
+        資料庫有的月份放當月營收，去年同月若資料庫沒有則放 revenue_last_year，其餘月份 revenue 為空。
+        如此舊程式算出的最新年增率 = (當月 − 去年同月) / 去年同月 × 100，與 yoy_pct 同義。
+        若設定 revenue_months_positive 大於 1，舊程式需要更早月份的年增率，而資料庫只累積了開始存檔後的月份。
+        """
+        group = self._by_stock("revenue_monthly", date_column="year_month").get(stock_id)
+        if group is None or group.empty:
+            return []
+        values: dict[str, float | None] = {}
+        for ym, revenue, last_year in zip(group["year_month"], group["revenue"], group["revenue_last_year"]):
+            values[ym] = None if pd.isna(revenue) else float(revenue) * 1000
+            prior = _shift_month(ym, -12)
+            if prior not in values and pd.notna(last_year):
+                values.setdefault(prior, float(last_year) * 1000)
+        months = _month_range(min(values), max(values))
+        return [
+            {
+                "date": f"{_shift_month(ym, 1)}-01", "stock_id": stock_id, "country": "Taiwan",
+                "revenue": values.get(ym), "revenue_month": int(ym[5:]), "revenue_year": int(ym[:4]),
+            }
+            for ym in months
+        ]
+
+    def _finmind_eps(self, stock_id: str) -> list[dict]:
+        """TaiwanStockFinancialStatements 的 EPS 列，舊程式 src/screeners/filters.py:1408-1455 讀取：
+        取 type == "EPS" 的最後 4 列加總（:1440-1445），≤ 0 視為虧損（:1447-1448）。
+
+        資料庫只有交易所前一日的本益比與收盤價（MarketContext.valuation）。替身以 eps_ttm（收盤價 ÷ 本益比）
+        的四分之一作為最近四季各季 EPS；本益比為空或 ≤ 0（交易所不計算：近四季純益為 0 或負）時給
+        合計為負的四季；查不到估值或有本益比卻查不到收盤價時回空資料（舊程式視為無資料保留）。
+        各季日期取 as_of 前 45 天以前最近的四個季底（季報公告期限），都在舊程式的 400 天查詢區間內。
+        """
+        valuation = self.ctx.valuation(stock_id)
+        if valuation is None:
+            return []
+        pe = valuation["pe"]
+        if pe is None or pe <= 0:
+            quarterly = -0.25
+        elif valuation["eps_ttm"] is None:
+            return []
+        else:
+            quarterly = valuation["eps_ttm"] / 4
+        quarters = _recent_quarter_ends(self.as_of.date() - timedelta(days=45), 4)
+        return [
+            {"date": quarter, "stock_id": stock_id, "type": "EPS", "value": quarterly, "origin_name": "基本每股盈餘（元）"}
+            for quarter in reversed(quarters)
+        ]
+
+    def _finmind_holders(self, stock_id: str) -> list[dict]:
+        """TaiwanStockHoldingSharesPer，舊程式 src/screeners/filters.py:1636-1709 讀取：
+        取 HoldingSharesLevel == "15" 的列（:1669），依 date 排序取最後 4 週（:1679-1682），讀 percent（:1687）。
+
+        資料庫的集保第 15 級（1,000,001 股以上）每週一列；替身只回第 15 級，HoldingSharesLevel 填 "15"，
+        percent 填 pct，people 填 holders，unit 填 shares。FinMind 實際的級距文字（未驗證）為
+        "more than 1,000,001"，舊程式在 :1673 以 "1000|more" 比對會得到同一級，結果相同。
+        """
+        group = self._by_stock("holders_weekly").get(stock_id)
+        if group is None:
+            return []
+        level = group[group["level"] == 15].sort_values("date")
+        return [
+            {"date": d, "stock_id": stock_id, "HoldingSharesLevel": "15", "people": people, "percent": pct, "unit": shares}
+            for d, people, pct, shares in zip(level["date"], level["holders"], level["pct"], level["shares"])
+        ]
+
+    def _finmind_institutional(self, stock_id: str) -> list[dict]:
+        """TaiwanStockInstitutionalInvestorsBuySell，src/institutional_tracker.py:66-139 讀取：
+        buy − sell（股）依 date × name 樞紐加總（:100-109），Foreign_Investor→foreign、Investment_Trust→trust
+        （:112-120），再 // 1000 換成張（:135-137），取最後 days 天（:139）。
+
+        資料庫的 foreign_net（外資不含外資自營商，與 FinMind Foreign_Investor 同義）、trust_net 為張，
+        替身 ×1000 還原股數，淨買放 buy、淨賣放 sell。自營商不提供：tracker 只在 total 用到 dealer，
+        而法人吸籌篩選器（filters.py:1187-1207）只讀外資與投信的欄位。
+        """
+        group = self._by_stock("institutional").get(stock_id)
+        if group is None:
+            return []
+        records = []
+        for day, foreign, trust in zip(group["date"], group["foreign_net"], group["trust_net"]):
+            for name, lots in (("Foreign_Investor", foreign), ("Investment_Trust", trust)):
+                shares = 0 if pd.isna(lots) else _shares(lots)
+                records.append({"date": day, "stock_id": stock_id, "name": name,
+                                "buy": max(shares, 0), "sell": max(-shares, 0)})
+        return records
+
+
+def _shift_month(year_month: str, months: int) -> str:
+    year, month = int(year_month[:4]), int(year_month[5:7])
+    index = year * 12 + (month - 1) + months
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def _month_range(first: str, last: str) -> list[str]:
+    months, current = [], first
+    while current <= last:
+        months.append(current)
+        current = _shift_month(current, 1)
+    return months
+
+
+def _recent_quarter_ends(not_after: date, count: int) -> list[str]:
+    """not_after 當天或之前最近的 count 個季底，由近到遠。"""
+    ends = []
+    year = not_after.year
+    while len(ends) < count:
+        for month, day in ((12, 31), (9, 30), (6, 30), (3, 31)):
+            candidate = date(year, month, day)
+            if candidate <= not_after and len(ends) < count:
+                ends.append(candidate.isoformat())
+        year -= 1
+    return ends
+
+
+def _frozen_datetime(as_of: datetime) -> type:
+    class FrozenDatetime(datetime):
+        """now()／today() 固定為 as_of 的 datetime。"""
+
+        @classmethod
+        def now(cls, tz=None):
+            return as_of if tz is None else as_of.replace(tzinfo=tz)
+
+        @classmethod
+        def today(cls):
+            return as_of
+
+    return FrozenDatetime
+
+
+def run_legacy(screener_cls, candidates, fetcher, as_of, monkeypatch) -> set[str]:
+    """執行舊篩選器並回傳通過的 stock_id。
+
+    執行期間（以 monkeypatch.context() 包住，結束即全部還原，不影響同一個測試中隨後執行的新程式）：
+    - 舊程式讀時鐘的地方一律得到 as_of：src.screeners.filters、src.institutional_tracker、src.data.fetcher
+      模組層級的 datetime（filters.py:6/:44、institutional_tracker.py:13/:45/:72-73/:298、fetcher.py:8），
+      以及函式內 `from datetime import datetime` 取到的 datetime 模組屬性（filters.py:1291、:1413、:1641）。
+    - requests.get 換成 fetcher.finmind_get（filters.py:1307、:1429、:1657、institutional_tracker.py:89
+      都是函式內 import requests 後呼叫 requests.get）。
+    - time.sleep 換成不做事（fetcher.py:12 以 time_module 別名匯入的是同一個模組）。
+    - src.institutional_tracker.TRACKER_DATA_DIR 指到暫存資料夾（InstitutionalTracker.__init__ 會 mkdir，:38-40）。
+    - 移除環境變數 FINMIND_API_TOKEN，舊程式不會把 token 放進請求參數（filters.py:1303-1305 等）。
+    不帶 data_fetcher 參數的舊篩選器（PriceChangeScreener）直接建構。
+    替身記錄到的任何錯誤（未實作的方法、未預期的請求、組資料時的例外）在執行後一律丟 AssertionError。
+    """
+    assert as_of == fetcher.as_of, f"run_legacy 的 as_of {as_of} 與替身的 {fetcher.as_of} 不同"
+    frozen = _frozen_datetime(as_of)
+    errors_before = len(fetcher.errors)
+    with monkeypatch.context() as patch, tempfile.TemporaryDirectory(prefix="legacy_output_") as temp_dir:
+        for module in (legacy_filters_module, legacy_tracker_module, legacy_fetcher_module):
+            patch.setattr(module, "datetime", frozen)
+        patch.setattr(datetime_module, "datetime", frozen)
+        patch.setattr(requests, "get", fetcher.finmind_get)
+        patch.setattr(time, "sleep", lambda *args, **kwargs: None)
+        patch.setattr(legacy_tracker_module, "TRACKER_DATA_DIR", Path(temp_dir) / "institutional_tracker")
+        patch.delenv("FINMIND_API_TOKEN", raising=False)
+
+        if "data_fetcher" in inspect.signature(screener_cls.__init__).parameters:
+            screener = screener_cls(fetcher)
+        else:
+            screener = screener_cls()
+        result = screener(candidates.copy())
+
+    new_errors = fetcher.errors[errors_before:]
+    assert not new_errors, f"{screener_cls.__name__} 執行時替身出錯：{new_errors[:5]}"
+    if result.empty or "stock_id" not in result.columns:
+        return set()
+    return set(result["stock_id"].astype(str))
+
+
+def assert_equivalent(legacy_ids: set[str], result) -> None:
+    """新舊通過名單必須相同；不同時列出只在舊名單與只在新名單的代號。"""
+    new_ids = set(result.passed["stock_id"])
+    only_legacy, only_new = sorted(legacy_ids - new_ids), sorted(new_ids - legacy_ids)
+    assert not only_legacy and not only_new, f"只在舊名單：{only_legacy}；只在新名單：{only_new}"

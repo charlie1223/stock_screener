@@ -46,7 +46,7 @@ def test_holders_drops_non_common_securities(csv_text):
 
 
 def test_holders_handles_bom(csv_text):
-    df = tdcc.parse_holders("﻿" + csv_text.lstrip("﻿"))
+    df = tdcc.parse_holders("\ufeff" + csv_text.lstrip("\ufeff"))
     assert not df.empty
 
 
@@ -81,7 +81,7 @@ def test_holders_bad_date_raises_format_error(csv_text):
         tdcc.parse_holders(broken)
 
 
-@pytest.mark.parametrize("text", ["", "﻿", "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\r\n"])
+@pytest.mark.parametrize("text", ["", "\ufeff", "資料日期,證券代號,持股分級,人數,股數,占集保庫存數比例%\r\n"])
 def test_holders_without_rows_raises_no_data(text):
     with pytest.raises(NoDataError):
         tdcc.parse_holders(text)

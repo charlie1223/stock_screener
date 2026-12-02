@@ -73,13 +73,13 @@ class FakeClient:
         return self.responses[(url, params["strMode"])]
 
 
-def _stock_info_client(load, shares_twse=None):
+def _stock_info_client(load, shares_twse=None, shares_tpex=None, isin_tpex=None):
     return FakeClient(
         {
             (ISIN_URL, "2"): load("isin_twse.txt"),
-            (ISIN_URL, "4"): load("isin_tpex.txt"),
+            (ISIN_URL, "4"): isin_tpex if isin_tpex is not None else load("isin_tpex.txt"),
             URLS["shares_twse"]: shares_twse if shares_twse is not None else load("shares_twse.json"),
-            URLS["shares_tpex"]: load("shares_tpex.json"),
+            URLS["shares_tpex"]: shares_tpex if shares_tpex is not None else load("shares_tpex.json"),
         }
     )
 
@@ -272,3 +272,17 @@ def test_fetch_stock_info_keeps_stock_without_shares(load):
     assert cement["name"] == "台泥" and cement["industry"] == "水泥工業"
     assert pd.isna(cement["shares_issued"])
     assert _row(df, "2330")["shares_issued"] == pytest.approx(SHARES_2330)
+
+
+def test_fetch_stock_info_duplicate_id_across_isin_lists_raises_format_error(load):
+    # 上櫃清單中的 6488 列改成 2330，使同一代號同時出現在兩個市場
+    isin_tpex = load("isin_tpex.txt").replace("6488\u3000環球晶", "2330\u3000台積電")
+    with pytest.raises(FormatError, match="ISIN.*2330"):
+        fundamentals.fetch_stock_info(_stock_info_client(load, isin_tpex=isin_tpex), DATE)
+
+
+def test_fetch_stock_info_duplicate_id_across_share_lists_raises_format_error(load):
+    shares_tpex = load("shares_tpex.json")
+    shares_tpex.append({**shares_tpex[0], "SecuritiesCompanyCode": "2330"})
+    with pytest.raises(FormatError, match="t187ap03.*2330"):
+        fundamentals.fetch_stock_info(_stock_info_client(load, shares_tpex=shares_tpex), DATE)

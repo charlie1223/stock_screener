@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+import datetime
+import re
 from io import StringIO
 
 import pandas as pd
@@ -18,10 +20,27 @@ SOURCE = "TAIFEX futContractsDate"
 COLUMN_COUNT = 15
 OI_NET_POSITION = 13
 NO_DATA_TEXT = "查無資料"
+# 表格上方的資料日期，例如「日期2026/12/02」（查詢表單的輸入框只是回顯請求日期，不採用）
+PAGE_DATE = re.compile(r"日期\s*[:：]?\s*(\d{4})/(\d{1,2})/(\d{1,2})")
 
 
 def _cells(row) -> list[str]:
     return ["" if pd.isna(value) else str(value).strip() for value in row]
+
+
+def _page_date(html: str, date: str) -> str:
+    """取出頁面標示的資料日期（YYYY-MM-DD）；找不到、無法辨識或互相矛盾時丟 FormatError。"""
+    found = set()
+    for match in PAGE_DATE.finditer(html):
+        year, month, day = (int(part) for part in match.groups())
+        try:
+            found.add(datetime.date(year, month, day).isoformat())
+        except ValueError:
+            raise FormatError(f"{SOURCE} 頁面資料日期無法辨識：{match.group(0)!r}（請求 {date}）") from None
+    if len(found) != 1:
+        detail = "找不到" if not found else f"有多個：{'、'.join(sorted(found))}"
+        raise FormatError(f"{SOURCE} 頁面資料日期{detail}（請求 {date}）")
+    return found.pop()
 
 
 def parse_futures_oi(html: str, date: str) -> pd.DataFrame:
@@ -37,6 +56,10 @@ def parse_futures_oi(html: str, date: str) -> pd.DataFrame:
         raise FormatError(f"{SOURCE} 找不到至少 {COLUMN_COUNT} 欄的契約表格（{date}）")
     if all(table.empty for table in candidates):
         raise NoDataError(f"{SOURCE}：{date} 表格沒有資料列")
+    page_date = _page_date(html, date)
+    if page_date != date:
+        # 尚未發布時期交所可能回傳其他交易日的資料，不得蓋上請求日期寫入
+        raise NoDataError(f"{SOURCE}：請求 {date}，頁面資料日期為 {page_date}，視為尚無資料")
     for table in candidates:
         for row in table.itertuples(index=False):
             cells = _cells(row)

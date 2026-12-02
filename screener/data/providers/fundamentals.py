@@ -152,6 +152,13 @@ def parse_shares(payload: list[dict], market: str) -> pd.DataFrame:
     return _frame(records, SHARES_COLUMNS, source)
 
 
+def _reject_duplicates(df: pd.DataFrame, source: str) -> None:
+    """同一代號出現多次會產生重複主鍵，store 只會默默保留最後一筆，必須擋下。"""
+    duplicated = sorted(set(df.loc[df["stock_id"].duplicated(), "stock_id"]))
+    if duplicated:
+        raise FormatError(f"{source} 有重複的代號：{'、'.join(duplicated)}")
+
+
 def fetch_stock_info(client, date: str) -> pd.DataFrame:
     """合併兩個市場的公司清單，再左合併發行股數；查不到股數的留空。updated_at 填 date。"""
     markets = (MARKET_TWSE, MARKET_TPEX)
@@ -162,7 +169,9 @@ def fetch_stock_info(client, date: str) -> pd.DataFrame:
         ],
         ignore_index=True,
     )
+    _reject_duplicates(companies, "ISIN 一覽表（strMode=2、4 合併）")
     shares = pd.concat([parse_shares(client.get_json(SHARES_URLS[m]), m) for m in markets], ignore_index=True)
+    _reject_duplicates(shares, f"發行股數（{_source(SHARES_URLS[MARKET_TWSE])}、{_source(SHARES_URLS[MARKET_TPEX])} 合併）")
     merged = companies.merge(shares, on="stock_id", how="left")
     merged["updated_at"] = date
     return merged[list(TABLES["stock_info"]["columns"])]

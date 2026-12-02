@@ -20,7 +20,7 @@ def _int_or_none(raw) -> int | None:
 
 
 def parse_holders(csv_text: str) -> pd.DataFrame:
-    reader = csv.reader(StringIO(csv_text.lstrip("﻿")))
+    reader = csv.reader(StringIO(csv_text.lstrip("\ufeff")))
     header = [cell.strip() for cell in next(reader, [])]
     if not any(header):
         raise NoDataError(f"{SOURCE}：回應為空")

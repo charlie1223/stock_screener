@@ -60,6 +60,39 @@ def test_futures_oi_non_numeric_value_raises_format_error(html):
         taifex.parse_futures_oi(broken, DATE)
 
 
+def test_futures_oi_page_date_differs_from_request_raises_no_data(html):
+    # 頁面標示 2026/12/02，卻請求 2026/12/03（例如尚未發布時回傳前一交易日）
+    with pytest.raises(NoDataError, match=r"2026-12-03.*2026-12-02"):
+        taifex.parse_futures_oi(html, "2026-12-03")
+
+
+def test_futures_oi_missing_page_date_raises_format_error(html):
+    broken = html.replace("日期2026/12/02", "")
+    assert broken != html
+    with pytest.raises(FormatError, match="TAIFEX"):
+        taifex.parse_futures_oi(broken, DATE)
+
+
+def test_futures_oi_unparseable_page_date_raises_format_error(html):
+    broken = html.replace("日期2026/12/02", "日期2026/13/45")
+    with pytest.raises(FormatError, match="2026/13/45"):
+        taifex.parse_futures_oi(broken, DATE)
+
+
+def test_futures_oi_holiday_without_page_date_still_no_data(holiday_html):
+    # 真實假日頁沒有資料日期標示，不得因此變成格式錯誤
+    assert not taifex.PAGE_DATE.search(holiday_html)
+    with pytest.raises(NoDataError, match="查無資料"):
+        taifex.parse_futures_oi(holiday_html, HOLIDAY)
+
+
+def test_futures_oi_holiday_with_other_page_date_still_no_data(holiday_html):
+    # 假日頁不論標示哪一天，都是查無資料
+    page = holiday_html.replace("<body>", "<body><p>日期2026/11/27</p>", 1)
+    with pytest.raises(NoDataError, match="查無資料"):
+        taifex.parse_futures_oi(page, HOLIDAY)
+
+
 def test_fetch_futures_oi_sends_query_date_with_slashes(html):
     class FakeClient:
         def __init__(self):

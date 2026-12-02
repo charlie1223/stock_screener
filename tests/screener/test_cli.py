@@ -167,7 +167,8 @@ def test_run_continues_with_stale_quotes_when_allowed(tmp_path, small_db, fake_s
     assert "即時報價的日期是 2026-12-02，不是今天 2026-12-03" in capsys.readouterr().out
     assert fake_sync.calls == [("2026-12-02", NEXT_DAY)]
     (args,) = contexts
-    assert args[2] == "2026-12-02" and args[3] == NEXT_DAY
+    # 報價是 12-02 的整日資料：盤中時間用 12-02 13:30，不是執行時間（量比不依執行時間縮放）
+    assert args[2] == "2026-12-02" and args[3] == datetime(2026, 12, 2, 13, 30)
     assert "20261203/screener_left_131000.csv" in _files(out)       # 資料夾與檔名仍取自 as_of
 
 
@@ -460,3 +461,70 @@ def test_run_notification_carries_sync_problems(tmp_path, small_db, no_notify, m
     (_, first), (_, second) = no_notify
     assert first["sync_problems"] == ["缺最近一個交易日的資料集：twse_margin", "同步錯誤 2 則"]
     assert second["sync_problems"] == ["已略過資料同步（--skip-sync）"]
+
+
+# ---- 非交易時段與報價涵蓋率（B 組） ----
+
+MORNING_AFTER = datetime(2026, 12, 3, 6, 14)     # 隔天清晨：報價（12-02）是前一個交易日的整日資料
+SESSION_CLOSE = datetime(2026, 12, 2, 13, 30)    # 同一份報價在交易日收盤時執行
+
+
+def _summary(out, folder, mode, stamp):
+    return pd.read_csv(out / folder / f"steps_{mode}_{stamp}" / "summary.csv", encoding="utf-8-sig")
+
+
+def test_stale_run_uses_1330_of_the_session_date_as_market_time(tmp_path, sample_db, sample_quotes, fake_sync,
+                                                                 monkeypatch, capsys):
+    contexts = _capture_context(monkeypatch)
+    stale_out, close_out = tmp_path / "stale", tmp_path / "close"
+    assert _run("right", sample_db, stale_out, FakeClient(sample_quotes), as_of=MORNING_AFTER,
+                allow_stale_quotes=True) == 0
+    assert "13:30" in capsys.readouterr().out
+    assert _run("right", sample_db, close_out, FakeClient(sample_quotes), as_of=SESSION_CLOSE) == 0
+    (stale_args, _), (close_args, _) = contexts
+    assert stale_args[3] == SESSION_CLOSE and close_args[3] == SESSION_CLOSE
+    stale, close = _summary(stale_out, "20261203", "right", "061400"), _summary(close_out, "20261202", "right", "133000")
+    ratio_step = stale[stale["name"].str.startswith("量比")]
+    assert len(ratio_step) == 1                                      # 右側的量比步驟（第 3 步）
+    pd.testing.assert_frame_equal(stale, close)                      # 包含量比那一步的輸入、輸出、無資料
+
+
+@pytest.mark.parametrize("allow", [False, True], ids=["without_flag", "with_allow_stale_quotes"])
+def test_run_before_the_open_on_the_session_day_aborts_with_code_3(tmp_path, small_db, fake_sync, no_notify,
+                                                                   allow, capsys):
+    out = tmp_path / "out"
+    pre_open = datetime(2026, 12, 2, 8, 30)                          # 報價日期是今天，但還沒開盤
+    code = _run("left", small_db, out, FakeClient(SMALL_QUOTES), as_of=pre_open, allow_stale_quotes=allow, notify=True)
+    assert code == cli.EXIT_STALE_QUOTES == 3
+    assert "尚未開盤" in capsys.readouterr().out
+    assert _files(out) == [] and fake_sync.calls == [] and no_notify == []
+
+
+def test_run_aborts_with_code_4_when_a_market_has_too_few_quotes(tmp_path, small_db, fake_sync, capsys):
+    out = tmp_path / "out"
+    only_twse = SMALL_QUOTES[SMALL_QUOTES["market"] == "TWSE"]       # 上櫃一檔報價都沒有
+    assert _run("left", small_db, out, FakeClient(only_twse)) == cli.EXIT_QUOTES_FAILED == 4
+    printed = capsys.readouterr().out
+    assert "TPEX" in printed and "0/1" in printed
+    assert _files(out) == [] and fake_sync.calls == []
+
+
+def test_run_proceeds_with_small_quote_gaps(tmp_path, sample_db, sample_quotes, fake_sync):
+    tpex_ids = sample_quotes.loc[sample_quotes["market"] == "TPEX", "stock_id"].head(3)
+    gappy = sample_quotes[~sample_quotes["stock_id"].isin(tpex_ids)]   # 上櫃 133 檔少 3 檔（約 97.7%）
+    assert _run("left", sample_db, tmp_path / "out", FakeClient(gappy)) == 0
+
+
+def test_run_uses_the_given_quote_source_instead_of_the_http_client(tmp_path, small_db, fake_sync):
+    calls = []
+
+    def stub(client, stocks):
+        calls.append(sorted(stocks["stock_id"]))
+        return realtime.Quotes(frame=SMALL_QUOTES, session_date=EQ_SESSION)
+
+    client = FakeClient(SMALL_QUOTES)
+    out = tmp_path / "out"
+    assert _run("left", small_db, out, client, fetch_quotes=stub) == 0
+    assert calls == [["2330", "6488"]]
+    assert realtime.URL not in client.urls
+    assert "20261202/screener_left_131000.csv" in _files(out)

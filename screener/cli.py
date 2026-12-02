@@ -13,7 +13,7 @@ import argparse
 import logging
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime, time
 from pathlib import Path
 
 import pandas as pd
@@ -44,6 +44,9 @@ EXIT_STALE_QUOTES = 3
 EXIT_QUOTES_FAILED = 4
 EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步有錯誤或缺最近一個交易日的資料
 
+MARKET_OPEN = time(9, 0)
+MARKET_CLOSE = time(13, 30)   # 報價不是當天的（整日資料）時，MarketContext 以交易日的這個時間作為盤中時間
+
 
 def _stock_list(store: Store) -> pd.DataFrame:
     return store.read("stock_info")[["stock_id", "market"]]
@@ -56,6 +59,18 @@ def _candidates(store: Store, quotes_frame: pd.DataFrame) -> pd.DataFrame:
     # 查不到產業填「未分類」（src/pipeline.py:290-292）
     candidates["industry"] = candidates["stock_id"].map(industry).fillna("未分類")
     return candidates.reset_index(drop=True)
+
+
+def _quote_coverage(stocks: pd.DataFrame, frame: pd.DataFrame) -> dict[str, dict]:
+    """各市場的報價涵蓋率：{市場: {"requested": 請求檔數, "returned": 取得檔數, "coverage": 取得 ÷ 請求}}。
+    只計公司清單中出現的市場；請求以代號去重，取得只算有請求、且市場相同的代號。"""
+    returned_by_market = frame.groupby("market")["stock_id"].agg(set).to_dict() if not frame.empty else {}
+    coverage = {}
+    for market, group in stocks.groupby("market"):
+        requested = set(group["stock_id"])
+        returned = len(requested & returned_by_market.get(market, set()))
+        coverage[market] = {"requested": len(requested), "returned": returned, "coverage": returned / len(requested)}
+    return coverage
 
 
 def _sync_problems(sync_report) -> list[str]:
@@ -71,9 +86,11 @@ def _sync_problems(sync_report) -> list[str]:
 
 
 def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, client,
-        allow_stale_quotes: bool = False, skip_sync: bool = False, notify: bool = False) -> int:
+        allow_stale_quotes: bool = False, skip_sync: bool = False, notify: bool = False,
+        fetch_quotes=None) -> int:
     """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何 CSV。
-    本次同步有錯誤或缺最近一個交易日的資料時，選股照常完成並寫出輸出，但回 5（EXIT_INCOMPLETE_DATA）。"""
+    本次同步有錯誤或缺最近一個交易日的資料時，選股照常完成並寫出輸出，但回 5（EXIT_INCOMPLETE_DATA）。
+    fetch_quotes：取即時報價的函式 (client, stocks) -> Quotes，預設 realtime.fetch_quotes；client 另供同步使用。"""
     strategy = STRATEGIES[mode]
     today = as_of.date().isoformat()
     # 1. 開啟資料庫
@@ -90,17 +107,34 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
                 return EXIT_NO_STOCK_LIST
         # 3. 即時報價；失敗（含完全沒有報價）時中止
         try:
-            quotes = realtime.fetch_quotes(client, stocks)
+            quotes = (fetch_quotes or realtime.fetch_quotes)(client, stocks)
         except ProviderError as exc:
             print(f"無法取得即時報價：{exc}")
             return EXIT_QUOTES_FAILED
-        # 4. 報價日期不是今天：預設中止；允許時以報價日期作為交易日繼續
-        if quotes.session_date != today:
+        # 4. 報價日期是今天但還沒開盤：報價是盤前狀態、不含成交，一律中止（--allow-stale-quotes 也一樣）
+        stale_quotes = quotes.session_date != today
+        if not stale_quotes and as_of.time() < MARKET_OPEN:
+            print(f"即時報價是今天 {today} 開盤前的狀態：尚未開盤，報價不含成交，請在 {MARKET_OPEN:%H:%M} 之後執行")
+            return EXIT_STALE_QUOTES
+        # 報價日期不是今天：預設中止；允許時以報價日期作為交易日繼續
+        if stale_quotes:
             message = f"即時報價的日期是 {quotes.session_date}，不是今天 {today}"
             if not allow_stale_quotes:
                 print(f"{message}；非交易時段請加 --allow-stale-quotes")
                 return EXIT_STALE_QUOTES
             print(f"⚠️  {message}；依 --allow-stale-quotes 以 {quotes.session_date} 作為交易日繼續")
+        # 各市場的報價涵蓋率低於下限時中止，避免只用其中一個市場選股
+        coverage = _quote_coverage(stocks, quotes.frame)
+        if any(item["coverage"] < settings.SCREENING_PARAMS["quote_min_coverage"] for item in coverage.values()):
+            minimum = settings.SCREENING_PARAMS["quote_min_coverage"]
+            print(f"即時報價涵蓋率不足（下限 {minimum:.0%}），中止：")
+            for market, item in coverage.items():
+                print(f"  {market}：{item['returned']}/{item['requested']}（{item['coverage']:.1%}）")
+            return EXIT_QUOTES_FAILED
+        # 盤中時間：報價是整日資料時用交易日 13:30，量比不依執行時間縮放；其餘用 as_of
+        market_time = datetime.combine(date.fromisoformat(quotes.session_date), MARKET_CLOSE) if stale_quotes else as_of
+        if stale_quotes:
+            print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
         # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料
         latest_trading_day = None
         if not skip_sync:
@@ -109,7 +143,7 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         # 6. 候選股
         candidates = _candidates(store, quotes.frame)
         # 7. 市場資料與大盤
-        ctx = MarketContext(store, quotes.frame, quotes.session_date, as_of, settings.SCREENING_PARAMS,
+        ctx = MarketContext(store, quotes.frame, quotes.session_date, market_time, settings.SCREENING_PARAMS,
                             latest_trading_day=latest_trading_day)
         market_sentiment = sentiment.analyze(ctx)
         market_index = index_status.check(ctx)

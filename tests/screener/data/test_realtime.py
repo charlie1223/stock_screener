@@ -123,6 +123,28 @@ def test_parse_quotes_missing_key_raises_format_error(load):
         realtime.parse_quotes(payload)
 
 
+def test_parse_quotes_skips_stub_for_unknown_code(load):
+    # quotes_unknown_code.json：2026-12-03 04:17 實測 mis 回應（請求 0050、0051、0053 等 100 檔，留 3 個元素）。
+    # mis 不認得的代號（0053）回一個只有 tv、s、c、z 且 c 為空字串的元素，視為該代號沒有報價，不是格式錯誤。
+    frame, dates = realtime.parse_quotes(load("quotes_unknown_code"))
+    assert frame["stock_id"].tolist() == ["0050", "0051"]
+    assert dates == {"20261202"}
+
+
+def test_parse_quotes_element_with_code_but_missing_keys_still_raises(load):
+    payload = load("quotes_unknown_code")
+    payload["msgArray"][2]["c"] = "0053"   # 有代號卻缺欄位：仍是格式錯誤
+    with pytest.raises(FormatError, match="0053"):
+        realtime.parse_quotes(payload)
+
+
+def test_fetch_quotes_reports_unknown_code_as_missing(load):
+    stocks = pd.DataFrame({"stock_id": ["0050", "0051", "0053"], "market": ["TWSE", "TWSE", "TWSE"]})
+    quotes = realtime.fetch_quotes(FakeClient([load("quotes_unknown_code")]), stocks)
+    assert quotes.missing_ids == ("0053",)
+    assert quotes.session_date == "2026-12-02"
+
+
 def test_parse_quotes_unknown_exchange_raises_format_error(load):
     with pytest.raises(FormatError, match="ex"):
         realtime.parse_quotes(_set(load("quotes"), "2330", "ex", "xyz"))

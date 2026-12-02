@@ -68,14 +68,19 @@ def parse_quotes(payload: dict) -> tuple[pd.DataFrame, set[str]]:
     - o、h、l、v 為佔位符號或 <= 0 時保留 None（舊程式 o/h/l 以成交價代入、v 空字串以 0 代入，
       為 "-" 時整列因 ValueError 被丟掉）。
     - market 依 ex 決定（tse→TWSE、otc→TPEX），舊程式依呼叫的分支寫死。
-    - 缺少必要鍵丟 FormatError（舊程式用預設值或略過）。"""
+    - 缺少必要鍵丟 FormatError（舊程式用預設值或略過）；但 c 為空字串的元素是 mis 對不認得代號的
+      佔位回應，略過不算格式錯誤（舊程式 :192 也略過）。"""
     if not isinstance(payload, dict) or not isinstance(payload.get("msgArray"), list):
         raise FormatError(f"{SOURCE} 回應缺少 msgArray")
     records, dates = [], set()
     for item in payload["msgArray"]:
         if not isinstance(item, dict):
             raise FormatError(f"{SOURCE} msgArray 元素不是物件：{item!r}")
-        missing = [key for key in REQUIRED_KEYS if key not in item]
+        if not clean_id(item.get("c", "")):
+            # mis 對不認得的代號（例如已下市）回一個 c 為空字串、只有 tv/s/z 的佔位元素（2026-12-03 實測）：
+            # 視為該代號沒有報價，由 fetch_quotes 列入 missing_ids
+            continue
+        missing =[key for key in REQUIRED_KEYS if key not in item]
         if missing:
             raise FormatError(f"{SOURCE} 報價缺少欄位：{'、'.join(missing)}（代號 {item.get('c')!r}）")
         stock_id = clean_id(item["c"])

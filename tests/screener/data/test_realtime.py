@@ -138,6 +138,20 @@ def test_parse_quotes_element_with_code_but_missing_keys_still_raises(load):
         realtime.parse_quotes(payload)
 
 
+def test_parse_quotes_element_without_code_key_raises(load):
+    payload = load("quotes")
+    del payload["msgArray"][0]["c"]   # 沒有 c 鍵不是佔位元素，是格式錯誤
+    with pytest.raises(FormatError, match="c"):
+        realtime.parse_quotes(payload)
+
+
+def test_parse_quotes_full_element_with_empty_code_raises(load):
+    payload = load("quotes")
+    payload["msgArray"][0]["c"] = " "   # 其他欄位齊全卻沒有代號：不是 mis 的佔位元素
+    with pytest.raises(FormatError, match="代號"):
+        realtime.parse_quotes(payload)
+
+
 def test_fetch_quotes_reports_unknown_code_as_missing(load):
     stocks = pd.DataFrame({"stock_id": ["0050", "0051", "0053"], "market": ["TWSE", "TWSE", "TWSE"]})
     quotes = realtime.fetch_quotes(FakeClient([load("quotes_unknown_code")]), stocks)

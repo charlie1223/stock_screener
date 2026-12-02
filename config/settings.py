@@ -137,3 +137,15 @@ SCREENING_PARAMS = {
 # ============================================================
 DATA_STORE_PATH = PROJECT_ROOT / "data" / "store" / "market.db"
 DATA_OUTPUT_V2_DIR = PROJECT_ROOT / "data" / "output_v2"
+
+# 自舊篩選器搬出的固定數值（數值與 src/screeners/filters.py 相同）
+SCREENING_PARAMS.update({
+    "bullish_ma_periods": [5, 10, 20, 60],   # 均線多頭排列使用的週期
+    "bullish_ma_history_extra_days": 10,     # 均線多頭排列取 long_ma_period + 10 天歷史（filters.py:235）
+    "bullish_ma_slope_days": 5,              # 最長均線斜率：近 5 筆均值（filters.py:251）
+    "bullish_ma_slope_gap_days": 10,         # 最長均線斜率：與 10 筆前起算的 5 筆均值比較（filters.py:250、:252）
+    "pullback_history_days": 70,             # 回調狀態取 70 天歷史（filters.py:999）
+    "pullback_min_history_days": 60,         # 回調狀態歷史少於 60 筆不判斷（filters.py:1000）
+    "rsi_history_extra_days": 15,            # RSI 取 rsi_period + 15 天歷史（filters.py:1545）
+    "rsi_ma_period": 5,                      # RSI 篩選站回的均線週期 MA5（filters.py:1552）
+})

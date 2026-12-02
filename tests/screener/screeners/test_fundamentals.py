@@ -44,7 +44,10 @@ def make_ctx(tmp_path):
                 "updated_at": ["2026-12-02"] * len(shares),
             }))
         if revenue:
-            store.upsert("revenue_monthly", pd.DataFrame(revenue, columns=["year_month", "stock_id", "yoy_pct"]))
+            # 每列 [年月, 代號, yoy_pct] 或 [年月, 代號, yoy_pct, 去年同月營收]；省略時去年同月營收為 100（> 0）
+            rows = [list(r) + [100.0] if len(r) == 3 else list(r) for r in revenue]
+            store.upsert("revenue_monthly",
+                         pd.DataFrame(rows, columns=["year_month", "stock_id", "yoy_pct", "revenue_last_year"]))
         if valuation:
             frame = pd.DataFrame(valuation, columns=["stock_id", "pe", "close"])
             frame["date"] = "2026-12-02"
@@ -135,7 +138,7 @@ def test_revenue_rejects_negative_yoy(make_ctx):
 
 
 def test_revenue_zero_yoy_follows_legacy_comparison(make_ctx):
-    # 舊程式 :1270 年增率 >= 門檻（0 >= 0 成立），但 :1338 正成長月數只算 > 0，0% 不算正成長
+    # 舊程式 :1270 年增率 >= 門檻（0 >= 0 成立），但 :1336-1341 正成長月數只數 g > 0，0% 不算正成長
     rows = [["2026-10", "A", 0.0]]
     ctx = make_ctx({"A": 10.0}, revenue=rows)
     assert _verdict(RevenueGrowthScreener(ctx.params), ctx, "A").status == REJECT
@@ -143,8 +146,21 @@ def test_revenue_zero_yoy_follows_legacy_comparison(make_ctx):
     assert _verdict(RevenueGrowthScreener(ctx.params), ctx, "A").status == PASS
 
 
-def test_revenue_rounds_to_one_decimal_before_comparing(make_ctx):
-    # 舊程式 :1344 先 round 1 位、:1270 再與門檻比；正成長月數用未四捨五入的值（:1338）
+def test_revenue_rounds_to_one_decimal_before_comparing_with_minimum(make_ctx):
+    # 舊程式 :1344 latest_growth = round(g, 1)，:1270 再以 latest_growth >= 門檻比較：
+    # 9.96 → 10.0 >= 10 通過（未四捨五入的 9.96 >= 10 不成立）；9.94 → 9.9 >= 10 不成立
+    ctx = make_ctx({"UP": 10.0, "DOWN": 10.0}, revenue=[["2026-10", "UP", 9.96], ["2026-10", "DOWN", 9.94]],
+                   params=_params(revenue_growth_min=10))
+    screener = RevenueGrowthScreener(ctx.params)
+    up = _verdict(screener, ctx, "UP")
+    assert up.status == PASS
+    assert up.info == {"revenue_valid": True, "revenue_info": "營收YoY +10.0% 連1月正成長", "revenue_growth": 10.0}
+    assert _verdict(screener, ctx, "DOWN").status == REJECT
+
+
+def test_revenue_streak_uses_unrounded_growth(make_ctx):
+    # 正成長月數 :1338 用未四捨五入的 g：0.04 > 0 算 1 月、−0.04 不算；
+    # 而 round(±0.04, 1) = ±0.0 >= 0 兩者都成立，所以去留只由月數決定
     ctx = make_ctx({"A": 10.0, "B": 10.0}, revenue=[["2026-10", "A", 0.04], ["2026-10", "B", -0.04]])
     screener = RevenueGrowthScreener(ctx.params)
     a = _verdict(screener, ctx, "A")
@@ -161,10 +177,60 @@ def test_revenue_no_data_when_no_revenue_rows(make_ctx):
     assert pd.isna(verdict.info["revenue_growth"])
 
 
-def test_revenue_no_data_when_latest_yoy_missing(make_ctx):
-    # 交易所去年同月營收為 0 時不給年增率；舊程式 :1327 去年同月 <= 0 不算 → 回空 → 保留
-    ctx = make_ctx({"A": 10.0}, revenue=[["2026-10", "A", None]])
+def test_revenue_no_data_when_only_month_has_no_prior_year_revenue(make_ctx):
+    # 樣本 6945 的情形：去年同月營收 0、交易所不給年增率。舊程式 :1327 year_ago > 0 不成立 → 該月不進
+    # growth_rates → :1332-1333 空串列回 {} → :1259-1264 保留
+    ctx = make_ctx({"A": 10.0}, revenue=[["2026-10", "A", None, 0.0]])
     assert _verdict(RevenueGrowthScreener(ctx.params), ctx, "A").status == NO_DATA
+
+
+def test_revenue_no_data_when_every_month_is_skipped(make_ctx):
+    # 去年同月營收 0、空值、負數都被 :1327 略過；全部略過 → :1332-1333 回 {} → 保留
+    rows = [["2026-08", "A", None, 0.0], ["2026-09", "A", None, None], ["2026-10", "A", 20.0, -50.0]]
+    ctx = make_ctx({"A": 10.0}, revenue=rows)
+    verdict = _verdict(RevenueGrowthScreener(ctx.params), ctx, "A")
+    assert verdict.status == NO_DATA
+    assert verdict.info["revenue_info"] == "資料不足" and pd.isna(verdict.info["revenue_growth"])
+
+
+def test_revenue_latest_month_skipped_is_judged_on_previous_month(make_ctx):
+    # 最新月 10 月去年同月營收 0 → :1327 略過；growth_rates 只剩 9 月：
+    # PASS 股：[5.0] → :1344 latest = 5.0，:1336-1341 月數 1 → 5.0 >= 0 且 1 >= 1 → 通過
+    # FAIL 股：[-2.0] → latest = -2.0 → -2.0 >= 0 不成立 → 淘汰
+    rows = [["2026-09", "PASS", 5.0], ["2026-10", "PASS", None, 0.0],
+            ["2026-09", "FAIL", -2.0], ["2026-10", "FAIL", None, 0.0]]
+    ctx = make_ctx({"PASS": 10.0, "FAIL": 10.0}, revenue=rows)
+    screener = RevenueGrowthScreener(ctx.params)
+    passed = _verdict(screener, ctx, "PASS")
+    assert passed.status == PASS
+    assert passed.info == {"revenue_valid": True, "revenue_info": "營收YoY +5.0% 連1月正成長", "revenue_growth": 5.0}
+    assert _verdict(screener, ctx, "FAIL").status == REJECT
+
+
+def test_revenue_negative_prior_year_month_is_skipped_even_with_yoy(make_ctx):
+    # :1327 只看 year_ago > 0；去年同月營收為負的月份即使有年增率也略過，改看前一個月
+    # growth_rates = [5.0]（10 月的 −50 被略過）→ 通過
+    rows = [["2026-09", "A", 5.0], ["2026-10", "A", -50.0, -100.0]]
+    ctx = make_ctx({"A": 10.0}, revenue=rows)
+    verdict = _verdict(RevenueGrowthScreener(ctx.params), ctx, "A")
+    assert verdict.status == PASS and verdict.info["revenue_growth"] == 5.0
+
+
+def test_revenue_streak_runs_across_skipped_month(make_ctx):
+    # 9 月去年同月營收 0 → :1327 略過，不進 growth_rates；growth_rates = [2.0, 3.0, 4.0]（7、8、10 月）
+    # :1336-1341 由後往前 4.0、3.0、2.0 都 > 0 → 月數 3 → 3 >= 3 通過
+    rows = [["2026-07", "A", 2.0], ["2026-08", "A", 3.0], ["2026-09", "A", None, 0.0], ["2026-10", "A", 4.0]]
+    ctx = make_ctx({"A": 10.0}, revenue=rows, params=_params(revenue_months_positive=3))
+    verdict = _verdict(RevenueGrowthScreener(ctx.params), ctx, "A")
+    assert verdict.status == PASS
+    assert verdict.info["revenue_info"] == "營收YoY +4.0% 連3月正成長"
+
+
+def test_revenue_latest_month_without_yoy_but_positive_prior_year_rejects(make_ctx):
+    # 去年同月營收 > 0 但年增率為空（當月營收缺值）：舊程式 :1325-1328 照樣 append (NaN − year_ago)/year_ago×100
+    # = NaN → :1344 round(NaN) = NaN → :1270 NaN >= 0 不成立 → 淘汰（不是略過，也不是保留）
+    ctx = make_ctx({"A": 10.0}, revenue=[["2026-09", "A", 5.0], ["2026-10", "A", None, 100.0]])
+    assert _verdict(RevenueGrowthScreener(ctx.params), ctx, "A").status == REJECT
 
 
 def test_revenue_no_data_when_required_months_exceed_available(make_ctx):
@@ -189,8 +255,9 @@ def test_revenue_counts_consecutive_positive_months(make_ctx):
 
 
 def test_revenue_missing_earlier_yoy_breaks_streak_without_error(make_ctx):
-    # 舊程式 :1338 對 NaN 做 > 0 比較得到 False，連續月數在此中斷
-    rows = [["2026-09", "A", None], ["2026-10", "A", 3.0]]
+    # 9 月去年同月營收 > 0 但年增率為空：:1327 不略過，:1328 append NaN；:1338 NaN > 0 為 False，
+    # 月數在此中斷 → growth_rates = [NaN, 3.0]，月數 1。要求 2 月 → 淘汰；要求 1 月 → 3.0 >= 0 通過
+    rows = [["2026-09", "A", None, 100.0], ["2026-10", "A", 3.0]]
     ctx = make_ctx({"A": 10.0}, revenue=rows, params=_params(revenue_months_positive=2))
     assert _verdict(RevenueGrowthScreener(ctx.params), ctx, "A").status == REJECT
     ctx = make_ctx({"A": 10.0}, revenue=rows)

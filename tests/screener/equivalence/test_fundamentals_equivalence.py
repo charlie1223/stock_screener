@@ -31,8 +31,8 @@ def test_same_pass_list_as_legacy(legacy_cls, new_cls, on_no_data, eq_candidates
     assert_equivalent(legacy_ids, result)
 
 
-@pytest.mark.parametrize("legacy_cls, new_cls, on_no_data", PAIRS, ids=_id)
-def test_equivalence_is_not_vacuous(legacy_cls, new_cls, on_no_data, eq_candidates, eq_ctx):
+@pytest.mark.parametrize("new_cls", [new_cls for _, new_cls, _ in PAIRS], ids=_id)
+def test_equivalence_is_not_vacuous(new_cls, eq_candidates, eq_ctx):
     result = new_cls(eq_ctx.params).screen(eq_candidates, eq_ctx, on_no_data="keep")
     assert 0 < len(result.passed) < len(eq_candidates) or result.no_data, (
         "樣本中全部通過或全部淘汰，等價測試沒有鑑別力；改用能區分的樣本或在回報中說明"

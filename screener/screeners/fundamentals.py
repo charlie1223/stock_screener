@@ -51,19 +51,37 @@ class MarketCapScreener(Screener):
 
 
 class RevenueGrowthScreener(Screener):
-    """營收成長篩選：round(最新月營收年增率, 1) >= revenue_growth_min，且由最新月往回連續
+    """營收成長篩選：round(最新可計算月的營收年增率, 1) >= revenue_growth_min，且由該月往回連續
     年增率 > 0 的月數 >= revenue_months_positive。
 
-    移植自 `src/screeners/filters.py` 第 1234–1346 行（RevenueGrowthScreener）：
-    - :1240-1241 門檻（預設值 0 與 2 照舊）；:1238 名稱「營收成長」。
-    - :1259-1264 查無營收資料 → 保留，revenue_info「資料不足」、revenue_growth NaN → 新程式為無資料。
-    - :1318-1333 最多取最近 6 個月的年增率；去年同月營收 <= 0 的月份不算（:1327），一個都沒有 → 無資料。
-    - :1336-1341 由最新月往回數 > 0 的連續月數（0% 不算正成長）。
-    - :1344 最新年增率先四捨五入到 1 位，:1270 再以 >= 與門檻比較。
+    移植自 `src/screeners/filters.py` 第 1234–1349 行（RevenueGrowthScreener）。舊程式實際走的是
+    :1320-1328 的手動計算（FinMind 月營收沒有 revenue_year_growth_rate 欄位，見等價測試替身 legacy.py
+    `_finmind_revenue`；:1318-1319 的現成欄位分支不會進入）：
+    - :1238 名稱「營收成長」；:1240-1241 門檻（預設值 0 與 2 照舊）。
+    - :1323-1324 視窗是**最後 6 列**（i = −6…−1，依位置；FinMind 每月一列、月份連續，所以就是最近 6 個月）。
+    - :1327 去年同月營收（year_ago）不大於 0 的月份**略過**：不進 growth_rates、不以更早的月份遞補，
+      所以視窗內可計算的月數會變少；year_ago 為空時 `NaN > 0` 不成立，同樣略過。
+    - :1325-1328 year_ago > 0 但當月營收為空 → append NaN（不略過）。
+    - :1332-1333 一個月都沒算出 → 回 {}；:1259-1264 查無資料 → 保留，revenue_info「資料不足」、
+      revenue_growth NaN。新程式為無資料，附同樣三欄。
+    - :1336-1341 在 growth_rates（已略過的月份不在其中）上由後往前數 g > 0 的連續月數；0% 與 NaN 都中斷，
+      被略過的月份不中斷。
+    - :1344 latest = round(growth_rates[-1], 1)，也就是**最後一個可計算月**；:1270 再以 >= 與門檻比較。
     - :1276 通過時 revenue_info = f"營收YoY {年增率:+.1f}% 連{月數}月正成長"；:1280-1282 欄位
       revenue_valid、revenue_info、revenue_growth。
-    資料來源改為 `ctx.revenue(id)` 的 yoy_pct（交易所月報的去年同月增減%）。最新一筆年增率為空
-    （交易所在去年同月營收為 0 時不給）→ 無資料。需要的月數超過本機已有、或這幾個月不連續 → 無資料。
+    - :1348-1349 任何例外都吞掉回 {} → 保留。新程式不吞例外：Screener.screen 會把例外包成
+      RuntimeError 往上丟，資料問題不會默默變成「無資料保留」。
+
+    新程式的對應（資料來自 `ctx.revenue(id)`，交易所月報，千元）：
+    - 規則一（略過，對應 :1327）：視窗為本機最後 6 列；revenue_last_year 不大於 0 或為空的月份略過。
+      年增率取 yoy_pct。yoy_pct 由 provider `screener/data/providers/fundamentals.py` parse_revenue 以
+      to_float 解析「營業收入-去年同月增減(%)」，非數字（空字串、--）時為空值（schema.py to_float）；
+      樣本中唯一的空值 6945 的去年同月營收為 0。去年同月營收 > 0 而 yoy_pct 為空 → 年增率記 NaN
+      （對應 :1325-1328 當月營收缺值時 append NaN）。略過後一個月都不剩 → 無資料。
+    - 規則二（本機缺列，舊程式沒有，簡報要求）：revenue_months_positive 需要的最後 N 列必須存在，
+      且是連續月份，否則無資料。這條只檢查「列是否存在」：列存在但被規則一略過的月份算作存在，
+      跨過它照舊程式繼續數月數，兩條規則不衝突。
+    連續資料上，本機最後 6 列與舊程式的最後 6 列是同樣的 6 個月。
     """
 
     name = "營收成長"
@@ -79,22 +97,29 @@ class RevenueGrowthScreener(Screener):
 
     def evaluate(self, row: pd.Series, ctx) -> Verdict:
         rows = ctx.revenue(row["stock_id"], months=max(_REVENUE_WINDOW, self.months_positive))
-        rows = rows.astype({"yoy_pct": "float64"})   # 整欄為空時資料庫讀回 None，統一成 NaN 以便比較
-        if rows.empty or _missing(rows["yoy_pct"].iloc[-1]):
+        if rows.empty:
             return self._no_data()
+        # 規則二：需要的月份必須在本機都有列，且月份連續
         if self.months_positive > 0:
             needed = rows["year_month"].tail(self.months_positive).tolist()
             if len(needed) < self.months_positive or not _consecutive_months(needed):
                 return self._no_data()
 
-        growth_rates = rows["yoy_pct"].tail(_REVENUE_WINDOW).tolist()
+        # 規則一：最後 6 列中，去年同月營收不大於 0（或為空）的月份略過（:1323-1328）
+        window = rows.tail(_REVENUE_WINDOW).astype({"yoy_pct": "float64", "revenue_last_year": "float64"})
+        growth_rates = [
+            float(growth) for growth, prior in zip(window["yoy_pct"], window["revenue_last_year"]) if prior > 0
+        ]
+        if not growth_rates:
+            return self._no_data()
+
         positive_months = 0
         for growth in reversed(growth_rates):
             if growth > 0:
                 positive_months += 1
             else:
                 break
-        latest_growth = round(float(growth_rates[-1]), 1)
+        latest_growth = round(growth_rates[-1], 1)
 
         if latest_growth >= self.min_growth and positive_months >= self.months_positive:
             return Verdict.passed(

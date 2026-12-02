@@ -22,6 +22,12 @@ def _none_if_nan(value):
     return None if pd.isna(value) else value
 
 
+def _as_float(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """數值欄位固定為 float64（缺值為 NaN），空表或整欄為空時也一樣，篩選器可以直接運算。"""
+    numeric = [column for column in columns if column != "date"]
+    return frame.astype({column: "float64" for column in numeric})
+
+
 class MarketContext:
     def __init__(self, store: Store, quotes: pd.DataFrame, session_date: str, as_of: datetime, params: dict):
         self.store = store
@@ -48,24 +54,20 @@ class MarketContext:
         return group[columns].tail(rows).reset_index(drop=True)
 
     def bars(self, stock_id: str, days: int, include_today: bool = False) -> pd.DataFrame:
-        if not include_today:
-            return self._tail("daily_bars", stock_id, days, BAR_COLUMNS)
         history = self._tail("daily_bars", stock_id, days, BAR_COLUMNS)
-        quote = self._quotes_by_id.get(stock_id)
+        quote = self._quotes_by_id.get(stock_id) if include_today else None
         if quote is None:
-            return history
-        today = pd.DataFrame(
-            [[self.session_date, quote["open"], quote["high"], quote["low"], quote["price"], quote["volume"]]],
-            columns=BAR_COLUMNS,
-        )
-        frames = [frame for frame in (history, today) if not frame.empty]
-        return pd.concat(frames, ignore_index=True).tail(days).reset_index(drop=True)
+            return _as_float(history, BAR_COLUMNS)
+        today = [self.session_date, quote["open"], quote["high"], quote["low"], quote["price"], quote["volume"]]
+        # 逐列組合再轉型，避免 concat 遇到整欄為空的列時推斷出 object 欄位
+        rows = history.values.tolist() + [today]
+        return _as_float(pd.DataFrame(rows, columns=BAR_COLUMNS).tail(days).reset_index(drop=True), BAR_COLUMNS)
 
     def institutional(self, stock_id: str, days: int) -> pd.DataFrame:
-        return self._tail("institutional", stock_id, days, INSTITUTIONAL_COLUMNS)
+        return _as_float(self._tail("institutional", stock_id, days, INSTITUTIONAL_COLUMNS), INSTITUTIONAL_COLUMNS)
 
     def margin(self, stock_id: str, days: int = 2) -> pd.DataFrame:
-        return self._tail("margin", stock_id, days, MARGIN_COLUMNS)
+        return _as_float(self._tail("margin", stock_id, days, MARGIN_COLUMNS), MARGIN_COLUMNS)
 
     def holders(self, stock_id: str, weeks: int = 4) -> pd.DataFrame:
         group = self._by_stock("holders_weekly").get(stock_id)

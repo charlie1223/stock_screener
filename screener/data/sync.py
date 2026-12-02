@@ -22,6 +22,7 @@ CALENDAR_DATASET = "twse_daily_bars"
 LATEST_MIN_AGE = timedelta(hours=20)
 RECHECK_CALENDAR_WEEKDAYS = 5   # 最近幾個平日的「無資料」每次重新確認
 RECHECK_DATASET_DAYS = 3        # 最近幾個交易日的「無資料」每次重新確認
+MAX_CONSECUTIVE_ERRORS = 5      # 單一資料集單次執行連續失敗幾次就停止，避免整段時間耗在逾時上
 
 
 @dataclass(frozen=True)
@@ -94,23 +95,53 @@ def _fetch_one(store: Store, client, dataset: Dataset, day: str, report: SyncRep
     return "ok"
 
 
+class _ErrorStreak:
+    """記錄單一資料集本次執行的連續失敗次數。只計實際抓取的結果；已成功而跳過的日期不計也不歸零。"""
+
+    def __init__(self, dataset: Dataset, report: SyncReport):
+        self.dataset, self.report, self.count = dataset, report, 0
+
+    def record(self, state: str) -> bool:
+        """記錄一次抓取結果；連續失敗達上限時寫入一則訊息並回傳 True（應停止）。"""
+        self.count = self.count + 1 if state == "error" else 0
+        if self.count < MAX_CONSECUTIVE_ERRORS:
+            return False
+        message = f"{self.dataset.name}：連續 {MAX_CONSECUTIVE_ERRORS} 次抓取失敗，本次執行停止抓取此資料集"
+        self.report.errors.append(message)
+        logger.warning(message)
+        return True
+
+
 def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: int, report, as_of) -> list[str]:
     status = store.sync_status(calendar.name)
+    streak = _ErrorStreak(calendar, report)
     trading_days: list[str] = []
+    latest_failed = False   # 第一個成功的交易日之前，是否有抓取失敗的日期（假日不算）
     for position, day in enumerate(_weekdays_before(session_date, need * 2 + 40)):
         state = status.get(day)
         recheck = state == "no_data" and position < RECHECK_CALENDAR_WEEKDAYS
         if state is None or state == "error" or recheck:
             state = _fetch_one(store, client, calendar, day, report, as_of)
+            if state == "error" and not trading_days:
+                latest_failed = True
+            if streak.record(state):
+                break
         if state == "ok":
             trading_days.append(day)
             if len(trading_days) >= need:
                 break
+    if latest_failed or not trading_days:
+        report.missing_latest.append(CALENDAR_DATASET)
+    if len(trading_days) < need:
+        message = f"{calendar.name}：只找到 {len(trading_days)} 個交易日，少於需要的 {need} 個"
+        report.errors.append(message)
+        logger.warning(message)
     return trading_days
 
 
 def _sync_daily(store, client, dataset: Dataset, days: list[str], report, as_of) -> None:
     status = store.sync_status(dataset.name)
+    streak = _ErrorStreak(dataset, report)
     for position, day in enumerate(days):
         state = status.get(day)
         if state == "ok":
@@ -118,6 +149,8 @@ def _sync_daily(store, client, dataset: Dataset, days: list[str], report, as_of)
         if state == "no_data" and position >= RECHECK_DATASET_DAYS:
             continue
         status[day] = _fetch_one(store, client, dataset, day, report, as_of)
+        if streak.record(status[day]):
+            break
     if days and status.get(days[0]) != "ok":
         report.missing_latest.append(dataset.name)
 
@@ -136,8 +169,6 @@ def sync(store: Store, client, session_date: str, as_of: datetime, datasets: lis
     calendar = next(d for d in datasets if d.name == CALENDAR_DATASET)
     need = max(d.history_days for d in datasets if d.kind == "daily")
     report.trading_days = _sync_calendar(store, client, calendar, session_date, need, report, as_of)
-    if not report.trading_days:
-        report.missing_latest.append(CALENDAR_DATASET)
     for dataset in datasets:
         if dataset.name == CALENDAR_DATASET:
             continue

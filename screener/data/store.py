@@ -25,7 +25,7 @@ class Store:
     def __init__(self, path: Path | str):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path))
+        self._conn = sqlite3.connect(str(self.path), timeout=30)  # 兩次排程重疊時等待鎖，而不是 5 秒就失敗
         self._create_tables()
 
     def _create_tables(self) -> None:

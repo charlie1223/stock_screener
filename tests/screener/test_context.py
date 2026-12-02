@@ -132,3 +132,56 @@ def test_tables_are_loaded_once(ctx, store, monkeypatch):
     ctx.bars("6488", 5)
     ctx.bars("2330", 2, include_today=True)
     assert calls.count("daily_bars") == 1
+
+
+# ---- 數值欄位一律 float64（篩選器會直接做運算） ----
+BAR_NUMERIC = ["open", "high", "low", "close", "volume"]
+
+
+def _assert_float(frame, columns):
+    assert {column: str(frame[column].dtype) for column in columns} == {column: "float64" for column in columns}
+
+
+def test_bars_numeric_columns_are_float_for_unknown_stock(ctx):
+    _assert_float(ctx.bars("9999", days=5), BAR_NUMERIC)
+    _assert_float(ctx.bars("9999", days=5, include_today=True), BAR_NUMERIC)
+
+
+def test_bars_numeric_columns_are_float_for_normal_history(ctx):
+    _assert_float(ctx.bars("2330", days=3), BAR_NUMERIC)
+    _assert_float(ctx.bars("2330", days=3, include_today=True), BAR_NUMERIC)
+
+
+def test_bars_include_today_with_missing_quote_values_gives_nan(store):
+    quotes = pd.DataFrame(
+        [["2330", "台積電", 13.0, None, 13.2, 12.4, None, 12.5, 4.0, "TWSE"],
+         ["7777", "新股", 20.0, None, None, None, None, 19.0, 5.0, "TPEX"]],
+        columns=["stock_id", "stock_name", "price", "open", "high", "low", "volume", "prev_close", "change_pct", "market"],
+    )
+    ctx = MarketContext(store, quotes, SESSION, AS_OF, params={})
+    bars = ctx.bars("2330", days=3, include_today=True)
+    _assert_float(bars, BAR_NUMERIC)
+    today = bars.iloc[-1]
+    assert today["date"] == SESSION and today["close"] == 13.0
+    assert pd.isna(today["open"]) and pd.isna(today["volume"])
+    only_today = ctx.bars("7777", days=3, include_today=True)      # 沒有歷史、只有不完整的報價
+    _assert_float(only_today, BAR_NUMERIC)
+    assert len(only_today) == 1 and pd.isna(only_today.iloc[0]["high"])
+
+
+def test_institutional_numeric_columns_are_float(ctx):
+    columns = ["foreign_net", "trust_net", "dealer_net", "total_net"]
+    _assert_float(ctx.institutional("2330", days=5), columns)
+    _assert_float(ctx.institutional("9999", days=5), columns)
+
+
+def test_margin_numeric_columns_are_float(store):
+    store.upsert(
+        "margin",
+        pd.DataFrame({"date": ["2026-12-02"], "stock_id": ["2330"], "market": ["TWSE"],
+                      "margin_prev": [100.0], "margin_balance": [90.0], "margin_limit": [None]}),
+    )
+    ctx = MarketContext(store, pd.DataFrame(columns=["stock_id"]), SESSION, AS_OF, params={})
+    columns = ["margin_prev", "margin_balance", "margin_limit"]
+    _assert_float(ctx.margin("2330"), columns)                     # margin_limit 整欄為空，讀出來是 object
+    _assert_float(ctx.margin("9999"), columns)

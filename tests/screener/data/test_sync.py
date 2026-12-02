@@ -165,3 +165,92 @@ def test_store_rejection_is_logged_as_error_and_others_continue(store):
     assert len(store.dates("daily_bars")) == 4                 # 其他資料集照常寫入
     assert info.calls == [SESSION] and "stock_info" in report.fetched
     assert "twse_institutional" not in report.fetched
+
+
+# ---- 最近交易日失敗示警、連續失敗熔斷、歷史不足示警 ----
+DAYS9 = ["2026-12-02", "2026-12-01", "2026-11-30", "2026-11-27", "2026-11-26",
+         "2026-11-25", "2026-11-24", "2026-11-23", "2026-11-20"]   # 由近到遠的 9 個平日
+
+
+def _stop_messages(report, name):
+    return [m for m in report.errors if name in m and "連續 5 次" in m]
+
+
+def test_calendar_error_on_most_recent_day_is_reported_missing(store):
+    bars = Recorder("daily_bars", errors=["2026-12-02"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-12-01"
+    assert report.missing_latest == [CALENDAR_DATASET]
+
+
+def test_calendar_holiday_on_most_recent_day_is_not_missing(store):
+    bars = Recorder("daily_bars", no_data=["2026-12-02"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-12-01"
+    assert report.missing_latest == [] and report.errors == []
+
+
+def test_calendar_always_erroring_stops_after_five_attempts(store):
+    class AlwaysError:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, client, date):
+            self.calls.append(date)
+            raise ProviderError("連線失敗")
+
+    bars, inst = AlwaysError(), Recorder("institutional")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst))
+    assert len(bars.calls) == 5
+    assert report.trading_days == []
+    assert report.missing_latest.count(CALENDAR_DATASET) == 1
+    assert len(_stop_messages(report, CALENDAR_DATASET)) == 1
+    assert inst.calls == []
+
+
+def test_daily_dataset_always_erroring_stops_after_five_attempts(store):
+    bars = Recorder("daily_bars")
+    inst = Recorder("institutional", errors=DAYS9)
+    info = Recorder("stock_info")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst, info, bars_days=9, inst_days=9))
+    assert inst.calls == DAYS9[:5]
+    assert len(_stop_messages(report, "twse_institutional")) == 1
+    assert report.missing_latest == ["twse_institutional"]
+    assert len(store.dates("daily_bars")) == 9                 # 其他資料集不受影響
+    assert info.calls == [SESSION]
+    assert _stop_messages(report, CALENDAR_DATASET) == []
+
+
+@pytest.mark.parametrize("breaker", ["ok", "no_data"])
+def test_error_streak_broken_by_success_or_no_data_does_not_trip(store, breaker):
+    errors = DAYS9[:4] + DAYS9[5:]
+    inst = Recorder("institutional", errors=errors, no_data=[DAYS9[4]] if breaker == "no_data" else ())
+    report = sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), inst, bars_days=9, inst_days=9))
+    assert inst.calls == DAYS9                                 # 4 次失敗、1 次中斷、4 次失敗：全部都有抓
+    assert _stop_messages(report, "twse_institutional") == []
+
+
+def test_days_already_ok_neither_count_nor_reset_the_streak(store):
+    errors = DAYS9[:4] + DAYS9[5:]
+    inst = Recorder("institutional", errors=errors)
+    datasets = _datasets(Recorder("daily_bars"), inst, bars_days=9, inst_days=9)
+    sync(store, None, SESSION, AS_OF, datasets)               # 第 5 天成功寫入
+    inst.calls.clear()
+    report = sync(store, None, SESSION, AS_OF, datasets)
+    # 已成功的第 5 天跳過不抓，不中斷連續失敗：0-3 加上 5 共 5 次失敗後停止
+    assert inst.calls == DAYS9[:4] + DAYS9[5:6]
+    assert len(_stop_messages(report, "twse_institutional")) == 1
+
+
+def test_short_calendar_history_is_reported(store):
+    class TwoDaysOnly:
+        def __call__(self, client, date):
+            if date in ("2026-12-02", "2026-12-01"):
+                return pd.DataFrame({"date": [date], "stock_id": ["2330"], "market": ["TWSE"], "close": [1.0]})
+            raise NoDataError("沒有資料")
+
+    report = sync(store, None, SESSION, AS_OF, _datasets(TwoDaysOnly(), Recorder("institutional")))
+    assert report.trading_days == ["2026-12-02", "2026-12-01"]
+    shortfall = [m for m in report.errors if CALENDAR_DATASET in m and "2" in m and "4" in m]
+    assert len(shortfall) == 1
+    assert report.missing_latest == []

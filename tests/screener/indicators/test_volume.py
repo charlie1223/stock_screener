@@ -1,8 +1,8 @@
-"""量能指標測試。規範依據：src/screeners/filters.py 的 VolumeRatioScreener 與 VolumeShrinkScreener。"""
+"""量能指標測試。規範依據：src/screeners/filters.py 的 VolumeRatioScreener。"""
 import math
 from datetime import datetime
 
-from screener.indicators.volume import is_consecutive_shrink, trading_elapsed_fraction, volume_ratio
+from screener.indicators.volume import trading_elapsed_fraction, volume_ratio
 
 
 def _at(hour, minute, second=0):
@@ -52,25 +52,3 @@ def test_elapsed_fraction_boundaries():
     # 秒數不計：11:15:59 仍是 135 分鐘
     assert trading_elapsed_fraction(_at(11, 15, 59)) == 0.5
 
-
-def test_consecutive_shrink_true_when_each_day_below_previous_with_tolerance():
-    # 舊程式第 1109–1114 行：取最後 days+1 筆，由新往舊，v[i] < v[i-1] * 1.05 就累計
-    assert is_consecutive_shrink([100, 90, 80, 70], 3, 0.05) is True
-    # 容差內的小幅增加仍算縮量（舊程式的寬鬆行為）：
-    # 104 < 105、108 < 109.2、112 < 113.4 → 三天都成立
-    assert is_consecutive_shrink([100, 104, 108, 112], 3, 0.05) is True
-    # 只看最後 days+1 筆，更早的爆量不影響
-    assert is_consecutive_shrink([1, 1000, 900, 800, 700], 3, 0.05) is True
-
-
-def test_consecutive_shrink_false_when_one_day_rises_beyond_tolerance():
-    # 由新往舊：80 < 95*1.05=99.75 成立；95 < 90*1.05=94.5 不成立 → 中斷，只累計 1 天 < 3
-    assert is_consecutive_shrink([100, 90, 95, 80], 3, 0.05) is False
-    # 剛好在容差邊界：105 < 100*1.05=105.0? 否（嚴格小於）
-    assert is_consecutive_shrink([100, 105], 1, 0.05) is False
-
-
-def test_consecutive_shrink_none_when_not_enough_days():
-    # 需要 days+1 筆才有 days 次比較
-    assert is_consecutive_shrink([100, 90, 80], 3, 0.05) is None
-    assert is_consecutive_shrink([], 3, 0.05) is None

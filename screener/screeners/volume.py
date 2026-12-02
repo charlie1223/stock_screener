@@ -226,7 +226,7 @@ class VolumeShrinkScreener(_HistoryScreener):
     - :1104 單位：舊程式歷史量 ÷1000 成張；新程式歷史量已是張。:1105 均量 = 最後 volume_avg_days 筆平均。
     - :1108-1114 取最後 shrink_days + 1 筆歷史量（歷史 vs 歷史，不涉及即時量），由新往舊：
       v[i] < v[i-1] × 1.05（volume_shrink_day_tolerance，嚴格小於）就累計，否則中斷。
-      `is_consecutive_shrink` 只回布林，而舊程式要把天數寫進欄位，所以這裡照搬迴圈。
+      舊程式要把天數寫進欄位，所以這裡照搬迴圈。
     - :1117 量比 = 今日量（張）/ 均量（張），均量不大於 0（含 NaN）時記 1.0；:1123 量比 < 門檻（嚴格小於）。
     - :1126 兩條件同時成立才通過；:1133 shrink_info f"量縮{n}日 量比{量比:.1%}"（只有通過時有字）。
     - :1137-1140 欄位 shrink_valid、shrink_info、volume_ratio、shrink_days。

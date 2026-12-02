@@ -73,8 +73,3 @@ def test_every_table_has_primary_key_columns_defined():
         for key in spec["pk"]:
             assert key in spec["columns"], f"{name} 的主鍵 {key} 不在欄位定義中"
 
-
-def test_empty_frame_has_table_columns():
-    frame = schema.empty_frame("daily_bars")
-    assert list(frame.columns) == list(schema.TABLES["daily_bars"]["columns"])
-    assert frame.empty

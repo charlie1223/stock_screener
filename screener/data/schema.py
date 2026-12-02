@@ -143,6 +143,3 @@ def iso_to_compact(iso: str) -> str:
 def iso_to_slash(iso: str) -> str:
     return iso.replace("-", "/")
 
-
-def empty_frame(table: str) -> pd.DataFrame:
-    return pd.DataFrame(columns=list(TABLES[table]["columns"]))

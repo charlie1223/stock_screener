@@ -378,3 +378,12 @@ def test_foreign_holding_non_first_item_missing_key_raises_format_error(load, ke
     del payload[2][key]
     with pytest.raises(FormatError, match=rf"tpex_3insti_qfii 第 2 筆缺少欄位：{key}"):
         tpex.parse_foreign_holding(payload)
+
+
+@pytest.mark.parametrize("name,parse", TABLE_PARSERS)
+def test_zero_total_count_with_data_rows_is_a_format_error(load, name, parse):
+    # totalCount 為 0 但有資料列：格式問題，不是假日
+    payload = load(name)
+    payload["tables"][0]["totalCount"] = 0
+    with pytest.raises(FormatError, match="TPEx"):
+        parse(payload, DATE)

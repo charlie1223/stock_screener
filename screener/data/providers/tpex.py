@@ -28,6 +28,7 @@ INSTI_POSITIONS = {
 
 def _first_table(payload, date: str, source: str) -> dict:
     """取 tables[0]：沒有 tables 丟 FormatError；資料列為空（假日、尚未發布）丟 NoDataError；
+    totalCount 為 0 但有資料列時是格式問題，丟 FormatError（不當成假日）；
     回應日期（tables[0].date，民國）與請求日期不符時丟 NoDataError，避免把別日資料存成請求日。"""
     tables = payload.get("tables") if isinstance(payload, dict) else None
     if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
@@ -35,8 +36,10 @@ def _first_table(payload, date: str, source: str) -> dict:
     table = tables[0]
     if "data" not in table or "fields" not in table:
         raise FormatError(f"{source} tables[0] 缺少 fields 或 data")
-    if not table["data"] or table.get("totalCount") == 0:
+    if not table["data"]:
         raise NoDataError(f"{source}：tables[0] 沒有資料列（{table.get('date') or payload.get('date')}）")
+    if table.get("totalCount") == 0:
+        raise FormatError(f"{source}：tables[0] 的 totalCount 為 0，卻有 {len(table['data'])} 筆資料列")
     _check_date(table, date, source)
     return table
 

@@ -69,10 +69,13 @@ def _weekdays_before(session_date: str, limit: int) -> Iterator[str]:
             yield day.isoformat()
 
 
-def _log_error(store: Store, dataset: Dataset, day: str, report: SyncReport, stamp: str, exc: Exception) -> str:
+def _log_error(store: Store, dataset: Dataset, day: str, report: SyncReport, stamp: str, exc: Exception,
+               message: str | None = None) -> str:
+    """該資料集該日記為 error 並寫進同步回報；message 未指定時為「資料集 日期：例外訊息」。"""
     store.log_sync(dataset.name, day, "error", 0, stamp)
-    report.errors.append(f"{dataset.name} {day}：{exc}")
-    logger.warning("同步失敗 %s %s：%s", dataset.name, day, exc)
+    message = message or f"{dataset.name} {day}：{exc}"
+    report.errors.append(message)
+    logger.warning("同步失敗 %s", message)
     return "error"
 
 
@@ -85,6 +88,10 @@ def _fetch_one(store: Store, client, dataset: Dataset, day: str, report: SyncRep
         return "no_data"
     except ProviderError as exc:
         return _log_error(store, dataset, day, report, stamp, exc)
+    except Exception as exc:
+        # 來源解析的非預期例外（例如格式改變造成 KeyError）：視同來源錯誤，不中斷整次同步
+        message = f"{dataset.name}@{day}：{type(exc).__name__}: {exc}"
+        return _log_error(store, dataset, day, report, stamp, exc, message)
     try:
         rows = store.upsert(dataset.table, frame)
     except ValueError as exc:

@@ -254,3 +254,30 @@ def test_short_calendar_history_is_reported(store):
     shortfall = [m for m in report.errors if CALENDAR_DATASET in m and "2" in m and "4" in m]
     assert len(shortfall) == 1
     assert report.missing_latest == []
+
+
+def test_unexpected_exception_in_a_provider_is_reported_and_sync_continues(store):
+    """來源解析出現非預期例外（例如 KeyError）：記為 error（同來源錯誤），其他資料集照常同步。"""
+    bars = Recorder("daily_bars")
+
+    def broken_institutional(client, date):
+        raise KeyError("外資買賣超")
+
+    info = Recorder("stock_info")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, broken_institutional, info))
+    assert store.sync_status("twse_institutional") == {"2026-12-02": "error", "2026-12-01": "error"}
+    assert "twse_institutional@2026-12-02：KeyError: '外資買賣超'" in report.errors
+    assert "twse_institutional@2026-12-01：KeyError: '外資買賣超'" in report.errors
+    assert report.missing_latest == ["twse_institutional"]
+    assert len(store.dates("daily_bars")) == 4 and info.calls == [SESSION]
+
+
+def test_unexpected_exceptions_count_toward_the_error_streak(store):
+    calls = []
+
+    def broken_institutional(client, date):
+        calls.append(date)
+        raise TypeError("壞掉的解析")
+
+    sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), broken_institutional, bars_days=9, inst_days=9))
+    assert len(calls) == 5                                      # 連續 5 次失敗就停止，同來源錯誤

@@ -96,7 +96,11 @@ def test_every_legacy_screener_runs_offline_on_sample(legacy_cls, eq_candidates,
 def test_eq_ctx_reads_a_copy_not_the_committed_database(eq_ctx, eq_meta):
     """Store 開啟時會執行 CREATE TABLE IF NOT EXISTS；資料表增加後會改寫已提交的資料庫，所以必須開複本。"""
     assert eq_ctx.store.path.resolve() != (eq_meta["path"] / "market.db").resolve()
-    assert eq_ctx.store.path.read_bytes() == (eq_meta["path"] / "market.db").read_bytes()
+    assert eq_ctx.store.path.read_bytes() == (eq_meta["path"] / "market.db").read_bytes(), (
+        "複本與已提交的樣本資料庫內容不同：通常是 Store 的資料表（screener/data/schema.py 的 TABLES）有增減，"
+        "開啟複本時建立了新表。樣本資料庫需重建：venv/bin/python scripts/build_equivalence_fixture.py"
+        "（讀正式資料庫並連網抓一次即時報價；交易日 12:30–15:00 不要執行），重建後重新提交 tests/fixtures/equivalence/。"
+    )
 
 
 # ---------- 替身的回傳格式（以小型人工資料庫逐項驗證） ----------

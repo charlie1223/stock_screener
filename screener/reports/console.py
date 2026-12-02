@@ -1,0 +1,128 @@
+"""終端機摘要：一次執行的結果整理成一段文字，由 cli 印出。
+
+順序：資料同步的缺漏與錯誤（最前面）→ 即時報價缺漏 → 外資動向 → 大盤均線 → 逐步篩選 → 最終結果。
+各段文字沿用舊程式：
+- 外資動向：src/pipeline.py:347-372（_print_foreign_sentiment）
+- 大盤均線：src/pipeline.py:90-134（print_market_status）
+- 最終結果：src/output.py:125「今日無符合條件的股票」、:204「共篩選出 N 檔股票符合條件」
+- 右側名次：src/main.py:113 的「#名次 代號 名稱」排列
+"""
+from __future__ import annotations
+
+import pandas as pd
+
+from screener.strategies.runner import RunResult
+
+WIDTH = 60
+MISSING_QUOTES_SHOWN = 10
+
+_ADVICE = {   # src/pipeline.py:364-372
+    "絕對看多": "積極操作，選股結果可信度高",
+    "策略對沖": "正常操作，外資有避險但仍在買現貨",
+    "絕對看空": "保守操作，考慮減碼或觀望",
+    "底部佈局": "留意反轉訊號，外資可能在佈局底部",
+}
+
+
+def _section(title: str) -> list[str]:
+    return ["", "=" * WIDTH, f"  {title}", "=" * WIDTH]
+
+
+def _sync_lines(report) -> list[str]:
+    if report is None:
+        return ["  已略過資料同步（--skip-sync）"]
+    lines = []
+    if report.missing_latest:
+        lines.append(f"  ⚠️  缺最近一個交易日的資料集：{'、'.join(report.missing_latest)}")
+    if report.errors:
+        lines.append(f"  ⚠️  同步錯誤 {len(report.errors)} 則：")
+        lines.extend(f"    - {message}" for message in report.errors)
+    return lines or ["  資料同步完成，沒有缺漏與錯誤"]
+
+
+def _missing_quote_lines(missing_ids) -> list[str]:
+    if not missing_ids:
+        return []
+    shown = "、".join(missing_ids[:MISSING_QUOTES_SHOWN])
+    more = "…" if len(missing_ids) > MISSING_QUOTES_SHOWN else ""
+    return [f"  即時報價：{len(missing_ids)} 檔有請求但沒有報價：{shown}{more}"]
+
+
+def _sentiment_lines(r: dict) -> list[str]:
+    if not r:
+        return []
+    lines = _section("外資動向分析 (現貨+期貨交叉判讀)") + [
+        f"  日期: {r['date']}",
+        f"  現貨: {r['spot_direction']} {abs(r['spot_net']):.1f} 億",
+        f"  期貨: {r['futures_direction']} {abs(r['futures_oi_change']):,} 口",
+        "  ─────────────────────────────",
+        f"  判讀: {r['icon']} {r['sentiment']}",
+        f"  說明: {r['detail']}",
+    ]
+    if r["sentiment"] in _ADVICE:
+        lines.append(f"  建議: {_ADVICE[r['sentiment']]}")
+    return lines
+
+
+def _index_lines(label: str, status: dict) -> list[str]:
+    if not status:
+        return []
+    lines = [f"  【{label}】 現價: {status.get('current_price', 'N/A')}"]
+    above = status.get("above_ma", {})
+    for period, value in status.get("ma_values", {}).items():
+        lines.append(f"    MA{period}: {value:,.2f} [{'✓' if above.get(period, False) else '✗'}]")
+    lines.append(f"    均線排列: {'多頭排列 ✓' if status.get('is_bullish') else '非多頭排列 ✗'}")
+    return lines
+
+
+def _market_lines(index_status: dict) -> list[str]:
+    lines = _section("大盤/OTC 均線狀態監控")
+    lines += _index_lines("加權指數", index_status.get("twse", {}))
+    lines += _index_lines("櫃買指數", index_status.get("otc", {}))
+    warnings = index_status.get("warnings", [])
+    if warnings:
+        lines += ["  " + "!" * (WIDTH - 2), "  ⚠️  大盤警示  ⚠️"]
+        lines += [f"  {warning}" for warning in warnings]
+        lines += ["  建議: 大盤破均線時應減碼操作，優先砍破線股", "        保留多方型態股票，或持有現金等待機會"]
+    else:
+        lines.append("  ✅ 大盤均線狀態正常")
+    return lines
+
+
+def _step_lines(result: RunResult) -> list[str]:
+    lines = _section("逐步篩選")
+    for s in result.stats:
+        lines.append(f"  步驟 {s.step}：{s.name}｜輸入 {s.input}｜輸出 {s.output}｜無資料 {s.no_data}")
+    if not result.stats:
+        lines.append("  沒有執行任何步驟（沒有候選股）")
+    return lines
+
+
+def _number(value, spec: str) -> str:
+    return "-" if value is None or pd.isna(value) else format(value, spec)
+
+
+def _final_lines(final: pd.DataFrame) -> list[str]:
+    lines = _section("最終結果")
+    if final.empty:
+        return lines + ["  今日無符合條件的股票"]
+    for _, row in final.iterrows():
+        rank = f"#{row['rank']:<3} " if "rank" in final.columns else ""
+        lines.append(
+            f"  {rank}{row.get('stock_id', '')} {row.get('stock_name', '')} {row.get('industry', '')} "
+            f"{_number(row.get('price'), '.2f')} {_number(row.get('change_pct'), '+.2f')}%"
+        )
+    return lines + [f"  共篩選出 {len(final)} 檔股票符合條件"]
+
+
+def render_summary(strategy_name: str, result: RunResult, sync_report, sentiment: dict, index_status: dict,
+                   *, missing_quote_ids=()) -> str:
+    """sync_report 為 None 表示本次略過同步；missing_quote_ids 是有請求但沒有報價的代號。"""
+    lines = ["=" * WIDTH, f"  {strategy_name}", "=" * WIDTH]
+    lines += _sync_lines(sync_report)
+    lines += _missing_quote_lines(tuple(missing_quote_ids))
+    lines += _sentiment_lines(sentiment)
+    lines += _market_lines(index_status)
+    lines += _step_lines(result)
+    lines += _final_lines(result.final)
+    return "\n".join(lines)

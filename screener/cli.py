@@ -1,0 +1,167 @@
+"""新選股程式的指令入口。
+
+    venv/bin/python -m screener.cli run --mode left|right [--allow-stale-quotes] [--skip-sync] [--notify]
+    venv/bin/python -m screener.cli sync
+
+全專案只有 main() 讀取現在時間；run() 與 sync_command() 的時間一律由參數傳入。
+.env 只在 main() 載入（做法同 src/main.py:18-19），匯入本模組或直接呼叫 run() 都不會載入。
+輸出只寫到 output_root（預設 config.settings.DATA_OUTPUT_V2_DIR）與資料庫（預設 DATA_STORE_PATH）。
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+from dotenv import load_dotenv
+
+from config import settings
+from screener.context import MarketContext
+from screener.data.providers import realtime
+from screener.data.providers.base import HttpClient, ProviderError
+from screener.data.schema import is_common_stock
+from screener.data.store import Store
+from screener.data.sync import sync as sync_store
+from screener.market import index_status, sentiment
+from screener.reports import console, csv_report, discord
+from screener.strategies import left, right
+from screener.strategies.runner import run_strategy
+
+logger = logging.getLogger(__name__)
+
+STRATEGIES = {"left": left, "right": right}
+WEBHOOK_ENV = "DISCORD_WEBHOOK_URL"
+ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+EXIT_OK = 0
+EXIT_NO_STOCK_LIST = 2
+EXIT_STALE_QUOTES = 3
+EXIT_QUOTES_FAILED = 4
+
+
+def _stock_list(store: Store) -> pd.DataFrame:
+    return store.read("stock_info")[["stock_id", "market"]]
+
+
+def _candidates(store: Store, quotes_frame: pd.DataFrame) -> pd.DataFrame:
+    # 範圍同舊程式：4 碼數字。4 碼的 ETF（例如 0050、0056）是否該排除，尚待專案擁有者決定
+    candidates = quotes_frame[quotes_frame["stock_id"].map(is_common_stock)].copy()
+    industry = store.read("stock_info").set_index("stock_id")["industry"]
+    # 查不到產業填「未分類」（src/pipeline.py:290-292）
+    candidates["industry"] = candidates["stock_id"].map(industry).fillna("未分類")
+    return candidates.reset_index(drop=True)
+
+
+def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, client,
+        allow_stale_quotes: bool = False, skip_sync: bool = False, notify: bool = False) -> int:
+    """執行一次選股，回傳程序結束碼。結束碼 2、3、4 不寫任何 CSV。"""
+    strategy = STRATEGIES[mode]
+    today = as_of.date().isoformat()
+    # 1. 開啟資料庫
+    store = Store(store_path)
+    try:
+        # 2. 公司清單；第一次執行（清單為空）先以 as_of 的日期同步一次
+        stocks = _stock_list(store)
+        sync_report = None
+        if stocks.empty:
+            sync_report = sync_store(store, client, today, as_of)
+            stocks = _stock_list(store)
+            if stocks.empty:
+                print("本機資料庫沒有公司清單，請先執行 sync")
+                return EXIT_NO_STOCK_LIST
+        # 3. 即時報價；失敗（含完全沒有報價）時中止
+        try:
+            quotes = realtime.fetch_quotes(client, stocks)
+        except ProviderError as exc:
+            print(f"無法取得即時報價：{exc}")
+            return EXIT_QUOTES_FAILED
+        # 4. 報價日期不是今天：預設中止；允許時以報價日期作為交易日繼續
+        if quotes.session_date != today:
+            message = f"即時報價的日期是 {quotes.session_date}，不是今天 {today}"
+            if not allow_stale_quotes:
+                print(f"{message}；非交易時段請加 --allow-stale-quotes")
+                return EXIT_STALE_QUOTES
+            print(f"⚠️  {message}；依 --allow-stale-quotes 以 {quotes.session_date} 作為交易日繼續")
+        # 5. 補齊歷史資料
+        if not skip_sync:
+            sync_report = sync_store(store, client, quotes.session_date, as_of)
+        # 6. 候選股
+        candidates = _candidates(store, quotes.frame)
+        # 7. 市場資料與大盤
+        ctx = MarketContext(store, quotes.frame, quotes.session_date, as_of, settings.SCREENING_PARAMS)
+        market_sentiment = sentiment.analyze(ctx)
+        market_index = index_status.check(ctx)
+        # 8. 篩選；右側依漲幅排名
+        result = run_strategy(strategy.STEPS, candidates, ctx, settings.SCREENING_PARAMS)
+        if mode == "right":
+            result.final = right.rank(result.final)
+        # 9. CSV（資料夾日期與檔名時間取自 as_of）
+        out_dir = Path(output_root) / f"{as_of:%Y%m%d}"
+        csv_report.write_sentiment(market_sentiment, out_dir)
+        step_dir = csv_report.write_steps(result, mode, out_dir, as_of)
+        final_path = csv_report.write_final(result.final, mode, out_dir, as_of, sentiment=market_sentiment)
+        # 10. 摘要（同步的缺漏與錯誤在最前面）
+        # sync_report 為 None 表示略過同步；--skip-sync 但第一次執行時，列出的是補公司清單那次同步的結果
+        print(console.render_summary(strategy.NAME, result, sync_report, market_sentiment, market_index,
+                                     missing_quote_ids=quotes.missing_ids))
+        print(f"\n逐步篩選結果已儲存至: {step_dir}")   # src/main.py:128
+        print(f"最終結果已儲存至: {final_path}")         # src/main.py:135
+        # 11. 通知（只有指定 --notify 才發送）
+        if notify:
+            discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of)
+        # 12. 完成
+        return EXIT_OK
+    finally:
+        store.close()
+
+
+def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
+    """只補資料：以 as_of 的日期為 session。完成即回 0，錯誤列在輸出中。"""
+    store = Store(store_path)
+    try:
+        report = sync_store(store, client, as_of.date().isoformat(), as_of)
+    finally:
+        store.close()
+    missing = "、".join(report.missing_latest) if report.missing_latest else "無"
+    print(f"缺最近一個交易日的資料集：{missing}")
+    print(f"同步錯誤 {len(report.errors)} 則" + ("：" if report.errors else ""))
+    for message in report.errors:
+        print(f"  - {message}")
+    print(f"交易日 {len(report.trading_days)} 個（最近：{report.trading_days[0] if report.trading_days else '無'}）")
+    for name, count in sorted(report.fetched.items()):
+        print(f"  {name}：本次抓取 {count} 次")
+    return EXIT_OK
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m screener.cli", description="台股選股（新核心）")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run_parser = commands.add_parser("run", help="執行選股")
+    run_parser.add_argument("--mode", choices=sorted(STRATEGIES), required=True, help="left：回調縮量吸籌；right：撒網抓強勢")
+    run_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
+    run_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
+    run_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 通知（網址取自環境變數 {WEBHOOK_ENV}）")
+    commands.add_parser("sync", help="只補齊本機資料庫")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = _parser().parse_args(argv)
+    load_dotenv(ENV_FILE)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s", datefmt="%H:%M:%S")
+    as_of = datetime.now()
+    client = HttpClient()
+    if args.command == "sync":
+        return sync_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, client=client)
+    return run(
+        args.mode, as_of=as_of, store_path=settings.DATA_STORE_PATH, output_root=settings.DATA_OUTPUT_V2_DIR,
+        client=client, allow_stale_quotes=args.allow_stale_quotes, skip_sync=args.skip_sync, notify=args.notify,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

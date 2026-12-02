@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from screener.data.providers.base import FormatError, NoDataError
+from screener.data.providers.base import FormatError, NoDataError, ProviderError
 from screener.data.schema import MARKET_TPEX, MARKET_TWSE, clean_id, is_common_stock, to_float
 
 URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
@@ -24,6 +24,7 @@ MARKET_TO_PREFIX = {MARKET_TWSE: "tse", MARKET_TPEX: "otc"}
 class Quotes:
     frame: pd.DataFrame
     session_date: str  # YYYY-MM-DD，取自回應的 d
+    missing_ids: tuple[str, ...] = ()  # 有請求但沒有報價的代號（已排序）
 
 
 def _positive(raw) -> float | None:
@@ -107,14 +108,28 @@ def parse_quotes(payload: dict) -> tuple[pd.DataFrame, set[str]]:
 def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes:
     """依 batch_size 分批向 mis 查詢 stocks（欄位 stock_id、market）的即時報價。
 
+    - 請求清單依 stock_id 去重（保留第一次出現），再分批；每批一次請求。
     - 任一批失敗（ProviderError）直接往上丟，不重抓其他批：報價不完整時不應繼續選股。
+    - 以各批回應 msgArray 的元素數判斷是否回空：全部批次都是 0 個元素丟 NoDataError；
+      只有部分批次回空則丟 ProviderError，列出回空的批次（從 1 起算）與其請求檔數。
     - 所有批次回應的 d 必須是同一天，否則丟 FormatError；該日即 session_date。
-    - 全部批次都沒有報價時丟 NoDataError。
-    - 只保留該批有請求的代號（回應若夾帶未請求的股票不收）。"""
-    pairs = list(zip(stocks["stock_id"].map(clean_id), stocks["market"]))
-    frames, dates = [], set()
+    - 只保留該批有請求的代號（回應若夾帶未請求的股票不收）。
+    - 個別股票沒有報價（停牌、被解析規則捨棄）屬正常，列在 Quotes.missing_ids。
+
+    Raises：
+        ValueError：stocks 的 market 不是 TWSE 或 TPEX（呼叫端輸入錯誤，不是資料來源錯誤）。
+        NoDataError：所有批次都沒有元素，或所有元素都被解析規則捨棄。
+        ProviderError：部分批次回空，或某批請求失敗。
+        FormatError：回應格式不符或各批日期不一致。"""
+    pairs, seen = [], set()
+    for stock_id, market in zip(stocks["stock_id"].map(clean_id), stocks["market"]):
+        if stock_id not in seen:
+            seen.add(stock_id)
+            pairs.append((stock_id, market))
+    records, dates, empty_batches, batch_count = [], set(), [], 0
     for start in range(0, len(pairs), batch_size):
         batch = pairs[start:start + batch_size]
+        batch_count += 1
         codes = []
         for stock_id, market in batch:
             if market not in MARKET_TO_PREFIX:
@@ -122,14 +137,23 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes:
             codes.append(f"{MARKET_TO_PREFIX[market]}_{stock_id}.tw")
         payload = client.get_json(URL, {"ex_ch": "|".join(codes), "json": "1", "delay": "0"})
         frame, batch_dates = parse_quotes(payload)
+        if not payload["msgArray"]:
+            empty_batches.append((batch_count, len(batch)))
         requested = {stock_id for stock_id, _ in batch}
-        frames.append(frame[frame["stock_id"].isin(requested)])
+        # 逐列收集後一次建表，不用 pd.concat（空表或全 NA 欄會觸發 pandas FutureWarning）
+        records.extend(frame[frame["stock_id"].isin(requested)].to_dict("records"))
         dates |= batch_dates
+    if batch_count and len(empty_batches) == batch_count:
+        raise NoDataError(f"{SOURCE} 全部 {batch_count} 批都沒有任何報價")
+    if empty_batches:
+        detail = "、".join(f"第 {number} 批（請求 {size} 檔）" for number, size in empty_batches)
+        raise ProviderError(f"{SOURCE} 共 {batch_count} 批，其中 {detail} 回應為空，報價不完整，中止")
     if len(dates) > 1:
         raise FormatError(f"{SOURCE} 各批回應的日期不一致：{'、'.join(sorted(dates))}")
-    frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=QUOTE_COLUMNS)
-    if frame.empty:
+    if not records:
         raise NoDataError(f"{SOURCE} 沒有任何報價")
+    frame = pd.DataFrame(records, columns=QUOTE_COLUMNS)
     (compact,) = dates
     session_date = f"{compact[:4]}-{compact[4:6]}-{compact[6:]}"
-    return Quotes(frame=frame, session_date=session_date)
+    missing_ids = tuple(sorted(seen - set(frame["stock_id"])))
+    return Quotes(frame=frame, session_date=session_date, missing_ids=missing_ids)

@@ -1,4 +1,5 @@
 import json
+import warnings
 
 import pandas as pd
 import pytest
@@ -136,6 +137,7 @@ def test_fetch_quotes_batches_and_builds_exchange_prefixes(load):
     ]
     assert quotes.session_date == SESSION_ISO
     assert quotes.frame["stock_id"].is_unique
+    assert quotes.missing_ids == ()
 
 
 def test_fetch_quotes_rejects_mixed_session_dates(load):
@@ -160,3 +162,48 @@ def test_fetch_quotes_missing_msg_array_raises_format_error():
     client = FakeClient([{"rtcode": "0000"}])
     with pytest.raises(FormatError, match="msgArray"):
         realtime.fetch_quotes(client, STOCKS)
+
+
+def test_fetch_quotes_raises_when_some_batch_is_empty(load):
+    # 第二批回空：不得只回傳前 4 檔而默默少掉 2 檔
+    client = FakeClient([load("quotes"), {"msgArray": [], "rtcode": "5000"}])
+    with pytest.raises(ProviderError, match="第 2 批（請求 2 檔）") as info:
+        realtime.fetch_quotes(client, STOCKS, batch_size=4)
+    assert not isinstance(info.value, NoDataError)
+
+
+def test_fetch_quotes_reports_missing_ids(load):
+    # 9999 有請求但回應中沒有；1101 的 y 改為 "-" 被解析規則捨棄
+    stocks = pd.concat([STOCKS, pd.DataFrame({"stock_id": ["9999"], "market": ["TWSE"]})], ignore_index=True)
+    client = FakeClient([_set(load("quotes"), "1101", "y", "-")])
+    quotes = realtime.fetch_quotes(client, stocks)
+    assert quotes.missing_ids == ("1101", "9999")
+    assert set(quotes.frame["stock_id"]) == {"2330", "2317", "6488", "5483", "8069"}
+
+
+def test_fetch_quotes_batch_with_no_parsed_rows_does_not_warn(load):
+    # 第二批（5483、8069）有元素，但兩檔的 z 都是 0，被解析規則捨棄，該批解析後 0 列
+    second = _set(_set(load("quotes"), "5483", "z", "0.0000"), "8069", "z", "0.0000")
+    client = FakeClient([load("quotes"), second])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        quotes = realtime.fetch_quotes(client, STOCKS, batch_size=4)
+    assert set(quotes.frame["stock_id"]) == {"2330", "2317", "1101", "6488"}
+    assert quotes.missing_ids == ("5483", "8069")
+
+
+def test_fetch_quotes_deduplicates_requested_ids(load):
+    stocks = pd.concat([STOCKS, pd.DataFrame({"stock_id": ["2330"], "market": ["TWSE"]})], ignore_index=True)
+    client = FakeClient([load("quotes"), load("quotes")])
+    quotes = realtime.fetch_quotes(client, stocks, batch_size=4)
+    assert client.calls == [
+        "tse_2330.tw|tse_2317.tw|tse_1101.tw|otc_6488.tw",
+        "otc_5483.tw|otc_8069.tw",
+    ]
+    assert quotes.frame["stock_id"].is_unique
+    assert len(quotes.frame) == 6
+
+
+def test_quotes_positional_construction_keeps_default_missing_ids():
+    quotes = realtime.Quotes(pd.DataFrame(columns=realtime.QUOTE_COLUMNS), SESSION_ISO)
+    assert quotes.session_date == SESSION_ISO and quotes.missing_ids == ()

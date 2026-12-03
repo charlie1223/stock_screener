@@ -34,6 +34,7 @@ def price_rows(bars: pd.DataFrame, quotes: pd.DataFrame, session_date: str, elap
 
     今天只收「有成交（成交量 > 0）且現價、最高、最低都有值」的報價；成交金額以 張 × 1000 × 現價 ÷ 已交易時間比例 估算；
     ref_close 是報價上的昨收（歷史列為空，漲跌改用該股前一列的收盤）。
+    今天的現價先夾回 [最低, 最高]：報價沒有成交價時現價會是最佳買價或昨收，但最後成交價一定在當天高低價之內。
     """
     history = bars.loc[in_universe(bars["stock_id"]), PRICE_COLUMNS[:-1]].copy()
     numeric = ["high", "low", "close", "value"]
@@ -44,10 +45,11 @@ def price_rows(bars: pd.DataFrame, quotes: pd.DataFrame, session_date: str, elap
     today = today.loc[traded]
     if today.empty:
         return history.reset_index(drop=True)
-    price = today["price"].astype(float)
+    high, low = today["high"].astype(float), today["low"].astype(float)
+    price = today["price"].astype(float).where(lambda p: p >= low, low).where(lambda p: p <= high, high)
     rows = pd.DataFrame({
         "stock_id": today["stock_id"].to_numpy(), "market": today["market"].to_numpy(),
-        "high": today["high"].astype(float).to_numpy(), "low": today["low"].astype(float).to_numpy(),
+        "high": high.to_numpy(), "low": low.to_numpy(),
         "close": price.to_numpy(),
         "value": (today["volume"].astype(float) * LOT_SHARES * price / elapsed_fraction).to_numpy(),
         "ref_close": today["prev_close"].astype(float).to_numpy(),
@@ -114,29 +116,35 @@ def daily_metrics(flags: pd.DataFrame, params: dict) -> pd.DataFrame:
     return daily
 
 
-def margin_metrics(margin: pd.DataFrame, params: dict) -> pd.DataFrame:
-    """全市場融資金額（元）：每個報表日、每個市場（含合計）一列。合計只在兩個市場當天都有值時才有。
-    N 日增減的「N 日」是該市場往前第 N 個報表日（params["env_margin_change_days"]）。"""
+def margin_metrics(margin: pd.DataFrame, trading_days: list[str], params: dict) -> pd.DataFrame:
+    """全市場融資金額（元）：每個有餘額的報表日、每個市場（含合計）一列。合計只在兩個市場當天都有值時才有。
+
+    增減不跨過缺口：各市場的餘額先對齊到「trading_days ∪ 該表自己的日期」（從該市場第一個有餘額的日子起），
+    單日增減 = 當日 − 前一個交易日、N 日增減 = 當日 − 往前第 N 個交易日（params["env_margin_change_days"]）；
+    任一端沒有餘額時，增減與百分比為空值。"""
     if margin.empty:
         return pd.DataFrame(columns=MARGIN_COLUMNS)
-    wide = margin.pivot(index="date", columns="market", values="margin_amount").sort_index()
+    wide = margin.pivot(index="date", columns="market", values="margin_amount")
     for market in MARKETS:
         if market not in wide.columns:
             wide[market] = float("nan")
+    wide = wide.reindex(sorted(set(trading_days) | set(wide.index)))
     wide[MARKET_ALL] = wide[list(MARKETS)].sum(axis=1, skipna=False)
     days = params["env_margin_change_days"]
     frames = []
     for market in (*MARKETS, MARKET_ALL):
-        balance = wide[market].dropna().astype(float)
-        if balance.empty:
+        series = wide[market].astype(float)
+        reported = series.notna()
+        if not reported.any():
             continue
-        frames.append(pd.DataFrame({
-            "date": balance.index.to_numpy(), "market": market, "margin_balance": balance.to_numpy(),
-            "margin_change_1d": balance.diff(1).to_numpy(),
-            "margin_change_1d_pct": (balance.diff(1) / balance.shift(1)).to_numpy(),
-            "margin_change_nd": balance.diff(days).to_numpy(),
-            "margin_change_nd_pct": (balance.diff(days) / balance.shift(days)).to_numpy(),
-        }))
+        series = series[reported.cummax()]                  # 從第一個有餘額的日子起
+        change_1d, change_nd = series - series.shift(1), series - series.shift(days)
+        frame = pd.DataFrame({
+            "date": series.index.to_numpy(), "market": market, "margin_balance": series.to_numpy(),
+            "margin_change_1d": change_1d.to_numpy(), "margin_change_1d_pct": (change_1d / series.shift(1)).to_numpy(),
+            "margin_change_nd": change_nd.to_numpy(), "margin_change_nd_pct": (change_nd / series.shift(days)).to_numpy(),
+        })
+        frames.append(frame[series.notna().to_numpy()])
     if not frames:
         return pd.DataFrame(columns=MARGIN_COLUMNS)
     return pd.concat(frames, ignore_index=True)[MARGIN_COLUMNS]
@@ -214,7 +222,8 @@ def _price_items(frame: pd.DataFrame, market: str, session_date: str, intraday: 
     if pd.isna(row["turnover_ratio"]):
         items.append(_no_data("turnover", market, TIMING_ESTIMATE, "歷史不足"))
     else:
-        detail = {"amount": float(row["turnover_value"]), "average": float(row["turnover_average"]), "estimated": True}
+        detail = {"amount": float(row["turnover_value"]), "average": float(row["turnover_average"]), "estimated": True,
+                  "days": params["env_turnover_avg_days"]}
         value = float(row["turnover_ratio"])
         items.append(_ok("turnover", market, TIMING_ESTIMATE, session_date, value, detail,
                          percentile(past["turnover_ratio"], value, params)))
@@ -263,9 +272,10 @@ def _foreign_items(foreign: pd.DataFrame, reference_day: str | None, params: dic
 
 
 def history_frame(daily: pd.DataFrame, margins: pd.DataFrame, foreign: pd.DataFrame, session_date: str,
-                  params: dict) -> pd.DataFrame:
+                  params: dict, stale_markets: set[str]) -> pd.DataFrame:
     """給趨勢圖用的每日數值：一列是一天一個市場，最近 env_percentile_days 個交易日加上今天。
-    source：今天那一列是 "quotes"（即時報價），其餘是 "close"。融資在各市場那一列，外資只放在上市那一列。"""
+    source：今天那一列是 "quotes"（即時報價），其餘是 "close"。融資在各市場那一列，外資只放在上市那一列。
+    日K過期的市場不輸出今天那一列（數字是把報價接在有缺口的歷史上算的）；有任何市場過期時，合計今天那一列也不輸出。"""
     periods = params["env_ma_periods"]
     columns = (["date", "market", "stocks"] + [f"breadth_{period}" for period in periods]
                + ["advance_ratio", "up", "down", "flat", "new_high", "new_low", "turnover_ratio", "turnover_value"])
@@ -277,7 +287,9 @@ def history_frame(daily: pd.DataFrame, margins: pd.DataFrame, foreign: pd.DataFr
     frame = frame.merge(twse_foreign, on=["date", "market"], how="left")
     dates = sorted(frame["date"].unique())
     keep = set(dates[-(params["env_percentile_days"] + 1):])
-    frame = frame[frame["date"].isin(keep)].copy()
+    frame = frame[frame["date"].isin(keep)]
+    dropped = set(stale_markets) | ({MARKET_ALL} if stale_markets else set())
+    frame = frame[~((frame["date"] == session_date) & frame["market"].isin(dropped))].copy()
     frame.insert(2, "source", ["quotes" if day == session_date else "close" for day in frame["date"]])
     return frame.sort_values(["date", "market"], kind="stable").reset_index(drop=True)
 
@@ -292,8 +304,9 @@ def compute(*, bars: pd.DataFrame, quotes: pd.DataFrame, margin: pd.DataFrame, m
     status（ok／no_data）、reason、value、percentile、history_days、timing、data_date、detail。
     """
     daily = daily_metrics(stock_flags(price_rows(bars, quotes, session_date, elapsed_fraction), params), params)
-    margins = margin_metrics(margin, params)
-    foreign = foreign_metrics(market_daily, sorted(bars["date"].unique()), params)
+    trading_days = sorted(bars["date"].unique())          # 融資與外資都以日K日期當交易日曆
+    margins = margin_metrics(margin, trading_days, params)
+    foreign = foreign_metrics(market_daily, trading_days, params)
     items = []
     for market in (*MARKETS, MARKET_ALL):
         stale = bool(stale_markets) if market == MARKET_ALL else market in stale_markets
@@ -301,7 +314,7 @@ def compute(*, bars: pd.DataFrame, quotes: pd.DataFrame, margin: pd.DataFrame, m
         items.append(_margin_item(margins[margins["market"] == market], market, reference_day, params))
     items += _foreign_items(foreign, reference_day, params)
     snapshot = {"session_date": session_date, "intraday": intraday, "reference_day": reference_day, "items": items}
-    return snapshot, history_frame(daily, margins, foreign, session_date, params)
+    return snapshot, history_frame(daily, margins, foreign, session_date, params, stale_markets)
 
 
 def analyze(ctx, *, intraday: bool) -> tuple[dict, pd.DataFrame]:

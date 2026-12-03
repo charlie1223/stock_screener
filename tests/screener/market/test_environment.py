@@ -304,8 +304,9 @@ def test_bar_without_high_or_low_is_skipped_not_fatal():
 def test_margin_gap_day_does_not_break_metrics():
     margin = MARGIN[~((MARGIN["market"] == "TWSE") & (MARGIN["date"] == "2026-12-01"))]
     twse = _item(_compute(margin=margin)[0], "margin", "TWSE")
-    # 少了 12-01 那一天：單日增減改和 11-30 比（99 − 102），2 日增減往前第 2 個報表日（99 − 100）
-    assert twse["detail"]["change_1d"] == pytest.approx(-3e8) and twse["detail"]["change_nd"] == pytest.approx(-1e8)
+    # 少了 12-01 那一天：前一個交易日沒有餘額 → 單日增減為空；2 日增減和往前第 2 個交易日 11-30 比（99 − 102）
+    assert pd.isna(twse["detail"]["change_1d"]) and pd.isna(twse["detail"]["change_1d_pct"])
+    assert twse["detail"]["change_nd"] == pytest.approx(-3e8)
     assert _item(_compute(margin=margin)[0], "margin", "ALL")["status"] == "ok"
 
 # ---- 從 MarketContext 取資料 ----
@@ -407,3 +408,89 @@ def test_foreign_without_any_amount_is_no_foreign_data():
     snapshot, _ = _compute(market_daily=MARKET_DAILY.assign(foreign_spot_net=None))
     for key in ("foreign_2", "foreign_3"):
         assert _item(snapshot, key, "TWSE")["reason"] == "沒有外資買賣超資料"
+
+
+# ---- 最終修正波次 ----
+def test_history_drops_today_rows_of_stale_market_and_combined():
+    _, history = _compute(stale_markets={"TPEX"})
+    today = history[history["date"] == SESSION]
+    assert list(today["market"]) == ["TWSE"] and set(today["source"]) == {"quotes"}
+    # 歷史列不受影響
+    assert sorted(history[history["date"] == "2026-12-02"]["market"]) == ["ALL", "TPEX", "TWSE"]
+    _, fresh = _compute()
+    assert sorted(fresh[fresh["date"] == SESSION]["market"]) == ["ALL", "TPEX", "TWSE"]
+
+
+def test_today_close_is_clamped_into_day_range():
+    quotes = pd.DataFrame([
+        ["1101", "A", 11.0, 11.6, 12.5, 11.5, 100.0, 11.0, 0.0, "TWSE"],    # 現價（昨收）低於最低價
+        ["1102", "B", 21.0, 20.0, 20.5, 19.0, 50.0, 20.0, 5.0, "TWSE"],     # 現價高於最高價
+        ["1103", "C", 32.0, 31.0, 32.5, 31.0, 10.0, 31.0, 3.23, "TWSE"],    # 在範圍內
+    ], columns=QUOTE_COLUMNS)
+    before = quotes.copy()
+    rows = env.price_rows(BARS, quotes, SESSION, 0.5)
+    pd.testing.assert_frame_equal(quotes, before)                           # 傳入的報價不被修改
+    today = rows[rows["date"] == SESSION].set_index("stock_id")
+    assert today.loc["1101", "close"] == 11.5 and today.loc["1102", "close"] == 20.5 and today.loc["1103", "close"] == 32.0
+    assert today.loc["1101", "value"] == pytest.approx(100 * 1000 * 11.5 / 0.5)
+    assert today.loc["1102", "value"] == pytest.approx(50 * 1000 * 20.5 / 0.5)
+    flags = env.stock_flags(rows, PARAMS)
+    first = flags[(flags["date"] == SESSION) & (flags["stock_id"] == "1101")].iloc[0]
+    assert first["up"] == 1.0 and first["flat"] == 0.0                     # 11.5 > 昨收 11，不是平盤
+    assert rows[rows["date"] < SESSION]["close"].tolist() == BARS[env.in_universe(BARS["stock_id"])]["close"].astype(float).tolist()
+
+
+def _twse_margin(days, amounts):
+    return pd.DataFrame({"date": days, "market": "TWSE", "margin_amount": amounts, "margin_units": 1.0})
+
+
+def _margin_row(frame, market, day):
+    (row,) = frame[(frame["market"] == market) & (frame["date"] == day)].to_dict("records")
+    return row
+
+
+def test_margin_change_on_consecutive_trading_days_is_unchanged():
+    frame = env.margin_metrics(MARGIN, DAYS, PARAMS)
+    twse = frame[frame["market"] == "TWSE"]
+    assert list(twse["date"]) == DAYS[-4:]                                  # 從第一個有餘額的日子起，只含有餘額的列
+    assert _values(twse["margin_change_1d"]) == [None, 2e8, -1e8, -2e8]
+    assert _values(twse["margin_change_nd"]) == [None, None, 1e8, -3e8]
+    assert list(frame.columns) == env.MARGIN_COLUMNS
+    # 沒有交易日清單、或報表日不在交易日清單裡：以報表日本身為日子
+    pd.testing.assert_frame_equal(env.margin_metrics(MARGIN, [], PARAMS), frame)
+    pd.testing.assert_frame_equal(env.margin_metrics(MARGIN, [d for d in DAYS if d != "2026-12-01"], PARAMS), frame)
+
+
+def test_margin_change_does_not_span_a_missing_trading_day():
+    days = [d for d in DAYS if d != "2026-11-30"]                            # 11-30 是交易日但沒有報表
+    frame = env.margin_metrics(_twse_margin(days, [100e8, 101e8, 103e8, 106e8, 110e8]), DAYS, PARAMS)
+    twse = frame[frame["market"] == "TWSE"]
+    assert list(twse["date"]) == days
+    assert _values(twse["margin_change_1d"]) == [None, 1e8, 2e8, None, 4e8]   # 12-01 的前一個交易日 11-30 沒有餘額
+    assert _values(twse["margin_change_1d_pct"])[3] is None
+    # 2 日：11-27 − 11-25；12-01 − 11-27；12-02 往前第 2 個交易日是 11-30（缺）
+    assert _values(twse["margin_change_nd"]) == [None, None, 3e8, 3e8, None]
+    assert _values(twse["margin_change_nd_pct"])[4] is None
+    assert "TPEX" not in set(frame["market"]) and "ALL" not in set(frame["market"])
+
+
+def test_margin_series_starts_at_first_report_and_combined_follows_gaps():
+    margin = MARGIN[~((MARGIN["market"] == "TPEX") & (MARGIN["date"] == "2026-12-01"))]
+    frame = env.margin_metrics(margin, DAYS, PARAMS)
+    # 第一個報表日 11-27 晚於第一個交易日：第一列的增減為空，之前的日子不輸出
+    assert frame[frame["market"] == "TWSE"]["date"].iloc[0] == "2026-11-27"
+    combined = frame[frame["market"] == "ALL"]
+    assert list(combined["date"]) == ["2026-11-27", "2026-11-30", "2026-12-02"]   # 12-01 上櫃缺，合計沒有餘額
+    assert _values(combined["margin_change_1d"]) == [None, 2e8, None]
+    assert _values(combined["margin_change_nd"]) == [None, None, -1e8]          # 12-02 的 151 − 11-30 的 152
+
+
+def test_margin_percentile_skipped_when_today_n_day_change_is_empty():
+    margin = MARGIN[~((MARGIN["market"] == "TWSE") & (MARGIN["date"] == "2026-11-30"))]
+    twse = _item(_compute(margin=margin)[0], "margin", "TWSE")
+    assert twse["status"] == "ok" and twse["detail"]["change_1d"] == pytest.approx(-2e8)
+    assert pd.isna(twse["detail"]["change_nd"]) and twse["percentile"] is None
+
+
+def test_turnover_detail_names_average_days():
+    assert _item(_compute()[0], "turnover", "TWSE")["detail"]["days"] == 2

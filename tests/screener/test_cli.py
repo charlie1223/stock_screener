@@ -601,7 +601,7 @@ def test_run_uses_the_given_quote_source_instead_of_the_http_client(tmp_path, sm
 
 RECORD_KEYS = {"schema_version", "mode", "strategy_name", "as_of", "session_date", "stale_quotes", "market_time", "sync",
                "quotes", "candidates", "steps", "final", "sentiment", "index_status", "files", "exit_code", "notify",
-               "reference_day"}
+               "reference_day", "market_env"}
 
 
 def _record(out, folder, mode, stamp):
@@ -617,7 +617,7 @@ def test_run_record_of_a_normal_run(tmp_path, sample_db, sample_quotes, monkeypa
     assert _run("right", sample_db, out, FakeClient(sample_quotes)) == 0
     record = _record(out, "20261202", "right", "131000")
     assert set(record) == RECORD_KEYS
-    assert record["schema_version"] == 1 and record["mode"] == "right" and record["strategy_name"] == right.NAME
+    assert record["schema_version"] == 2 and record["mode"] == "right" and record["strategy_name"] == right.NAME
     assert record["as_of"] == "2026-12-02T13:10:00" and record["market_time"] == "2026-12-02T13:10:00"
     assert record["session_date"] == EQ_SESSION and record["stale_quotes"] is False
     assert record["sync"] == {"skipped": False, "errors": [], "missing_latest": [], "latest_trading_day": "2026-12-01",
@@ -637,7 +637,8 @@ def test_run_record_of_a_normal_run(tmp_path, sample_db, sample_quotes, monkeypa
     final = pd.read_csv(out / "20261202" / "screener_right_131000.csv", encoding="utf-8-sig", dtype={"stock_id": str})
     assert record["final"] == {"count": len(final), "stock_ids": list(final["stock_id"])}
     assert set(record["sentiment"]) >= {"sentiment", "date"} and "warnings" in record["index_status"]
-    assert record["files"] == {"final_csv": "screener_right_131000.csv", "steps_dir": "steps_right_131000"}
+    assert record["files"] == {"final_csv": "screener_right_131000.csv", "steps_dir": "steps_right_131000",
+                              "market_env_json": "market_env.json", "market_env_csv": "market_env.csv"}
     assert record["exit_code"] == 0
     assert record["notify"] == {"requested": False, "sent": None}
 
@@ -784,3 +785,168 @@ def test_record_shows_the_reference_day_derived_from_bars_when_sync_is_skipped(t
     record = _record(out, "20261202", "left", "131000")
     assert record["reference_day"] == "2026-11-30"
     assert record["sync"]["latest_trading_day"] is None and record["sync"]["latest_unresolved_day"] is None
+
+
+# ---- 大盤環境（子專案 2） ----
+def _market(store_path, output_root, client, as_of=EQ_AS_OF, **flags):
+    return cli.market_command(as_of=as_of, store_path=store_path, output_root=output_root, client=client, **flags)
+
+
+def test_run_writes_market_env_files_and_record_section(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == 0
+    folder = out / "20261202"
+    snapshot = json.loads((folder / "market_env.json").read_text(encoding="utf-8"))
+    assert snapshot["session_date"] == EQ_SESSION and snapshot["intraday"] is True
+    assert {item["market"] for item in snapshot["items"]} == {"TWSE", "TPEX", "ALL"}
+    history = pd.read_csv(folder / "market_env.csv", encoding="utf-8-sig")
+    assert set(history[history["date"] == EQ_SESSION]["source"]) == {"quotes"}
+    record = _record(out, "20261202", "left", "131000")
+    assert record["schema_version"] == 2 and record["market_env"] == snapshot
+    assert record["files"]["market_env_json"] == "market_env.json"
+    assert record["files"]["market_env_csv"] == "market_env.csv"
+    assert "大盤環境（只呈現數字，不影響選股）" in capsys.readouterr().out
+
+
+def test_market_env_failure_does_not_fail_the_run(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch, capsys):
+    def boom(ctx, *, intraday):
+        raise KeyError("close")
+
+    monkeypatch.setattr(cli.environment, "analyze", boom)
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == 0
+    folder = out / "20261202"
+    assert (folder / "screener_left_131000.csv").exists()
+    snapshot = json.loads((folder / "market_env.json").read_text(encoding="utf-8"))
+    assert snapshot["error"] == "KeyError: 'close'" and snapshot["items"] == []
+    assert not (folder / "market_env.csv").exists()
+    printed = capsys.readouterr().out
+    assert "大盤環境計算失敗" in printed and "計算失敗：KeyError: 'close'" in printed
+    record = _record(out, "20261202", "left", "131000")
+    assert record["files"]["market_env_csv"] is None and record["exit_code"] == 0
+
+
+def test_selection_is_the_same_with_or_without_market_env(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch):
+    """大盤環境算得出來或算不出來，名單與每步計數的檔案逐位元組相同。"""
+    assert _run("right", sample_db, tmp_path / "a", FakeClient(sample_quotes)) == 0
+
+    def boom(ctx, *, intraday):
+        raise RuntimeError("關掉大盤環境")
+
+    monkeypatch.setattr(cli.environment, "analyze", boom)
+    assert _run("right", sample_db, tmp_path / "b", FakeClient(sample_quotes)) == 0
+    for name in ("screener_right_131000.csv", "steps_right_131000/summary.csv", "foreign_sentiment.csv"):
+        assert (tmp_path / "a" / "20261202" / name).read_bytes() == (tmp_path / "b" / "20261202" / name).read_bytes()
+
+
+def test_market_command_writes_env_files_without_screening(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
+    out = tmp_path / "out"
+    assert _market(sample_db, out, FakeClient(sample_quotes)) == 0
+    assert _files(out) == ["20261202/market_env.csv", "20261202/market_env.json"]
+    printed = capsys.readouterr().out
+    assert "【上市】" in printed and "大盤環境已儲存至" in printed and "步驟 1：" not in printed
+    assert fake_sync.calls == [(EQ_SESSION, EQ_AS_OF)]
+
+
+def test_market_command_aborts_like_run_when_quotes_are_stale(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
+    out = tmp_path / "out"
+    assert _market(sample_db, out, FakeClient(sample_quotes), as_of=NEXT_DAY) == 3
+    assert _files(out) == []
+    assert "--allow-stale-quotes" in capsys.readouterr().out
+    assert _market(sample_db, out, FakeClient(sample_quotes), as_of=NEXT_DAY, allow_stale_quotes=True) == 0
+    snapshot = json.loads((out / "20261203" / "market_env.json").read_text(encoding="utf-8"))
+    assert snapshot["session_date"] == EQ_SESSION and snapshot["intraday"] is False
+
+
+def test_market_command_aborts_when_quotes_fail(tmp_path, sample_db, sample_quotes, fake_sync):
+    client = FakeClient(sample_quotes, error=ProviderError("mis 連線失敗"))
+    assert _market(sample_db, tmp_path / "out", client) == 4
+    assert _files(tmp_path / "out") == []
+
+
+def test_market_command_returns_5_when_sync_is_incomplete(tmp_path, sample_db, sample_quotes, monkeypatch, capsys):
+    report = SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_margin_total"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    assert _market(sample_db, tmp_path / "out", FakeClient(sample_quotes)) == 5
+    assert "缺最近一個交易日的資料集：twse_margin_total" in capsys.readouterr().out
+    assert (tmp_path / "out" / "20261202" / "market_env.json").exists()
+
+
+def test_market_command_skip_sync_does_not_call_sync(tmp_path, sample_db, sample_quotes, fake_sync):
+    assert _market(sample_db, tmp_path / "out", FakeClient(sample_quotes), skip_sync=True) == 0
+    assert fake_sync.calls == []
+
+
+def test_parser_accepts_market_command():
+    args = cli._parser().parse_args(["market", "--allow-stale-quotes", "--skip-sync"])
+    assert (args.command, args.allow_stale_quotes, args.skip_sync) == ("market", True, True)
+    assert cli._parser().parse_args(["market"]).allow_stale_quotes is False
+
+
+def test_main_dispatches_market_command(monkeypatch):
+    seen = {}
+
+    def fake_market(**kwargs):
+        seen.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "market_command", fake_market)
+    monkeypatch.setattr(cli, "load_dotenv", lambda path: None)
+    assert cli.main(["market", "--skip-sync"]) == 0
+    assert seen["skip_sync"] is True and seen["allow_stale_quotes"] is False
+    assert seen["store_path"] == cli.settings.DATA_STORE_PATH and seen["output_root"] == cli.settings.DATA_OUTPUT_V2_DIR
+
+
+# ---- 大盤環境的寫檔與排版失敗也不影響選股（控制者裁定 B） ----
+def _unrenderable_snapshot(ctx, *, intraday):
+    """status 為 ok 卻缺 detail 的項目：render_lines 會丟 KeyError。"""
+    item = {"key": "advance", "market": "TWSE", "status": "ok", "reason": None, "value": 0.5, "percentile": None,
+            "history_days": 0, "timing": "intraday", "data_date": ctx.session_date}
+    return {"session_date": ctx.session_date, "intraday": intraday, "items": [item]}, pd.DataFrame()
+
+
+def test_unrenderable_market_env_becomes_a_failed_snapshot(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch,
+                                                           capsys):
+    monkeypatch.setattr(cli.environment, "analyze", _unrenderable_snapshot)
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == 0
+    folder = out / "20261202"
+    assert (folder / "screener_left_131000.csv").exists()
+    snapshot = json.loads((folder / "market_env.json").read_text(encoding="utf-8"))
+    assert snapshot["error"] == "KeyError: 'detail'" and snapshot["items"] == []
+    assert "計算失敗：KeyError: 'detail'" in capsys.readouterr().out
+    assert _record(out, "20261202", "left", "131000")["exit_code"] == 0
+
+
+def _failing_write(snapshot, history, out_dir):
+    raise OSError("磁碟已滿")
+
+
+def test_market_env_write_failure_does_not_fail_the_run(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch,
+                                                        capsys):
+    monkeypatch.setattr(cli.market_env_report, "write_market_env", _failing_write)
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == 0
+    folder = out / "20261202"
+    assert (folder / "screener_left_131000.csv").exists()
+    assert "⚠️  大盤環境檔案寫入失敗：OSError: 磁碟已滿" in capsys.readouterr().out
+    record = _record(out, "20261202", "left", "131000")
+    assert record["exit_code"] == 0
+    assert record["files"]["market_env_json"] is None and record["files"]["market_env_csv"] is None
+
+
+def test_market_command_returns_1_when_market_env_fails(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch):
+    def boom(ctx, *, intraday):
+        raise KeyError("close")
+
+    monkeypatch.setattr(cli.environment, "analyze", boom)
+    out = tmp_path / "out"
+    assert _market(sample_db, out, FakeClient(sample_quotes)) == 1
+    assert json.loads((out / "20261202" / "market_env.json").read_text(encoding="utf-8"))["error"] == "KeyError: 'close'"
+
+
+def test_market_command_returns_1_when_writing_fails(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch, capsys):
+    monkeypatch.setattr(cli.market_env_report, "write_market_env", _failing_write)
+    assert _market(sample_db, tmp_path / "out", FakeClient(sample_quotes)) == 1
+    printed = capsys.readouterr().out
+    assert "大盤環境檔案寫入失敗：OSError: 磁碟已滿" in printed and "大盤環境已儲存至" not in printed

@@ -1,9 +1,10 @@
 """新選股程式的指令入口。
 
     venv/bin/python -m screener.cli run --mode left|right [--allow-stale-quotes] [--skip-sync] [--notify]
+    venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
     venv/bin/python -m screener.cli sync
 
-全專案只有 main() 讀取現在時間；run() 與 sync_command() 的時間一律由參數傳入。
+全專案只有 main() 讀取現在時間；run()、market_command() 與 sync_command() 的時間一律由參數傳入。
 .env 只在 main() 載入（做法同 src/main.py:18-19），匯入本模組或直接呼叫 run() 都不會載入。
 輸出只寫到 output_root（預設 config.settings.DATA_OUTPUT_V2_DIR）與資料庫（預設 DATA_STORE_PATH）。
 """
@@ -13,6 +14,7 @@ import argparse
 import logging
 import os
 import sys
+from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
 
@@ -26,8 +28,8 @@ from screener.data.providers.base import HttpClient, MarketNotOpenError, Provide
 from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import sync as sync_store
-from screener.market import index_status, sentiment
-from screener.reports import console, csv_report, discord, run_record
+from screener.market import environment, index_status, sentiment
+from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
 
@@ -43,6 +45,7 @@ EXIT_NO_STOCK_LIST = 2
 EXIT_STALE_QUOTES = 3
 EXIT_QUOTES_FAILED = 4
 EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步有錯誤或缺最近一個交易日的資料
+EXIT_MARKET_ENV_FAILED = 1    # 只用於 market 子指令：大盤環境計算失敗或檔案寫入失敗
 
 MARKET_OPEN = time(9, 0)
 MARKET_CLOSE = time(13, 30)   # 報價不是當天的（整日資料）時，MarketContext 以交易日的這個時間作為盤中時間
@@ -88,13 +91,123 @@ def _sync_problems(sync_report) -> list[str]:
     return problems
 
 
+@dataclass
+class _Session:
+    """一次執行在選股之前準備好的東西（run 與 market 共用）。"""
+    stocks: pd.DataFrame
+    quotes: realtime.Quotes
+    stale_quotes: bool
+    coverage: dict
+    market_time: datetime
+    sync_report: object            # SyncReport；略過同步且不是第一次執行時為 None
+    latest_trading_day: str | None
+
+
+def _prepare(store: Store, *, as_of: datetime, client, allow_stale_quotes: bool, skip_sync: bool,
+             fetch_quotes) -> "_Session | int":
+    """公司清單、即時報價、過期與涵蓋率檢查、同步。該中止時回傳結束碼（int），否則回傳 _Session。"""
+    today = as_of.date().isoformat()
+    # 公司清單；第一次執行（清單為空）先以 as_of 的日期同步一次
+    stocks = _stock_list(store)
+    sync_report = None
+    if stocks.empty:
+        sync_report = sync_store(store, client, today, as_of)
+        stocks = _stock_list(store)
+        if stocks.empty:
+            print("本機資料庫沒有公司清單，請先執行 sync")
+            return EXIT_NO_STOCK_LIST
+    # 即時報價；失敗（含完全沒有報價）時中止
+    try:
+        quotes = (fetch_quotes or realtime.fetch_quotes)(client, stocks)
+    except MarketNotOpenError as exc:
+        # 盤前形狀的回應（沒有開盤欄位）。09:00 之前：尚未開盤，回 3；09:00（含）之後仍是這種回應，
+        # 表示報價來源異常，回 4。兩種情況 --allow-stale-quotes 都不放行
+        if as_of.time() >= MARKET_OPEN:
+            print(f"無法取得即時報價：現在 {as_of:%H:%M:%S} 應該已經開盤，報價來源卻沒有提供開盤、最高、最低、成交量"
+                  f"（o、h、l、v）欄位，視為來源異常：{exc}")
+            return EXIT_QUOTES_FAILED
+        print(f"尚未開盤：{exc}；請在 {MARKET_OPEN:%H:%M} 之後執行")
+        return EXIT_STALE_QUOTES
+    except ProviderError as exc:
+        print(f"無法取得即時報價：{exc}")
+        return EXIT_QUOTES_FAILED
+    # 報價日期是今天但還沒開盤：報價是盤前狀態、不含成交，一律中止（--allow-stale-quotes 也一樣）
+    stale_quotes = quotes.session_date != today
+    if not stale_quotes and as_of.time() < MARKET_OPEN:
+        print(f"即時報價是今天 {today} 開盤前的狀態：尚未開盤，報價不含成交，請在 {MARKET_OPEN:%H:%M} 之後執行")
+        return EXIT_STALE_QUOTES
+    # 報價日期不是今天：預設中止；允許時以報價日期作為交易日繼續
+    if stale_quotes:
+        message = f"即時報價的日期是 {quotes.session_date}，不是今天 {today}"
+        if not allow_stale_quotes:
+            print(f"{message}；非交易時段請加 --allow-stale-quotes")
+            return EXIT_STALE_QUOTES
+        print(f"⚠️  {message}；依 --allow-stale-quotes 以 {quotes.session_date} 作為交易日繼續")
+    # 各市場的報價涵蓋率低於下限時中止，避免只用其中一個市場選股
+    coverage = _quote_coverage(stocks, quotes.frame)
+    if any(item["coverage"] < settings.SCREENING_PARAMS["quote_min_coverage"] for item in coverage.values()):
+        minimum = settings.SCREENING_PARAMS["quote_min_coverage"]
+        print(f"即時報價涵蓋率不足（下限 {minimum:.0%}），中止：")
+        for market, item in coverage.items():
+            print(f"  {market}：{item['returned']}/{item['requested']}（{item['coverage']:.1%}）")
+        return EXIT_QUOTES_FAILED
+    # 盤中時間：報價是整日資料時用交易日 13:30，量比不依執行時間縮放；其餘用 as_of
+    market_time = datetime.combine(date.fromisoformat(quotes.session_date), MARKET_CLOSE) if stale_quotes else as_of
+    print(f"交易日 {quotes.session_date}｜執行時間 {as_of:%Y-%m-%d %H:%M:%S}")
+    if stale_quotes:
+        print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
+    # 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料。
+    # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：日K、法人、融資與大盤資料都落後它，一律視為過期
+    latest_trading_day = None
+    if not skip_sync:
+        sync_report = sync_store(store, client, quotes.session_date, as_of)
+        latest_trading_day = sync_report.latest_unresolved_day or (
+            sync_report.trading_days[0] if sync_report.trading_days else None)
+    return _Session(stocks=stocks, quotes=quotes, stale_quotes=stale_quotes, coverage=coverage,
+                    market_time=market_time, sync_report=sync_report, latest_trading_day=latest_trading_day)
+
+
+def _market_env(ctx: MarketContext, *, intraday: bool) -> tuple[dict, pd.DataFrame]:
+    """算大盤環境。這是附加資訊：任何例外都只印出警告並回傳「計算失敗」的 snapshot，不讓選股失敗
+    （大盤環境設計文件 6.3）。"""
+    try:
+        snapshot, history = environment.analyze(ctx, intraday=intraday)
+        market_env_report.render_lines(snapshot)   # 排不出來的 snapshot 也當成計算失敗，不讓摘要中斷選股
+        return snapshot, history
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.warning("大盤環境計算失敗：%s", reason, exc_info=exc)
+        print(f"⚠️  大盤環境計算失敗：{reason}")
+        return {"session_date": ctx.session_date, "error": reason, "items": []}, pd.DataFrame()
+
+
+def _is_intraday(session: _Session, as_of: datetime) -> bool:
+    """報價是今天盤中的（還沒到收盤時間）；整日資料或已收盤為 False。"""
+    return not session.stale_quotes and as_of.time() < MARKET_CLOSE
+
+
+def _incomplete(sync_report) -> bool:
+    return sync_report is not None and bool(sync_report.errors or sync_report.missing_latest)
+
+
+def _write_market_env(market_env: dict, env_history, out_dir: Path) -> tuple[Path | None, Path | None]:
+    """寫出大盤環境的檔案。任何例外都只印出警告並回傳 (None, None)，不讓選股失敗。"""
+    try:
+        return market_env_report.write_market_env(market_env, env_history, out_dir)
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.warning("大盤環境檔案寫入失敗：%s", reason, exc_info=exc)
+        print(f"⚠️  大盤環境檔案寫入失敗：{reason}")
+        return None, None
+
+
 def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, sync_report, reference_day, coverage,
-                candidates, result, market_sentiment, market_index, out_dir, final_path, step_dir,
+                candidates, result, market_sentiment, market_index, market_env, env_paths, out_dir, final_path, step_dir,
                 exit_code, notify, sent) -> dict:
     """組出一次選股的執行紀錄（欄位說明見 docs/ARCHITECTURE.md）。不含任何環境變數或 webhook 網址。"""
     policies = [step.on_no_data for step in strategy.STEPS]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "mode": mode,
         "strategy_name": strategy.NAME,
         "as_of": as_of.isoformat(),
@@ -122,8 +235,11 @@ def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, syn
                   "stock_ids": list(result.final["stock_id"]) if "stock_id" in result.final.columns else []},
         "sentiment": market_sentiment,
         "index_status": market_index,
+        "market_env": market_env,
         "files": {"final_csv": str(Path(final_path).relative_to(out_dir)),
-                  "steps_dir": str(Path(step_dir).relative_to(out_dir))},
+                  "steps_dir": str(Path(step_dir).relative_to(out_dir)),
+                  "market_env_json": env_paths[0].name if env_paths[0] is not None else None,
+                  "market_env_csv": env_paths[1].name if env_paths[1] is not None else None},
         "exit_code": exit_code,
         "notify": {"requested": notify, "sent": sent if notify else None},
     }
@@ -136,107 +252,85 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
     本次同步有錯誤或缺最近一個交易日的資料時，選股照常完成並寫出輸出，但回 5（EXIT_INCOMPLETE_DATA）。
     fetch_quotes：取即時報價的函式 (client, stocks) -> Quotes，預設 realtime.fetch_quotes；client 另供同步使用。"""
     strategy = STRATEGIES[mode]
-    today = as_of.date().isoformat()
-    # 1. 開啟資料庫
     store = Store(store_path)
     try:
-        # 2. 公司清單；第一次執行（清單為空）先以 as_of 的日期同步一次
-        stocks = _stock_list(store)
-        sync_report = None
-        if stocks.empty:
-            sync_report = sync_store(store, client, today, as_of)
-            stocks = _stock_list(store)
-            if stocks.empty:
-                print("本機資料庫沒有公司清單，請先執行 sync")
-                return EXIT_NO_STOCK_LIST
-        # 3. 即時報價；失敗（含完全沒有報價）時中止
-        try:
-            quotes = (fetch_quotes or realtime.fetch_quotes)(client, stocks)
-        except MarketNotOpenError as exc:
-            # 盤前形狀的回應（沒有開盤欄位）。09:00 之前：尚未開盤，回 3；09:00（含）之後仍是這種回應，
-            # 表示報價來源異常，回 4。兩種情況 --allow-stale-quotes 都不放行
-            if as_of.time() >= MARKET_OPEN:
-                print(f"無法取得即時報價：現在 {as_of:%H:%M:%S} 應該已經開盤，報價來源卻沒有提供開盤、最高、最低、成交量"
-                      f"（o、h、l、v）欄位，視為來源異常：{exc}")
-                return EXIT_QUOTES_FAILED
-            print(f"尚未開盤：{exc}；請在 {MARKET_OPEN:%H:%M} 之後執行")
-            return EXIT_STALE_QUOTES
-        except ProviderError as exc:
-            print(f"無法取得即時報價：{exc}")
-            return EXIT_QUOTES_FAILED
-        # 4. 報價日期是今天但還沒開盤：報價是盤前狀態、不含成交，一律中止（--allow-stale-quotes 也一樣）
-        stale_quotes = quotes.session_date != today
-        if not stale_quotes and as_of.time() < MARKET_OPEN:
-            print(f"即時報價是今天 {today} 開盤前的狀態：尚未開盤，報價不含成交，請在 {MARKET_OPEN:%H:%M} 之後執行")
-            return EXIT_STALE_QUOTES
-        # 報價日期不是今天：預設中止；允許時以報價日期作為交易日繼續
-        if stale_quotes:
-            message = f"即時報價的日期是 {quotes.session_date}，不是今天 {today}"
-            if not allow_stale_quotes:
-                print(f"{message}；非交易時段請加 --allow-stale-quotes")
-                return EXIT_STALE_QUOTES
-            print(f"⚠️  {message}；依 --allow-stale-quotes 以 {quotes.session_date} 作為交易日繼續")
-        # 各市場的報價涵蓋率低於下限時中止，避免只用其中一個市場選股
-        coverage = _quote_coverage(stocks, quotes.frame)
-        if any(item["coverage"] < settings.SCREENING_PARAMS["quote_min_coverage"] for item in coverage.values()):
-            minimum = settings.SCREENING_PARAMS["quote_min_coverage"]
-            print(f"即時報價涵蓋率不足（下限 {minimum:.0%}），中止：")
-            for market, item in coverage.items():
-                print(f"  {market}：{item['returned']}/{item['requested']}（{item['coverage']:.1%}）")
-            return EXIT_QUOTES_FAILED
-        # 盤中時間：報價是整日資料時用交易日 13:30，量比不依執行時間縮放；其餘用 as_of
-        market_time = datetime.combine(date.fromisoformat(quotes.session_date), MARKET_CLOSE) if stale_quotes else as_of
-        print(f"交易日 {quotes.session_date}｜執行時間 {as_of:%Y-%m-%d %H:%M:%S}")
-        if stale_quotes:
-            print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
-        # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料。
-        # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：日K、法人、融資與大盤資料都落後它，一律視為過期
-        latest_trading_day = None
-        if not skip_sync:
-            sync_report = sync_store(store, client, quotes.session_date, as_of)
-            latest_trading_day = sync_report.latest_unresolved_day or (
-                sync_report.trading_days[0] if sync_report.trading_days else None)
-        # 6. 候選股
+        # 1. 公司清單、即時報價、同步（該中止時直接回結束碼）
+        session = _prepare(store, as_of=as_of, client=client, allow_stale_quotes=allow_stale_quotes,
+                           skip_sync=skip_sync, fetch_quotes=fetch_quotes)
+        if isinstance(session, int):
+            return session
+        quotes, sync_report = session.quotes, session.sync_report
+        # 2. 候選股
         candidates = _candidates(store, quotes.frame)
-        # 7. 市場資料與大盤
-        ctx = MarketContext(store, quotes.frame, quotes.session_date, market_time, settings.SCREENING_PARAMS,
-                            latest_trading_day=latest_trading_day)
+        # 3. 市場資料與大盤
+        ctx = MarketContext(store, quotes.frame, quotes.session_date, session.market_time, settings.SCREENING_PARAMS,
+                            latest_trading_day=session.latest_trading_day)
         market_sentiment = sentiment.analyze(ctx)
         market_index = index_status.check(ctx)
-        # 8. 篩選；右側依漲幅排名
+        # 4. 篩選；右側依漲幅排名
         result = run_strategy(strategy.STEPS, candidates, ctx, settings.SCREENING_PARAMS)
         if mode == "right":
             result.final = right.rank(result.final)
-        # 9. CSV（資料夾日期與檔名時間取自 as_of）
+        # 5. 大盤環境：在篩選之後才算，只讀資料，算不出來也不影響選股
+        market_env, env_history = _market_env(ctx, intraday=_is_intraday(session, as_of))
+        # 6. CSV（資料夾日期與檔名時間取自 as_of）
         out_dir = Path(output_root) / f"{as_of:%Y%m%d}"
         csv_report.write_sentiment(market_sentiment, out_dir)
         step_dir = csv_report.write_steps(result, mode, out_dir, as_of)
         final_path = csv_report.write_final(result.final, mode, out_dir, as_of, sentiment=market_sentiment)
-        # 10. 摘要（同步的缺漏與錯誤在最前面）
+        env_paths = _write_market_env(market_env, env_history, out_dir)
+        # 7. 摘要（同步的缺漏與錯誤在最前面）
         # sync_report 為 None 表示略過同步；--skip-sync 但第一次執行時，列出的是補公司清單那次同步的結果
         print(console.render_summary(strategy.NAME, result, sync_report, market_sentiment, market_index,
-                                     missing_quote_ids=quotes.missing_ids))
+                                     missing_quote_ids=quotes.missing_ids, market_env=market_env))
         print(f"\n逐步篩選結果已儲存至: {step_dir}")   # src/main.py:128
         print(f"最終結果已儲存至: {final_path}")         # src/main.py:135
-        # 11. 通知（只有指定 --notify 才發送）；發送失敗只印一行，不改變結束碼
+        # 8. 通知（只有指定 --notify 才發送）；發送失敗只印一行，不改變結束碼
         sent = None
         if notify:
             sent = discord.notify(result.final, strategy.NAME, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
                                   sync_problems=_sync_problems(sync_report))
             if not sent:
                 print("⚠️  Discord 通知發送失敗（詳見 log）")
-        # 12. 結束碼：同步有缺漏時為 5；寫出執行紀錄後結束
-        incomplete = sync_report is not None and bool(sync_report.errors or sync_report.missing_latest)
-        exit_code = EXIT_INCOMPLETE_DATA if incomplete else EXIT_OK
+        # 9. 結束碼：同步有缺漏時為 5；寫出執行紀錄後結束
+        exit_code = EXIT_INCOMPLETE_DATA if _incomplete(sync_report) else EXIT_OK
         record_path = run_record.write_run_record(_run_record(
-            mode=mode, strategy=strategy, as_of=as_of, quotes=quotes, stale_quotes=stale_quotes,
-            market_time=market_time, sync_report=sync_report, reference_day=ctx.reference_day, coverage=coverage,
-            candidates=candidates,
-            result=result, market_sentiment=market_sentiment, market_index=market_index, out_dir=out_dir,
+            mode=mode, strategy=strategy, as_of=as_of, quotes=quotes, stale_quotes=session.stale_quotes,
+            market_time=session.market_time, sync_report=sync_report, reference_day=ctx.reference_day,
+            coverage=session.coverage, candidates=candidates,
+            result=result, market_sentiment=market_sentiment, market_index=market_index, market_env=market_env,
+            env_paths=env_paths, out_dir=out_dir,
             final_path=final_path, step_dir=step_dir, exit_code=exit_code, notify=notify, sent=sent,
         ), out_dir, mode, as_of)
         print(f"執行紀錄已儲存至: {record_path}")
         return exit_code
+    finally:
+        store.close()
+
+
+def market_command(*, as_of: datetime, store_path: Path, output_root: Path, client,
+                   allow_stale_quotes: bool = False, skip_sync: bool = False, fetch_quotes=None) -> int:
+    """只算大盤環境，不跑選股。中止條件與結束碼和 run() 相同（2、3、4 不寫任何檔案；同步有缺漏時 5）；
+    大盤環境計算失敗或檔案寫入失敗時回 1（優先於 5）。
+    寫出 output_root/<YYYYMMDD>/market_env.json 與 market_env.csv（每次覆寫）。"""
+    store = Store(store_path)
+    try:
+        session = _prepare(store, as_of=as_of, client=client, allow_stale_quotes=allow_stale_quotes,
+                           skip_sync=skip_sync, fetch_quotes=fetch_quotes)
+        if isinstance(session, int):
+            return session
+        ctx = MarketContext(store, session.quotes.frame, session.quotes.session_date, session.market_time,
+                            settings.SCREENING_PARAMS, latest_trading_day=session.latest_trading_day)
+        market_env, env_history = _market_env(ctx, intraday=_is_intraday(session, as_of))
+        out_dir = Path(output_root) / f"{as_of:%Y%m%d}"
+        json_path, _ = _write_market_env(market_env, env_history, out_dir)
+        print(console.render_market_env(market_env, session.sync_report))
+        if json_path is not None:
+            print(f"\n大盤環境已儲存至: {json_path}")
+        # 大盤環境是這個指令唯一的產出：算不出來或寫不出檔案時回 1
+        if market_env.get("error") or json_path is None:
+            return EXIT_MARKET_ENV_FAILED
+        return EXIT_INCOMPLETE_DATA if _incomplete(session.sync_report) else EXIT_OK
     finally:
         store.close()
 
@@ -267,6 +361,10 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
     run_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
     run_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 通知（網址取自環境變數 {WEBHOOK_ENV}）")
+    market_help = "只算大盤環境（市場寬度、上漲率、新高新低、量能、融資、外資累計），不跑選股"
+    market_parser = commands.add_parser("market", help=market_help, description=market_help)
+    market_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
+    market_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
     sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"
     commands.add_parser("sync", help=sync_help, description=sync_help)
     return parser
@@ -280,6 +378,10 @@ def main(argv=None) -> int:
     client = HttpClient()
     if args.command == "sync":
         return sync_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, client=client)
+    if args.command == "market":
+        return market_command(as_of=as_of, store_path=settings.DATA_STORE_PATH,
+                              output_root=settings.DATA_OUTPUT_V2_DIR, client=client,
+                              allow_stale_quotes=args.allow_stale_quotes, skip_sync=args.skip_sync)
     return run(
         args.mode, as_of=as_of, store_path=settings.DATA_STORE_PATH, output_root=settings.DATA_OUTPUT_V2_DIR,
         client=client, allow_stale_quotes=args.allow_stale_quotes, skip_sync=args.skip_sync, notify=args.notify,

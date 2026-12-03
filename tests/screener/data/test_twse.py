@@ -315,15 +315,6 @@ def test_fetch_sends_compact_date_and_select_type(load, name, fetch, path, selec
     assert not df.empty
 
 
-def test_fetch_foreign_spot_sends_no_date(load):
-    client = FakeClient(load("bfi82u"))
-    df = twse.fetch_foreign_spot(client, "2026-11-29")
-    url, params = client.calls[0]
-    assert url == "https://www.twse.com.tw/rwd/zh/fund/BFI82U"
-    assert params == {"response": "json"}
-    assert df.iloc[0]["date"] == BFI_DATE_ISO
-
-
 # ---- 回應日期檢查（頂層 date 為西元 8 碼；樣本皆為 "20261202"） ----
 @pytest.mark.parametrize("name,parse", PER_STOCK_PARSERS)
 def test_response_date_differs_from_requested_raises_no_data(load, name, parse):
@@ -344,3 +335,70 @@ def test_fetch_rejects_response_for_other_date(load):
     client = FakeClient(load("mi_index"))
     with pytest.raises(NoDataError, match="2026-12-02"):
         twse.fetch_daily_bars(client, "2026-12-03")
+
+
+# ---- 全市場融資合計（MI_MARGN selectType=MS「信用交易統計」） ----
+MARGIN_TOTAL_AMOUNT = 434_179_602_000   # 「融資金額(仟元)」今日餘額 "434,179,602" × 1000
+MARGIN_TOTAL_UNITS = 8_626_386          # 「融資(交易單位)」今日餘額 "8,626,386"
+
+
+def test_margin_total_reads_today_balance_in_yuan(load):
+    df = twse.parse_margin_total(load("mi_margn_ms"), DATE)
+    assert list(df.columns) == list(TABLES["market_margin"]["columns"])
+    assert df.to_dict("records") == [{"date": DATE, "market": "TWSE", "margin_amount": float(MARGIN_TOTAL_AMOUNT),
+                                      "margin_units": float(MARGIN_TOTAL_UNITS)}]
+
+
+def test_margin_total_missing_amount_row_raises_format_error(load):
+    payload = load("mi_margn_ms")
+    table = payload["tables"][0]
+    table["data"] = [row for row in table["data"] if not str(row[0]).startswith("融資金額")]
+    with pytest.raises(FormatError, match="融資金額"):
+        twse.parse_margin_total(payload, DATE)
+
+
+def test_margin_total_unit_change_raises_format_error(load):
+    payload = load("mi_margn_ms")
+    for row in payload["tables"][0]["data"]:
+        if str(row[0]).startswith("融資金額"):
+            row[0] = "融資金額(元)"
+    with pytest.raises(FormatError, match="仟元"):
+        twse.parse_margin_total(payload, DATE)
+
+
+def test_margin_total_for_other_date_raises_no_data(load):
+    with pytest.raises(NoDataError, match=r"2026-12-01.*2026-12-02"):
+        twse.parse_margin_total(load("mi_margn_ms"), "2026-12-01")
+
+
+def test_fetch_margin_total_requests_market_summary(load):
+    client = FakeClient(load("mi_margn_ms"))
+    df = twse.fetch_margin_total(client, DATE)
+    assert client.calls == [("https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN",
+                             {"date": "20261202", "selectType": "MS", "response": "json"})]
+    assert df.iloc[0]["margin_amount"] == MARGIN_TOTAL_AMOUNT
+
+
+# ---- 外資金額指定日期（type=day＋dayDate） ----
+BFI_DATED = "2026-12-01"
+FOREIGN_SPOT_NET_DATED = 1_760_685_646   # bfi82u_dated.json「外資及陸資(不含外資自營商)」買賣差額 "1,760,685,646"
+
+
+def test_foreign_spot_with_requested_date_checks_response_date(load):
+    df = twse.parse_foreign_spot(load("bfi82u_dated"), BFI_DATED)
+    assert df.to_dict("records") == [{"date": BFI_DATED, "foreign_spot_net": float(FOREIGN_SPOT_NET_DATED)}]
+    with pytest.raises(NoDataError, match=r"2026-11-30.*2026-12-01"):
+        twse.parse_foreign_spot(load("bfi82u_dated"), "2026-11-30")
+
+
+def test_foreign_spot_no_data_response_raises_no_data(load):
+    with pytest.raises(NoDataError):
+        twse.parse_foreign_spot(load("bfi82u_no_data"), "2026-11-29")
+
+
+def test_fetch_foreign_spot_sends_day_type_and_date(load):
+    client = FakeClient(load("bfi82u_dated"))
+    df = twse.fetch_foreign_spot(client, BFI_DATED)
+    assert client.calls == [("https://www.twse.com.tw/rwd/zh/fund/BFI82U",
+                             {"type": "day", "dayDate": "20261201", "response": "json"})]
+    assert df.iloc[0]["date"] == BFI_DATED

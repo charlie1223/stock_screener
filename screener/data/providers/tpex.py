@@ -180,6 +180,41 @@ def fetch_margin(client, date: str) -> pd.DataFrame:
     return parse_margin(_get(client, "/margin/balance", date, id=""), date)
 
 
+THOUSAND = 1000   # 官方合計以仟元為單位，存進資料庫時換成元
+
+
+# ---- 全市場融資合計（與各股融資是同一份回應，合計在 tables[0].summary） ----
+def parse_margin_total(payload: dict, date: str) -> pd.DataFrame:
+    """取 summary 中「融資金(仟元)」與「合計(張)」兩列的資餘額。欄位位置由表頭決定；
+    沒有 summary、列太短或單位不是仟元時丟 FormatError。"""
+    source = "TPEx margin/balance 合計"
+    table = _first_table(payload, date, source)
+    index = _field_index(table, ["名稱", "資餘額"], source)
+    summary = table.get("summary")
+    if not isinstance(summary, list) or not summary:
+        raise FormatError(f"{source} tables[0] 沒有 summary")
+    width = max(index.values()) + 1
+    amount = units = None
+    for item in summary:
+        if not isinstance(item, list) or len(item) < width:
+            raise FormatError(f"{source} summary 列欄數不足（應至少 {width} 欄）：{item!r}")
+        label = str(item[index["名稱"]]).strip()
+        if label.startswith("融資金"):
+            if "仟元" not in label:
+                raise FormatError(f"{source} 融資金的單位應為仟元，實際列名為「{label}」")
+            amount = to_float(item[index["資餘額"]])
+        elif label.startswith("合計"):
+            units = to_float(item[index["資餘額"]])
+    if amount is None or units is None:
+        raise FormatError(f"{source} summary 找不到「融資金」或「合計」列，或其資餘額不是數字")
+    record = {"date": date, "market": MARKET_TPEX, "margin_amount": amount * THOUSAND, "margin_units": units}
+    return pd.DataFrame([record], columns=list(TABLES["market_margin"]["columns"]))
+
+
+def fetch_margin_total(client, date: str) -> pd.DataFrame:
+    return parse_margin_total(_get(client, "/margin/balance", date, id=""), date)
+
+
 # ---- 本益比（本表沒有收盤價，close 留空，由後續流程從 daily_bars 補上） ----
 def parse_valuation(payload: dict, date: str) -> pd.DataFrame:
     source = "TPEx afterTrading/peQryDate"

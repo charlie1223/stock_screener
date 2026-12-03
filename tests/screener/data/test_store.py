@@ -1,3 +1,5 @@
+import sqlite3
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -161,3 +163,24 @@ def test_primary_key_columns_are_not_null_in_database(store):
 
     with pytest.raises(sqlite3.IntegrityError):
         store._conn.execute("INSERT INTO daily_bars (date, stock_id) VALUES ('2026-12-01', NULL)")
+
+
+def test_store_adds_market_margin_table_to_existing_database(tmp_path):
+    """舊版建立的資料庫沒有 market_margin：開啟時自動建立，讀出來是空表，既有資料不受影響。"""
+    path = tmp_path / "old.db"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE market_daily (date TEXT, foreign_spot_net REAL, futures_foreign_oi_net REAL, "
+                       "PRIMARY KEY (date))")
+    connection.execute("INSERT INTO market_daily VALUES ('2026-12-02', 1.5e9, NULL)")
+    connection.commit()
+    connection.close()
+    store = Store(path)
+    try:
+        assert store.read("market_margin").empty
+        assert list(store.read("market_margin").columns) == ["date", "market", "margin_amount", "margin_units"]
+        store.upsert("market_margin", pd.DataFrame({"date": ["2026-12-02"], "market": ["TWSE"],
+                                                    "margin_amount": [4.3e11], "margin_units": [8626386.0]}))
+        assert store.read("market_margin")["margin_amount"].tolist() == [4.3e11]
+        assert store.read("market_daily")["foreign_spot_net"].tolist() == [1.5e9]
+    finally:
+        store.close()

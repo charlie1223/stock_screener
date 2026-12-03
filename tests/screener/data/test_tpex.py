@@ -387,3 +387,50 @@ def test_zero_total_count_with_data_rows_is_a_format_error(load, name, parse):
     payload["tables"][0]["totalCount"] = 0
     with pytest.raises(FormatError, match="TPEx"):
         parse(payload, DATE)
+
+
+# ---- 全市場融資合計（margin/balance 回應的 summary） ----
+TPEX_MARGIN_TOTAL_AMOUNT = 131_245_793_000   # summary「融資金(仟元)」資餘額 "131,245,793" × 1000
+TPEX_MARGIN_TOTAL_UNITS = 1_878_771          # summary「合計(張)」資餘額 "1,878,771"
+
+
+def test_margin_total_reads_summary_rows(load):
+    df = tpex.parse_margin_total(load("margin_balance_summary"), DATE)
+    assert list(df.columns) == list(TABLES["market_margin"]["columns"])
+    assert df.to_dict("records") == [{"date": DATE, "market": "TPEX", "margin_amount": float(TPEX_MARGIN_TOTAL_AMOUNT),
+                                      "margin_units": float(TPEX_MARGIN_TOTAL_UNITS)}]
+
+
+def test_margin_total_without_summary_raises_format_error(load):
+    payload = load("margin_balance_summary")
+    del payload["tables"][0]["summary"]
+    with pytest.raises(FormatError, match="summary"):
+        tpex.parse_margin_total(payload, DATE)
+
+
+def test_margin_total_unit_change_raises_format_error(load):
+    payload = load("margin_balance_summary")
+    payload["tables"][0]["summary"][1][1] = "融資金(元)"
+    with pytest.raises(FormatError, match="仟元"):
+        tpex.parse_margin_total(payload, DATE)
+
+
+def test_margin_total_short_summary_row_raises_format_error(load):
+    payload = load("margin_balance_summary")
+    payload["tables"][0]["summary"][0] = ["", "合計(張)"]
+    with pytest.raises(FormatError, match="summary"):
+        tpex.parse_margin_total(payload, DATE)
+
+
+def test_margin_total_for_other_date_raises_no_data(load):
+    with pytest.raises(NoDataError):
+        tpex.parse_margin_total(load("margin_balance_summary"), "2026-12-01")
+
+
+def test_fetch_margin_total_requests_balance_report(load):
+    client = FakeClient(load("margin_balance_summary"))
+    df = tpex.fetch_margin_total(client, DATE)
+    url, params = client.calls[0]
+    assert url == "https://www.tpex.org.tw/www/zh-tw/margin/balance"
+    assert params == {"date": "2026/12/02", "id": "", "response": "json"}
+    assert df.iloc[0]["margin_amount"] == TPEX_MARGIN_TOTAL_AMOUNT

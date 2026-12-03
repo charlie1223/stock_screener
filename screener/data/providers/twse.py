@@ -194,6 +194,37 @@ def fetch_margin(client, date: str) -> pd.DataFrame:
     return parse_margin(_get(client, "/marginTrading/MI_MARGN", date, selectType="STOCK"), date)
 
 
+THOUSAND = 1000   # 官方合計以仟元為單位，存進資料庫時換成元
+
+
+# ---- 全市場融資合計 ----
+def parse_margin_total(payload: dict, date: str) -> pd.DataFrame:
+    """MI_MARGN（selectType=MS）的「信用交易統計」：取「融資金額(仟元)」與「融資(交易單位)」兩列的今日餘額。
+    列名的單位不是仟元時丟 FormatError，避免單位改了還照舊換算。"""
+    source = "TWSE MI_MARGN 信用交易統計"
+    _check_stat(payload, source)
+    _check_date(payload, date, source)
+    table = _find_table(payload, "信用交易統計", source)
+    index = _field_index(table, ["項目", "今日餘額"], source)
+    amount = units = None
+    for item in _rows(table, source):
+        label = str(item[index["項目"]]).strip()
+        if label.startswith("融資金額"):
+            if "仟元" not in label:
+                raise FormatError(f"{source} 融資金額的單位應為仟元，實際列名為「{label}」")
+            amount = to_float(item[index["今日餘額"]])
+        elif label.startswith("融資("):
+            units = to_float(item[index["今日餘額"]])
+    if amount is None or units is None:
+        raise FormatError(f"{source} 找不到「融資金額」或「融資(交易單位)」列，或其今日餘額不是數字")
+    record = {"date": date, "market": MARKET_TWSE, "margin_amount": amount * THOUSAND, "margin_units": units}
+    return pd.DataFrame([record], columns=list(TABLES["market_margin"]["columns"]))
+
+
+def fetch_margin_total(client, date: str) -> pd.DataFrame:
+    return parse_margin_total(_get(client, "/marginTrading/MI_MARGN", date, selectType="MS"), date)
+
+
 # ---- 外資持股比率 ----
 def parse_foreign_holding(payload: dict, date: str) -> pd.DataFrame:
     source = "TWSE MI_QFIIS"
@@ -256,21 +287,26 @@ def _bfi_date(raw, source: str) -> str:
         raise FormatError(f"{source} 無法取得資料日期：{raw!r}") from exc
 
 
-def parse_foreign_spot(payload: dict) -> pd.DataFrame:
+def parse_foreign_spot(payload: dict, date: str | None = None) -> pd.DataFrame:
+    """date 有給時，回應日期必須與它相同，否則丟 NoDataError（不把別日資料存成請求日）。"""
     source = "TWSE BFI82U"
     _check_stat(payload, source)
     table = _top_table(payload, source)
     index = _field_index(table, ["單位名稱", "買賣差額"], source)
-    date = _bfi_date(payload.get("date"), source)
+    actual = _bfi_date(payload.get("date"), source)
+    if date is not None and actual != date:
+        raise NoDataError(f"{source}：請求日期 {date}，回應日期為 {actual}，視為請求日無資料")
     # 外資列名稱為「外資及陸資(不含外資自營商)」，本身含「自營」二字，只能用「外資及陸資」比對
     for item in _rows(table, source):
         if "外資及陸資" in str(item[index["單位名稱"]]):
             net = to_float(item[index["買賣差額"]])
             # 只回傳本來源負責的欄位，避免寫入時覆蓋期貨來源寫的 futures_foreign_oi_net
-            return pd.DataFrame([{"date": date, "foreign_spot_net": net}], columns=["date", "foreign_spot_net"])
+            return pd.DataFrame([{"date": actual, "foreign_spot_net": net}], columns=["date", "foreign_spot_net"])
     raise FormatError(f"{source} 找不到單位名稱含「外資及陸資」的列")
 
 
 def fetch_foreign_spot(client, date: str) -> pd.DataFrame:
-    """BFI82U 不帶日期參數，回傳最近交易日；date 參數不使用，資料日期以回應為準。"""
-    return parse_foreign_spot(client.get_json(f"{BASE}/fund/BFI82U", {"response": "json"}))
+    """指定日期要帶 type=day 與 dayDate（2026-12-03 實測四個日期皆回該日資料）；
+    非交易日回應的 stat 不是 OK，由 parse_foreign_spot 丟 NoDataError。"""
+    params = {"type": "day", "dayDate": iso_to_compact(date), "response": "json"}
+    return parse_foreign_spot(client.get_json(f"{BASE}/fund/BFI82U", params), date)

@@ -84,6 +84,14 @@ TABLES: dict[str, dict] = {
         },
         "pk": ["date"],
     },
+    "market_margin": {
+        "columns": {
+            "date": "TEXT", "market": "TEXT",
+            "margin_amount": "REAL",   # 全市場融資金額（元）
+            "margin_units": "REAL",    # 全市場融資餘額（張／交易單位）
+        },
+        "pk": ["date", "market"],
+    },
     "sync_log": {
         "columns": {
             "dataset": "TEXT", "date": "TEXT", "status": "TEXT",

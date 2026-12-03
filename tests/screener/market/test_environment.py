@@ -1,5 +1,6 @@
 """大盤環境計算的測試：小參數、手算得出來的樣本；不讀資料庫、不連網。"""
 import math
+import warnings
 from datetime import datetime
 
 import pandas as pd
@@ -333,3 +334,60 @@ def test_analyze_reads_context_and_scales_turnover_by_elapsed_time():
     assert _item(snapshot, "turnover", "TWSE")["detail"]["amount"] == pytest.approx(4_940_000)
     assert _item(snapshot, "margin", "TWSE")["value"] == pytest.approx(99e8)
     assert not history.empty
+
+
+# ---- 修正第 1 輪 ----
+def test_foreign_reference_day_without_amount_is_stale_not_previous_day():
+    market_daily = MARKET_DAILY.copy()
+    market_daily.loc[market_daily["date"] == "2026-12-02", "foreign_spot_net"] = None
+    snapshot, _ = _compute(market_daily=market_daily)
+    for key in ("foreign_2", "foreign_3"):
+        item = _item(snapshot, key, "TWSE")
+        assert item["status"] == "no_data" and item["value"] is None and item["reason"] == "外資買賣超過期"
+        assert item["detail"] == {"latest_date": "2026-12-01"}
+    # 較早的日子缺資料仍照舊加總（見 test_foreign_sums_available_days_and_reports_coverage 的 foreign_3）
+
+
+def test_history_columns_are_fixed():
+    _, history = _compute()
+    assert list(history.columns) == [
+        "date", "market", "source", "stocks", "breadth_3", "advance_ratio", "up", "down", "flat", "new_high",
+        "new_low", "turnover_ratio", "turnover_value", "margin_balance", "margin_change_nd_pct",
+        "foreign_sum_2", "foreign_days_2", "foreign_sum_3", "foreign_days_3"]
+
+
+class EarlyContext(FakeContext):
+    as_of = datetime(2026, 12, 3, 9, 30)         # 已交易 30／270 分鐘
+
+
+def test_analyze_full_day_quotes_are_not_divided_by_elapsed_time():
+    full_day, _ = env.analyze(EarlyContext(), intraday=False)
+    expected, _ = _compute(elapsed_fraction=1.0, intraday=False, stale_markets={"TPEX"})
+    assert _item(full_day, "turnover", "TWSE")["detail"]["amount"] == pytest.approx(2_470_000)
+    assert _item(full_day, "turnover", "TWSE") == _item(expected, "turnover", "TWSE")
+    intraday, _ = env.analyze(EarlyContext(), intraday=True)
+    assert _item(intraday, "turnover", "TWSE")["detail"]["amount"] == pytest.approx(2_470_000 * 270 / 30)
+
+
+def test_empty_bars_give_no_data_without_warnings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for quotes in (QUOTES, QUOTES.iloc[0:0]):
+            snapshot, _ = _compute(bars=BARS.iloc[0:0], quotes=quotes)
+            assert _item(snapshot, "turnover", "TWSE")["status"] == "no_data"
+            assert all(i["status"] == "no_data" for i in snapshot["items"] if i["key"].startswith("foreign"))
+
+
+def test_object_dtype_bar_columns_are_coerced_on_a_copy():
+    # SQLite 整欄都是 NULL 時讀回來是 object 的 None；其餘欄位也可能是 object
+    no_high = BARS.copy()
+    no_high["high"] = None
+    as_object = BARS.copy()
+    for column in ("high", "low", "close", "value"):
+        as_object[column] = as_object[column].astype(object)
+    before = (no_high.dtypes.copy(), as_object.dtypes.copy())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _compute(bars=no_high)[0] == _compute(bars=BARS.assign(high=float("nan")))[0]
+        assert _compute(bars=as_object)[0] == _compute()[0]
+    assert no_high.dtypes.equals(before[0]) and as_object.dtypes.equals(before[1])

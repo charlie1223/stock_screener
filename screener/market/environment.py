@@ -36,6 +36,8 @@ def price_rows(bars: pd.DataFrame, quotes: pd.DataFrame, session_date: str, elap
     ref_close 是報價上的昨收（歷史列為空，漲跌改用該股前一列的收盤）。
     """
     history = bars.loc[in_universe(bars["stock_id"]), PRICE_COLUMNS[:-1]].copy()
+    numeric = ["high", "low", "close", "value"]
+    history[numeric] = history[numeric].astype(float)      # 在複本上轉型，SQLite 讀回的欄位可能是 object
     history["ref_close"] = float("nan")
     today = quotes.loc[in_universe(quotes["stock_id"])]
     traded = (today["volume"].astype(float) > 0) & today[["price", "high", "low"]].notna().all(axis=1)
@@ -51,6 +53,8 @@ def price_rows(bars: pd.DataFrame, quotes: pd.DataFrame, session_date: str, elap
         "ref_close": today["prev_close"].astype(float).to_numpy(),
     })
     rows.insert(0, "date", session_date)
+    if history.empty:                                       # 不把空表放進 concat（pandas 會發 FutureWarning）
+        return rows[PRICE_COLUMNS].reset_index(drop=True)
     return pd.concat([history, rows[PRICE_COLUMNS]], ignore_index=True)
 
 
@@ -140,10 +144,11 @@ def margin_metrics(margin: pd.DataFrame, params: dict) -> pd.DataFrame:
 
 def foreign_metrics(market_daily: pd.DataFrame, trading_days: list[str], params: dict) -> pd.DataFrame:
     """外資現貨買賣超（元）在最近 N 個交易日的合計。每個交易日一列：foreign_sum_{N}（有幾天加幾天，全缺為空值）、
-    foreign_days_{N}（其中有資料的天數）。"""
+    foreign_days_{N}（其中有資料的天數）。內部欄位 _has_amount：該日本身有沒有外資金額（不輸出到歷史表）。"""
     known = market_daily.dropna(subset=["foreign_spot_net"])
     series = known.set_index("date")["foreign_spot_net"].astype(float).reindex(list(trading_days))
-    out = pd.DataFrame({"date": list(trading_days)})
+    out = pd.DataFrame({"date": pd.Series(list(trading_days), dtype=object)})
+    out["_has_amount"] = series.notna().to_numpy()
     for days in params["env_foreign_sum_days"]:
         out[f"foreign_sum_{days}"] = series.rolling(days, min_periods=1).sum().to_numpy()
         out[f"foreign_days_{days}"] = series.notna().astype(float).rolling(days, min_periods=1).sum().to_numpy()
@@ -244,6 +249,12 @@ def _foreign_items(foreign: pd.DataFrame, reference_day: str | None, params: dic
         if have == 0:
             items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "沒有外資買賣超資料", detail))
             continue
+        if not latest["_has_amount"]:
+            # 參考交易日本身沒有外資金額：合計不含當天，不能標成該日的資料
+            dated = known.loc[known["_has_amount"], "date"]
+            items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "外資買賣超過期",
+                                  {"latest_date": dated.iloc[-1] if not dated.empty else None}))
+            continue
         value = float(latest[f"foreign_sum_{days}"])
         # 只和「滿 N 日」的歷史合計比；今天未滿 N 日時不給相對位置
         complete = known[f"foreign_sum_{days}"].where(known[f"foreign_days_{days}"] == days).iloc[:-1]
@@ -263,7 +274,7 @@ def history_frame(daily: pd.DataFrame, margins: pd.DataFrame, foreign: pd.DataFr
     frame["new_high"] = frame["new_high"].where(daily["high_eligible"] > 0)
     frame["new_low"] = frame["new_low"].where(daily["low_eligible"] > 0)
     frame = frame.merge(margins[["date", "market", "margin_balance", "margin_change_nd_pct"]], on=["date", "market"], how="left")
-    twse_foreign = foreign.assign(market=MARKET_TWSE)
+    twse_foreign = foreign.drop(columns="_has_amount").assign(market=MARKET_TWSE)
     frame = frame.merge(twse_foreign, on=["date", "market"], how="left")
     dates = sorted(frame["date"].unique())
     keep = set(dates[-(params["env_percentile_days"] + 1):])
@@ -297,8 +308,10 @@ def compute(*, bars: pd.DataFrame, quotes: pd.DataFrame, margin: pd.DataFrame, m
 def analyze(ctx, *, intraday: bool) -> tuple[dict, pd.DataFrame]:
     """從 MarketContext 取資料後計算。intraday：報價是今天盤中的（False 表示整日資料）。"""
     stale = {market for market in MARKETS if ctx.bars_stale(market)}
+    # 整日資料不除已交易時間比例（設計文件第 4 節）
+    elapsed_fraction = trading_elapsed_fraction(ctx.as_of) if intraday else 1.0
     return compute(
         bars=ctx.all_bars(), quotes=ctx.quotes, margin=ctx.market_margin(), market_daily=ctx.market_daily_history(),
-        session_date=ctx.session_date, elapsed_fraction=trading_elapsed_fraction(ctx.as_of), intraday=intraday,
+        session_date=ctx.session_date, elapsed_fraction=elapsed_fraction, intraday=intraday,
         reference_day=ctx.reference_day, stale_markets=stale, params=ctx.params,
     )

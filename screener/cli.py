@@ -78,6 +78,8 @@ def _sync_problems(sync_report) -> list[str]:
     if sync_report is None:
         return ["已略過資料同步（--skip-sync）"]
     problems = []
+    if sync_report.latest_unresolved_day:
+        problems.append(f"交易日曆無法確認 {sync_report.latest_unresolved_day}，歷史資料全部視為過期")
     if sync_report.missing_latest:
         problems.append(f"缺最近一個交易日的資料集：{'、'.join(sync_report.missing_latest)}")
     if sync_report.errors:
@@ -85,7 +87,7 @@ def _sync_problems(sync_report) -> list[str]:
     return problems
 
 
-def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, sync_report, coverage,
+def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, sync_report, reference_day, coverage,
                 candidates, result, market_sentiment, market_index, out_dir, final_path, step_dir,
                 exit_code, notify, sent) -> dict:
     """組出一次選股的執行紀錄（欄位說明見 docs/ARCHITECTURE.md）。不含任何環境變數或 webhook 網址。"""
@@ -98,11 +100,13 @@ def _run_record(*, mode, strategy, as_of, quotes, stale_quotes, market_time, syn
         "session_date": quotes.session_date,
         "stale_quotes": stale_quotes,
         "market_time": market_time.isoformat(),
+        "reference_day": reference_day,
         "sync": {
             "skipped": sync_report is None,
             "errors": list(sync_report.errors) if sync_report else [],
             "missing_latest": list(sync_report.missing_latest) if sync_report else [],
             "latest_trading_day": (sync_report.trading_days[0] if sync_report and sync_report.trading_days else None),
+            "latest_unresolved_day": sync_report.latest_unresolved_day if sync_report else None,
         },
         "quotes": {
             "requested": sum(item["requested"] for item in coverage.values()),
@@ -175,11 +179,13 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         print(f"交易日 {quotes.session_date}｜執行時間 {as_of:%Y-%m-%d %H:%M:%S}")
         if stale_quotes:
             print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
-        # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料
+        # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料。
+        # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：所有歷史資料都落後它，一律視為過期
         latest_trading_day = None
         if not skip_sync:
             sync_report = sync_store(store, client, quotes.session_date, as_of)
-            latest_trading_day = sync_report.trading_days[0] if sync_report.trading_days else None
+            latest_trading_day = sync_report.latest_unresolved_day or (
+                sync_report.trading_days[0] if sync_report.trading_days else None)
         # 6. 候選股
         candidates = _candidates(store, quotes.frame)
         # 7. 市場資料與大盤
@@ -214,7 +220,8 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         exit_code = EXIT_INCOMPLETE_DATA if incomplete else EXIT_OK
         record_path = run_record.write_run_record(_run_record(
             mode=mode, strategy=strategy, as_of=as_of, quotes=quotes, stale_quotes=stale_quotes,
-            market_time=market_time, sync_report=sync_report, coverage=coverage, candidates=candidates,
+            market_time=market_time, sync_report=sync_report, reference_day=ctx.reference_day, coverage=coverage,
+            candidates=candidates,
             result=result, market_sentiment=market_sentiment, market_index=market_index, out_dir=out_dir,
             final_path=final_path, step_dir=step_dir, exit_code=exit_code, notify=notify, sent=sent,
         ), out_dir, mode, as_of)

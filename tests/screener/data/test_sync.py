@@ -281,3 +281,72 @@ def test_unexpected_exceptions_count_toward_the_error_streak(store):
 
     sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), broken_institutional, bars_days=9, inst_days=9))
     assert len(calls) == 5                                      # 連續 5 次失敗就停止，同來源錯誤
+
+
+# ---- 交易日曆無法確認最近一日：latest_unresolved_day ----
+
+class RaisingOn(Recorder):
+    """在指定日期丟出指定例外，其他日期同 Recorder。"""
+
+    def __init__(self, table, day, exc, **kwargs):
+        super().__init__(table, **kwargs)
+        self.day, self.exc = day, exc
+
+    def __call__(self, client, date):
+        if date == self.day:
+            self.calls.append(date)
+            raise self.exc
+        return super().__call__(client, date)
+
+
+@pytest.mark.parametrize("exc", [ProviderError("連線失敗"), KeyError("收盤價")], ids=["provider_error", "key_error"])
+def test_calendar_failure_on_the_latest_day_is_recorded_as_unresolved(store, exc):
+    bars = RaisingOn("daily_bars", "2026-12-02", exc)
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-12-01"
+    assert report.latest_unresolved_day == "2026-12-02"
+    assert CALENDAR_DATASET in report.missing_latest
+
+
+def test_newest_failed_day_is_kept_when_several_fail_before_a_trading_day(store):
+    bars = Recorder("daily_bars", errors=["2026-12-02", "2026-12-01"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-11-30"
+    assert report.latest_unresolved_day == "2026-12-02"
+
+
+def test_holiday_on_the_latest_day_is_not_unresolved(store):
+    bars = Recorder("daily_bars", no_data=["2026-12-02"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-12-01"
+    assert report.latest_unresolved_day is None
+
+
+def test_failure_after_the_first_trading_day_is_not_unresolved(store):
+    bars = Recorder("daily_bars", errors=["2026-11-27"])
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, Recorder("institutional")))
+    assert report.trading_days[0] == "2026-12-02"
+    assert report.latest_unresolved_day is None
+
+
+def test_clean_sync_has_no_unresolved_day(store):
+    report = sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), Recorder("institutional")))
+    assert report.latest_unresolved_day is None
+
+
+def test_unexpected_exception_is_logged_with_its_traceback(store, caplog):
+    def broken_institutional(client, date):
+        raise KeyError("外資買賣超")
+
+    caplog.set_level("WARNING", logger="screener.data.sync")
+    sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), broken_institutional))
+    records = [r for r in caplog.records if "twse_institutional@" in r.getMessage()]
+    assert records and all(r.exc_info and r.exc_info[0] is KeyError for r in records)
+    assert "broken_institutional" in caplog.text            # traceback 指出出錯的函式
+
+
+def test_provider_error_is_logged_without_traceback(store, caplog):
+    caplog.set_level("WARNING", logger="screener.data.sync")
+    sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), Recorder("institutional", errors=["2026-12-02"])))
+    records = [r for r in caplog.records if "twse_institutional 2026-12-02" in r.getMessage()]
+    assert records and all(r.exc_info is None for r in records)

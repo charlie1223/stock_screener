@@ -533,7 +533,8 @@ def test_run_uses_the_given_quote_source_instead_of_the_http_client(tmp_path, sm
 # ---- 執行紀錄 run_{mode}_{HHMMSS}.json（C 組） ----
 
 RECORD_KEYS = {"schema_version", "mode", "strategy_name", "as_of", "session_date", "stale_quotes", "market_time", "sync",
-               "quotes", "candidates", "steps", "final", "sentiment", "index_status", "files", "exit_code", "notify"}
+               "quotes", "candidates", "steps", "final", "sentiment", "index_status", "files", "exit_code", "notify",
+               "reference_day"}
 
 
 def _record(out, folder, mode, stamp):
@@ -552,7 +553,9 @@ def test_run_record_of_a_normal_run(tmp_path, sample_db, sample_quotes, monkeypa
     assert record["schema_version"] == 1 and record["mode"] == "right" and record["strategy_name"] == right.NAME
     assert record["as_of"] == "2026-12-02T13:10:00" and record["market_time"] == "2026-12-02T13:10:00"
     assert record["session_date"] == EQ_SESSION and record["stale_quotes"] is False
-    assert record["sync"] == {"skipped": False, "errors": [], "missing_latest": [], "latest_trading_day": "2026-12-01"}
+    assert record["sync"] == {"skipped": False, "errors": [], "missing_latest": [], "latest_trading_day": "2026-12-01",
+                              "latest_unresolved_day": None}
+    assert record["reference_day"] == "2026-12-01"
     quotes = record["quotes"]
     assert set(quotes) == {"requested", "returned", "missing_ids", "coverage"}
     assert quotes["returned"] == len(sample_quotes) and quotes["requested"] == 301
@@ -581,7 +584,8 @@ def test_run_record_of_a_run_with_sync_problems(tmp_path, small_db, monkeypatch)
     record = _record(out, "20261202", "left", "131000")
     assert record["exit_code"] == 5
     assert record["sync"] == {"skipped": False, "errors": ["twse_margin 2026-12-01：連線逾時"],
-                              "missing_latest": ["twse_margin"], "latest_trading_day": "2026-12-01"}
+                              "missing_latest": ["twse_margin"], "latest_trading_day": "2026-12-01",
+                              "latest_unresolved_day": None}
 
 
 def test_run_record_of_a_stale_run_and_its_header(tmp_path, small_db, fake_sync, capsys):
@@ -598,7 +602,7 @@ def test_run_record_of_a_skipped_sync(tmp_path, small_db, fake_sync):
     out = tmp_path / "out"
     assert _run("left", small_db, out, FakeClient(SMALL_QUOTES), skip_sync=True) == 0
     assert _record(out, "20261202", "left", "131000")["sync"] == {
-        "skipped": True, "errors": [], "missing_latest": [], "latest_trading_day": None}
+        "skipped": True, "errors": [], "missing_latest": [], "latest_trading_day": None, "latest_unresolved_day": None}
 
 
 @pytest.mark.parametrize("case", ["no_stock_list", "stale_quotes", "quotes_failed"])
@@ -624,3 +628,90 @@ def test_notification_result_goes_into_the_record_without_changing_the_exit_code
     assert record["notify"] == {"requested": True, "sent": sent}
     assert ("Discord 通知發送失敗" in capsys.readouterr().out) is (not sent)
     assert "example.invalid" not in (out / "20261202" / "run_left_131000.json").read_text(encoding="utf-8")
+
+
+# ---- 交易日曆無法確認最近一日（修正第 2 輪 R1） ----
+
+D2_DAYS = [d.strftime("%Y-%m-%d") for d in pd.bdate_range(end="2026-11-30", periods=40)]   # 資料停在 D−2
+
+
+@pytest.fixture
+def d2_db(small_db):
+    """兩檔（上市 2330、上櫃 6488）的日K、法人、融資、market_daily 都只到 2026-11-30（session 12-02 的 D−2）。"""
+    store = Store(small_db)
+    rows = [[d, sid, m, 100.0, 101.0, 99.0, 100.0, 1000.0, 1e8]
+            for sid, m in (("2330", "TWSE"), ("6488", "TPEX")) for d in D2_DAYS]
+    store.upsert("daily_bars", pd.DataFrame(rows, columns=["date", "stock_id", "market", "open", "high", "low", "close",
+                                                           "volume", "value"]))
+    store.upsert("institutional", pd.DataFrame(
+        [[d, sid, m, 1.0, 1.0, 0.0, 2.0] for sid, m in (("2330", "TWSE"), ("6488", "TPEX")) for d in D2_DAYS[-5:]],
+        columns=["date", "stock_id", "market", "foreign_net", "trust_net", "dealer_net", "total_net"]))
+    store.upsert("margin", pd.DataFrame(
+        [[d, sid, m, 100.0, 101.0, 1000.0] for sid, m in (("2330", "TWSE"), ("6488", "TPEX")) for d in D2_DAYS[-2:]],
+        columns=["date", "stock_id", "market", "margin_prev", "margin_balance", "margin_limit"]))
+    store.upsert("market_daily", pd.DataFrame({"date": D2_DAYS[-2:], "foreign_spot_net": [1e9, 2e9],
+                                               "futures_foreign_oi_net": [100.0, 200.0]}))
+    store.close()
+    return small_db
+
+
+def _spy_contexts(monkeypatch):
+    """記下 run 建立的 MarketContext，並在資料庫關閉前讀出兩檔的各項歷史是否為空。"""
+    made = []
+    real_context = cli.MarketContext
+
+    def spy(*args, **kwargs):
+        ctx = real_context(*args, **kwargs)
+        empty = {sid: (ctx.bars(sid, 5).empty, ctx.institutional(sid, 3).empty, ctx.margin(sid).empty)
+                 for sid in ("2330", "6488")}
+        made.append((ctx, empty, ctx.market_daily().empty))
+        return ctx
+    monkeypatch.setattr(cli, "MarketContext", spy)
+    return made
+
+
+def test_run_treats_all_history_as_stale_when_the_calendar_could_not_confirm_the_latest_day(
+        tmp_path, d2_db, monkeypatch, capsys):
+    report = SyncReport(trading_days=D2_DAYS[::-1], errors=["twse_daily_bars@2026-12-01：KeyError: '收盤價'"],
+                        missing_latest=["twse_daily_bars"], latest_unresolved_day="2026-12-01")
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    made = _spy_contexts(monkeypatch)
+    out = tmp_path / "out"
+    assert _run("left", d2_db, out, FakeClient(SMALL_QUOTES)) == 5
+    ((ctx, empty, market_daily_empty),) = made
+    assert ctx.reference_day == "2026-12-01"
+    assert empty == {"2330": (True, True, True), "6488": (True, True, True)}   # 日K、法人、融資都視為過期
+    assert market_daily_empty
+    files = _files(out)
+    assert {"20261202/screener_left_131000.csv", "20261202/steps_left_131000/summary.csv",
+            "20261202/run_left_131000.json"} <= set(files)
+    summary = pd.read_csv(out / "20261202" / "steps_left_131000" / "summary.csv", encoding="utf-8-sig")
+    higher_lows = summary[summary["name"].str.startswith("底底高")].iloc[0]
+    assert higher_lows["no_data"] == higher_lows["input"] > 0         # 讀日K的步驟全部無資料
+    record = _record(out, "20261202", "left", "131000")
+    assert record["reference_day"] == "2026-12-01"
+    assert record["sync"]["latest_trading_day"] == "2026-11-30"
+    assert record["sync"]["latest_unresolved_day"] == "2026-12-01"
+    assert record["exit_code"] == 5
+    assert "所有歷史資料視為過期" in capsys.readouterr().out
+
+
+def test_run_with_a_clean_sync_uses_the_latest_trading_day_as_before(tmp_path, d2_db, monkeypatch):
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=SyncReport(trading_days=D2_DAYS[::-1])))
+    made = _spy_contexts(monkeypatch)
+    out = tmp_path / "out"
+    assert _run("left", d2_db, out, FakeClient(SMALL_QUOTES)) == 0
+    ((ctx, empty, market_daily_empty),) = made
+    assert ctx.reference_day == "2026-11-30"
+    assert empty == {"2330": (False, False, False), "6488": (False, False, False)} and not market_daily_empty
+    record = _record(out, "20261202", "left", "131000")
+    assert record["reference_day"] == "2026-11-30"
+    assert record["sync"]["latest_trading_day"] == "2026-11-30" and record["sync"]["latest_unresolved_day"] is None
+
+
+def test_record_shows_the_reference_day_derived_from_bars_when_sync_is_skipped(tmp_path, d2_db, fake_sync):
+    out = tmp_path / "out"
+    assert _run("left", d2_db, out, FakeClient(SMALL_QUOTES), skip_sync=True) == 0
+    record = _record(out, "20261202", "left", "131000")
+    assert record["reference_day"] == "2026-11-30"
+    assert record["sync"]["latest_trading_day"] is None and record["sync"]["latest_unresolved_day"] is None

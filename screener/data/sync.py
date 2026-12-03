@@ -40,6 +40,8 @@ class SyncReport:
     fetched: dict[str, int] = field(default_factory=dict)   # 資料集 → 本次成功抓取的次數
     errors: list[str] = field(default_factory=list)
     missing_latest: list[str] = field(default_factory=list)  # 缺最近一個交易日（或最新一份）的資料集
+    # 交易日曆在找到第一個交易日之前，抓取失敗的最新平日（無法確認它是不是交易日）；沒有時為 None
+    latest_unresolved_day: str | None = None
 
 
 DATASETS: list[Dataset] = [
@@ -70,12 +72,13 @@ def _weekdays_before(session_date: str, limit: int) -> Iterator[str]:
 
 
 def _log_error(store: Store, dataset: Dataset, day: str, report: SyncReport, stamp: str, exc: Exception,
-               message: str | None = None) -> str:
-    """該資料集該日記為 error 並寫進同步回報；message 未指定時為「資料集 日期：例外訊息」。"""
+               message: str | None = None, with_traceback: bool = False) -> str:
+    """該資料集該日記為 error 並寫進同步回報；message 未指定時為「資料集 日期：例外訊息」。
+    with_traceback 為 True 時 log 附上 traceback（非預期例外用，方便找到出錯位置）。"""
     store.log_sync(dataset.name, day, "error", 0, stamp)
     message = message or f"{dataset.name} {day}：{exc}"
     report.errors.append(message)
-    logger.warning("同步失敗 %s", message)
+    logger.warning("同步失敗 %s", message, exc_info=exc if with_traceback else None)
     return "error"
 
 
@@ -91,7 +94,7 @@ def _fetch_one(store: Store, client, dataset: Dataset, day: str, report: SyncRep
     except Exception as exc:
         # 來源解析的非預期例外（例如格式改變造成 KeyError）：視同來源錯誤，不中斷整次同步
         message = f"{dataset.name}@{day}：{type(exc).__name__}: {exc}"
-        return _log_error(store, dataset, day, report, stamp, exc, message)
+        return _log_error(store, dataset, day, report, stamp, exc, message, with_traceback=True)
     try:
         rows = store.upsert(dataset.table, frame)
     except ValueError as exc:
@@ -131,6 +134,8 @@ def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: in
             state = _fetch_one(store, client, calendar, day, report, as_of)
             if state == "error" and not trading_days:
                 latest_failed = True
+                if report.latest_unresolved_day is None:
+                    report.latest_unresolved_day = day
             if streak.record(state):
                 break
         if state == "ok":

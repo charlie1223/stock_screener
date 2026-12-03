@@ -147,3 +147,13 @@ def test_final_lines_without_ratio_columns_have_no_labels():
     tail = text.split("最終結果")[1]
     assert "市值 123.5億" in tail
     assert "量比" not in tail and "換手率" not in tail
+
+
+def test_summary_says_plainly_when_the_calendar_could_not_confirm_the_latest_day():
+    report = SyncReport(trading_days=["2026-11-30"], errors=["twse_daily_bars 2026-12-01：連線逾時"],
+                        missing_latest=["twse_daily_bars"], latest_unresolved_day="2026-12-01")
+    text = console.render_summary(NAME, _result(), report, SENTIMENT, SAFE_INDEX)
+    line = next(line for line in text.splitlines() if "2026-12-01" in line and "交易日曆" in line)
+    assert "無法確認" in line and "所有歷史資料視為過期" in line
+    assert text.index(line) < text.index("缺最近一個交易日的資料集")      # 放在同步問題的最前面
+    assert "交易日曆" not in console.render_summary(NAME, _result(), SyncReport(), SENTIMENT, SAFE_INDEX)

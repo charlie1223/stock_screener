@@ -34,6 +34,9 @@ def _sync_lines(report) -> list[str]:
     if report is None:
         return ["  已略過資料同步（--skip-sync）"]
     lines = []
+    if report.latest_unresolved_day:
+        lines.append(f"  ⚠️  交易日曆無法確認 {report.latest_unresolved_day} 是否為交易日（抓取失敗），"
+                     "所有歷史資料視為過期：讀歷史資料的步驟會顯示無資料")
     if report.missing_latest:
         lines.append(f"  ⚠️  缺最近一個交易日的資料集：{'、'.join(report.missing_latest)}")
     if report.errors:

@@ -44,18 +44,25 @@ class SyncReport:
     latest_unresolved_day: str | None = None
 
 
+BAR_HISTORY_DAYS = 500      # 240 日線要先有 240 列，再加約一年才有相對位置（大盤環境設計文件 5.2）
+MARKET_HISTORY_DAYS = 270   # 大盤的融資合計與外資金額：250 天相對位置，加上算多日增減與累計要用的前幾天
+
 DATASETS: list[Dataset] = [
-    Dataset(CALENDAR_DATASET, "daily_bars", twse.fetch_daily_bars, history_days=300),
-    Dataset("tpex_daily_bars", "daily_bars", tpex.fetch_daily_bars, history_days=300),
+    Dataset(CALENDAR_DATASET, "daily_bars", twse.fetch_daily_bars, history_days=BAR_HISTORY_DAYS),
+    Dataset("tpex_daily_bars", "daily_bars", tpex.fetch_daily_bars, history_days=BAR_HISTORY_DAYS),
     Dataset("twse_institutional", "institutional", twse.fetch_institutional),
     Dataset("tpex_institutional", "institutional", tpex.fetch_institutional),
     Dataset("twse_margin", "margin", twse.fetch_margin),
     Dataset("tpex_margin", "margin", tpex.fetch_margin),
+    Dataset("twse_margin_total", "market_margin", twse.fetch_margin_total, history_days=MARKET_HISTORY_DAYS),
+    Dataset("tpex_margin_total", "market_margin", tpex.fetch_margin_total, history_days=MARKET_HISTORY_DAYS),
     Dataset("twse_foreign_holding", "foreign_holding", twse.fetch_foreign_holding),
     Dataset("twse_valuation", "valuation", twse.fetch_valuation, history_days=5),
     Dataset("tpex_valuation", "valuation", tpex.fetch_valuation, history_days=5),
     Dataset("taifex_futures_oi", "market_daily", taifex.fetch_futures_oi, history_days=2),
-    Dataset("twse_foreign_spot", "market_daily", twse.fetch_foreign_spot, kind="latest"),
+    # 外資現貨買賣超金額：每個交易日各抓一次（BFI82U 帶 type=day 與 dayDate）。
+    # 名稱不沿用舊的 twse_foreign_spot：舊紀錄的日期是執行日而不是資料日，沿用會把那些日子誤判成已抓過
+    Dataset("twse_foreign_spot_daily", "market_daily", twse.fetch_foreign_spot, history_days=MARKET_HISTORY_DAYS),
     Dataset("tpex_foreign_holding", "foreign_holding", tpex.fetch_foreign_holding, kind="latest"),
     Dataset("revenue", "revenue_monthly", fundamentals.fetch_revenue, kind="latest"),
     Dataset("stock_info", "stock_info", fundamentals.fetch_stock_info, kind="latest"),

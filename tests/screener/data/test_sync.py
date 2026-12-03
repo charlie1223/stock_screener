@@ -5,7 +5,7 @@ import pytest
 
 from screener.data.providers.base import NoDataError, ProviderError
 from screener.data.store import Store
-from screener.data.sync import CALENDAR_DATASET, Dataset, sync
+from screener.data.sync import CALENDAR_DATASET, DATASETS, Dataset, sync
 
 AS_OF = datetime(2026, 12, 3, 13, 5)
 SESSION = "2026-12-03"          # 星期四
@@ -350,3 +350,56 @@ def test_provider_error_is_logged_without_traceback(store, caplog):
     sync(store, None, SESSION, AS_OF, _datasets(Recorder("daily_bars"), Recorder("institutional", errors=["2026-12-02"])))
     records = [r for r in caplog.records if "twse_institutional 2026-12-02" in r.getMessage()]
     assert records and all(r.exc_info is None for r in records)
+
+
+# ---- 大盤環境需要的資料集（子專案 2） ----
+def test_default_datasets_cover_market_environment_history():
+    by_name = {dataset.name: dataset for dataset in DATASETS}
+    assert len(by_name) == len(DATASETS)                      # 名稱不得重複
+    assert by_name["twse_daily_bars"].history_days == 500 and by_name["tpex_daily_bars"].history_days == 500
+    expected_tables = {"twse_margin_total": "market_margin", "tpex_margin_total": "market_margin",
+                       "twse_foreign_spot_daily": "market_daily"}
+    for name, table in expected_tables.items():
+        assert (by_name[name].kind, by_name[name].history_days, by_name[name].table) == ("daily", 270, table)
+    assert "twse_foreign_spot" not in by_name                 # 舊的「只抓最新一份」已由每日資料集取代
+
+
+def test_daily_market_datasets_backfill_each_trading_day_and_fill_gaps(store):
+    bars = Recorder("daily_bars", no_data=[HOLIDAY])
+    spot_calls, total_calls = [], []
+
+    def spot(client, date):
+        spot_calls.append(date)
+        if date == "2026-12-01" and spot_calls.count(date) == 1:
+            raise ProviderError("連線失敗")                  # 第一次失敗，下次執行要補回來
+        return pd.DataFrame({"date": [date], "foreign_spot_net": [1.0]})
+
+    def total(client, date):
+        total_calls.append(date)
+        return pd.DataFrame({"date": [date], "market": ["TWSE"], "margin_amount": [5.0], "margin_units": [1.0]})
+
+    datasets = [
+        Dataset(CALENDAR_DATASET, "daily_bars", bars, history_days=4),
+        Dataset("twse_foreign_spot_daily", "market_daily", spot, history_days=3),
+        Dataset("twse_margin_total", "market_margin", total, history_days=2),
+    ]
+    first = sync(store, None, SESSION, AS_OF, datasets)
+    assert spot_calls == ["2026-12-02", "2026-12-01", "2026-11-27"]
+    assert total_calls == ["2026-12-02", "2026-12-01"]
+    assert store.read("market_daily")["date"].tolist() == ["2026-11-27", "2026-12-02"]
+    assert store.read("market_margin")["date"].tolist() == ["2026-12-01", "2026-12-02"]
+    assert any("twse_foreign_spot_daily 2026-12-01" in message for message in first.errors)
+    second = sync(store, None, SESSION, AS_OF, datasets)
+    assert spot_calls[3:] == ["2026-12-01"] and total_calls == ["2026-12-02", "2026-12-01"]   # 只補失敗的那一天
+    assert store.read("market_daily")["date"].tolist() == ["2026-11-27", "2026-12-01", "2026-12-02"]
+    assert second.errors == []
+
+
+def test_foreign_spot_does_not_overwrite_futures_column(store):
+    store.upsert("market_daily", pd.DataFrame({"date": ["2026-12-02"], "futures_foreign_oi_net": [-32000.0]}))
+    bars = Recorder("daily_bars")
+    spot = lambda client, date: pd.DataFrame({"date": [date], "foreign_spot_net": [7.0]})   # noqa: E731
+    sync(store, None, SESSION, AS_OF, [Dataset(CALENDAR_DATASET, "daily_bars", bars, history_days=1),
+                                       Dataset("twse_foreign_spot_daily", "market_daily", spot, history_days=1)])
+    row = store.read("market_daily").iloc[0]
+    assert row["foreign_spot_net"] == 7.0 and row["futures_foreign_oi_net"] == -32000.0

@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 from config import settings
 from screener.context import MarketContext
 from screener.data.providers import realtime
-from screener.data.providers.base import HttpClient, ProviderError
+from screener.data.providers.base import HttpClient, MarketNotOpenError, ProviderError
 from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import sync as sync_store
@@ -79,7 +79,8 @@ def _sync_problems(sync_report) -> list[str]:
         return ["已略過資料同步（--skip-sync）"]
     problems = []
     if sync_report.latest_unresolved_day:
-        problems.append(f"交易日曆無法確認 {sync_report.latest_unresolved_day}，歷史資料全部視為過期")
+        problems.append(f"交易日曆無法確認 {sync_report.latest_unresolved_day}，"
+                        "日K、法人、融資與大盤資料視為過期（集保、本益比、月營收不受影響）")
     if sync_report.missing_latest:
         problems.append(f"缺最近一個交易日的資料集：{'、'.join(sync_report.missing_latest)}")
     if sync_report.errors:
@@ -151,6 +152,10 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         # 3. 即時報價；失敗（含完全沒有報價）時中止
         try:
             quotes = (fetch_quotes or realtime.fetch_quotes)(client, stocks)
+        except MarketNotOpenError as exc:
+            # 交易所的盤前回應（沒有開盤欄位）：尚未開盤，回 3；--allow-stale-quotes 也不放行
+            print(f"尚未開盤：{exc}；請在 {MARKET_OPEN:%H:%M} 之後執行")
+            return EXIT_STALE_QUOTES
         except ProviderError as exc:
             print(f"無法取得即時報價：{exc}")
             return EXIT_QUOTES_FAILED
@@ -180,7 +185,7 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         if stale_quotes:
             print(f"報價為 {quotes.session_date} 的整日資料，盤中時間以 {market_time:%Y-%m-%d %H:%M} 計算")
         # 5. 補齊歷史資料；這次同步找到的最近交易日作為參考交易日，落後的資料在 MarketContext 中視為無資料。
-        # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：所有歷史資料都落後它，一律視為過期
+        # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：日K、法人、融資與大盤資料都落後它，一律視為過期
         latest_trading_day = None
         if not skip_sync:
             sync_report = sync_store(store, client, quotes.session_date, as_of)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from screener.data.providers.base import FormatError, NoDataError, ProviderError
+from screener.data.providers.base import FormatError, MarketNotOpenError, NoDataError, ProviderError
 from screener.data.schema import MARKET_TPEX, MARKET_TWSE, clean_id, is_common_stock, to_float
 
 URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp"
@@ -53,6 +53,28 @@ def _is_unknown_code_placeholder(item: dict) -> bool:
     return "c" in item and not clean_id(item["c"]) and not any(key in item for key in ("n", "ex", "d"))
 
 
+PRE_OPEN_ABSENT_KEYS = ("o", "h", "l", "v")
+
+
+def _is_pre_open_element(item: dict) -> bool:
+    """開盤前的元素（2026-12-03 08:22 實測 10 個代號）：REQUIRED_KEYS 中只缺 o、h、l、v 四個鍵、其餘都在。
+    只缺其中幾個、或還缺其他鍵的都不是，仍屬格式錯誤。"""
+    missing = {key for key in REQUIRED_KEYS if key not in item}
+    return missing == set(PRE_OPEN_ABSENT_KEYS)
+
+
+def _raise_if_pre_open(items: list) -> None:
+    """回應中除了不認得代號的佔位元素以外，每個元素都是開盤前的形狀時丟 MarketNotOpenError。
+    開盤前元素與正常元素混在一起時不丟，交給 parse_quotes 依缺少欄位丟 FormatError（不認得的形狀要明確報錯）。"""
+    elements = [item for item in items if not (isinstance(item, dict) and _is_unknown_code_placeholder(item))]
+    if not elements or not all(isinstance(item, dict) and _is_pre_open_element(item) for item in elements):
+        return
+    seen = sorted({f"{item['d']} {item.get('t', '（無 t）')}" for item in elements})
+    raise MarketNotOpenError(
+        f"{SOURCE} 交易所尚未發布開盤資料（回應沒有 {'、'.join(PRE_OPEN_ABSENT_KEYS)}；"
+        f"回應的日期 d 與時間 t：{'、'.join(seen)}）")
+
+
 def _session(raw, stock_id: str) -> str:
     text = str(raw).strip()
     try:
@@ -76,9 +98,11 @@ def parse_quotes(payload: dict) -> tuple[pd.DataFrame, set[str]]:
       為 "-" 時整列因 ValueError 被丟掉）。
     - market 依 ex 決定（tse→TWSE、otc→TPEX），舊程式依呼叫的分支寫死。
     - 缺少必要鍵丟 FormatError（舊程式用預設值或略過）；唯一例外是 mis 對不認得代號回的
-      佔位元素（見 _is_unknown_code_placeholder），略過不算格式錯誤（舊程式 :192 也略過）。"""
+      佔位元素（見 _is_unknown_code_placeholder），略過不算格式錯誤（舊程式 :192 也略過）。
+    - 佔位元素以外的元素全部是開盤前的形狀（見 _is_pre_open_element）時丟 MarketNotOpenError，不是格式錯誤。"""
     if not isinstance(payload, dict) or not isinstance(payload.get("msgArray"), list):
         raise FormatError(f"{SOURCE} 回應缺少 msgArray")
+    _raise_if_pre_open(payload["msgArray"])
     records, dates = [], set()
     for item in payload["msgArray"]:
         if not isinstance(item, dict):
@@ -131,6 +155,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes:
     Raises：
         ValueError：stocks 的 market 不是 TWSE 或 TPEX（呼叫端輸入錯誤，不是資料來源錯誤）。
         NoDataError：所有批次都沒有元素，或所有元素都被解析規則捨棄。
+        MarketNotOpenError：某批回應是開盤前的形狀（從該批直接往上丟，不再請求後面的批次）。
         ProviderError：部分批次回空，或某批請求失敗。
         FormatError：回應格式不符或各批日期不一致。"""
     pairs, seen = [], set()

@@ -240,6 +240,90 @@ def test_fetch_quotes_deduplicates_requested_ids(load):
     assert len(quotes.frame) == 6
 
 
+
+# ---- 開盤前與剛開盤的實測樣本（2026-12-03，未經修改的原始回應；修正第 2 輪 part 2） ----
+# 兩份樣本都是同一組 10 個代號各請求一次：0050、2330、6488，交易清淡的上櫃股 4305、5703、3064、3085、1259，
+# 以及兩個 mis 不認得的代號（回應中是 c 為空字串的佔位元素）。
+# quotes_pre_open_0822.json：08:22:57 抓取（開盤前）。認得的 8 檔 d "20261203"、t "07:50:00"、z "-"，
+#   且完全沒有 o、h、l、v（也沒有 b）鍵。
+# quotes_just_opened_0906.json：09:06:14 抓取（剛開盤）。認得的 8 檔必要鍵齊全；z 全部是 "-"（含有成交的
+#   0050、2330、6488）；尚未成交的 5 檔 o、h、l 為 "-"、v 為 "0"；3085 的 b 為 "-"。
+
+def test_pre_open_response_raises_market_not_open(load):
+    with pytest.raises(realtime.MarketNotOpenError, match="20261203.*07:50:00") as info:
+        realtime.parse_quotes(load("quotes_pre_open_0822"))
+    assert isinstance(info.value, ProviderError)
+    assert not isinstance(info.value, FormatError)
+    assert "尚未" in str(info.value)
+
+
+def test_pre_open_element_mixed_with_normal_elements_is_a_format_error(load):
+    payload = load("quotes")
+    pre_open = next(item for item in load("quotes_pre_open_0822")["msgArray"] if item.get("c") == "2330")
+    payload["msgArray"].append(pre_open)
+    with pytest.raises(FormatError, match="o、h、l、v") as info:
+        realtime.parse_quotes(payload)
+    assert not isinstance(info.value, realtime.MarketNotOpenError)
+
+
+def test_element_missing_only_open_is_a_format_error(load):
+    payload = load("quotes_just_opened_0906")
+    for item in payload["msgArray"]:
+        item.pop("o", None)          # 每個元素都只缺 o（不是 o、h、l、v 四個都缺）
+    with pytest.raises(FormatError, match="o") as info:
+        realtime.parse_quotes(payload)
+    assert not isinstance(info.value, realtime.MarketNotOpenError)
+
+
+def test_pre_open_element_shape_requires_all_four_keys_absent(load):
+    payload = load("quotes_pre_open_0822")
+    for item in payload["msgArray"]:
+        if item.get("c"):
+            item["v"] = "0"          # 多了 v：缺 o、h、l 三個，不是開盤前的形狀
+    with pytest.raises(FormatError, match="o、h、l") as info:
+        realtime.parse_quotes(payload)
+    assert not isinstance(info.value, realtime.MarketNotOpenError)
+
+
+def test_fetch_quotes_stops_at_the_first_pre_open_batch(load):
+    stocks = pd.DataFrame({"stock_id": ["0050", "2330", "6488", "4305"], "market": ["TWSE", "TWSE", "TPEX", "TPEX"]})
+    client = FakeClient([load("quotes_pre_open_0822"), load("quotes_pre_open_0822")])
+    with pytest.raises(realtime.MarketNotOpenError):
+        realtime.fetch_quotes(client, stocks, batch_size=2)
+    assert len(client.calls) == 1        # 第一批就判定尚未開盤，不再請求第二批
+
+
+# 預期值皆由 quotes_just_opened_0906.json 手動讀出：(price, open, high, low, volume, prev_close, change_pct)
+# z 為 "-" 時價格取最佳買價 b 的第一檔（_trade_price，沿用舊程式）；change_pct = round((price - y) / y * 100, 2)
+JUST_OPENED = {
+    "0050": (97.1, 97.1, 97.4, 97.0, 5415, 97.3, -0.21),       # b 第一檔 97.1000；o 97.1000
+    "2330": (2280.0, 2300.0, 2300.0, 2280.0, 3687, 2310.0, -1.3),  # b 第一檔 2280；o 2300；y 2310
+    "6488": (580.0, 570.0, 585.0, 570.0, 1004, 565.0, 2.65),
+    "4305": (39.05, None, None, None, 0, 39.75, -1.76),         # 尚未成交：o/h/l "-"、v "0"
+    "5703": (12.05, None, None, None, 0, 13.3, -9.4),
+    "3064": (13.0, None, None, None, 0, 13.8, -5.8),
+    "1259": (66.2, None, None, None, 0, 67.9, -2.5),
+}
+
+
+def test_just_opened_response_parses_with_the_documented_rules(load):
+    frame, dates = realtime.parse_quotes(load("quotes_just_opened_0906"))
+    assert dates == {"20261203"}
+    # 3085 的 b 為 "-"、z 為 "-"：沒有可用價格，捨棄；兩個不認得的代號是佔位元素，略過
+    assert sorted(frame["stock_id"]) == sorted(JUST_OPENED)
+    for stock_id, (price, open_, high, low, volume, prev_close, change_pct) in JUST_OPENED.items():
+        row = _row(frame, stock_id)
+        assert row["price"] == pytest.approx(price), stock_id
+        for column, expected in (("open", open_), ("high", high), ("low", low)):
+            if expected is None:
+                assert row[column] is None or pd.isna(row[column]), (stock_id, column)
+            else:
+                assert row[column] == pytest.approx(expected), (stock_id, column)
+        assert row["volume"] == pytest.approx(volume), stock_id
+        assert row["prev_close"] == pytest.approx(prev_close), stock_id
+        assert row["change_pct"] == pytest.approx(change_pct), stock_id
+
+
 def test_quotes_positional_construction_keeps_default_missing_ids():
     quotes = realtime.Quotes(pd.DataFrame(columns=realtime.QUOTE_COLUMNS), SESSION_ISO)
     assert quotes.session_date == SESSION_ISO and quotes.missing_ids == ()

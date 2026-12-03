@@ -463,6 +463,16 @@ def test_run_notification_carries_sync_problems(tmp_path, small_db, no_notify, m
     assert second["sync_problems"] == ["已略過資料同步（--skip-sync）"]
 
 
+def test_sync_problems_name_what_the_unresolved_calendar_makes_stale():
+    report = SyncReport(trading_days=["2026-11-30"], errors=["e1"], missing_latest=["twse_daily_bars"],
+                        latest_unresolved_day="2026-12-01")
+    assert cli._sync_problems(report) == [
+        "交易日曆無法確認 2026-12-01，日K、法人、融資與大盤資料視為過期（集保、本益比、月營收不受影響）",
+        "缺最近一個交易日的資料集：twse_daily_bars",
+        "同步錯誤 1 則",
+    ]
+
+
 # ---- 非交易時段與報價涵蓋率（B 組） ----
 
 MORNING_AFTER = datetime(2026, 12, 3, 6, 14)     # 隔天清晨：報價（12-02）是前一個交易日的整日資料
@@ -498,6 +508,44 @@ def test_run_before_the_open_on_the_session_day_aborts_with_code_3(tmp_path, sma
     assert code == cli.EXIT_STALE_QUOTES == 3
     assert "尚未開盤" in capsys.readouterr().out
     assert _files(out) == [] and fake_sync.calls == [] and no_notify == []
+
+
+REALTIME_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "realtime"
+
+
+class RawPayloadClient:
+    """即時報價網址一律回同一份原始回應（tests/fixtures/realtime/ 的實測樣本）；其他網址丟 ProviderError。"""
+
+    def __init__(self, name):
+        self.payload = json.loads((REALTIME_FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+        self.urls = []
+
+    def get_json(self, url, params=None):
+        self.urls.append(url)
+        if url != realtime.URL:
+            raise ProviderError("測試不連網")
+        return json.loads(json.dumps(self.payload))
+
+    def get_text(self, url, params=None, encoding=None):
+        self.urls.append(url)
+        raise ProviderError("測試不連網")
+
+
+@pytest.mark.parametrize("as_of", [datetime(2026, 12, 3, 8, 22, 57), datetime(2026, 12, 3, 9, 30)],
+                         ids=["at_0822", "after_0900"])
+@pytest.mark.parametrize("allow", [False, True], ids=["without_flag", "with_allow_stale_quotes"])
+def test_run_with_the_pre_open_response_aborts_with_code_3(tmp_path, small_db, fake_sync, no_notify, allow, as_of,
+                                                          capsys):
+    # 2026-12-03 08:20 實跑時這份回應被當成格式錯誤，回 4；它其實是交易所還沒發布開盤資料
+    out = tmp_path / "out"
+    client = RawPayloadClient("quotes_pre_open_0822")
+    code = _run("left", small_db, out, client, as_of=as_of, allow_stale_quotes=allow, notify=True)
+    assert code == cli.EXIT_STALE_QUOTES == 3
+    printed = capsys.readouterr().out
+    assert "尚未開盤" in printed and "07:50:00" in printed      # 07:50:00 是回應的 t，時間檢查的訊息不會有
+    assert "無法取得即時報價" not in printed
+    assert _files(out) == [] and fake_sync.calls == [] and no_notify == []
+    assert set(client.urls) == {realtime.URL}
 
 
 def test_run_aborts_with_code_4_when_a_market_has_too_few_quotes(tmp_path, small_db, fake_sync, capsys):
@@ -693,7 +741,9 @@ def test_run_treats_all_history_as_stale_when_the_calendar_could_not_confirm_the
     assert record["sync"]["latest_trading_day"] == "2026-11-30"
     assert record["sync"]["latest_unresolved_day"] == "2026-12-01"
     assert record["exit_code"] == 5
-    assert "所有歷史資料視為過期" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "日K、法人、融資與大盤資料視為過期" in printed and "集保、本益比、月營收不受影響" in printed
+    assert "所有歷史資料" not in printed
 
 
 def test_run_with_a_clean_sync_uses_the_latest_trading_day_as_before(tmp_path, d2_db, monkeypatch):

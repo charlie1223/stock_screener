@@ -21,6 +21,10 @@ class FormatError(ProviderError):
     """回應格式與預期不符：欄位改名、表格找不到、不是 JSON。"""
 
 
+class MarketNotOpenError(ProviderError):
+    """交易所還沒發布今天的開盤資料（盤前回應）。不是格式錯誤，也不是連線失敗：開盤後再執行即可。"""
+
+
 def require_fields(fields, expected, source: str) -> None:
     """確認回應含有需要的欄位，否則丟出指名缺少欄位的 FormatError。"""
     present = {str(f).strip() for f in fields}

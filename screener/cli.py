@@ -153,7 +153,12 @@ def run(mode: str, *, as_of: datetime, store_path: Path, output_root: Path, clie
         try:
             quotes = (fetch_quotes or realtime.fetch_quotes)(client, stocks)
         except MarketNotOpenError as exc:
-            # 交易所的盤前回應（沒有開盤欄位）：尚未開盤，回 3；--allow-stale-quotes 也不放行
+            # 盤前形狀的回應（沒有開盤欄位）。09:00 之前：尚未開盤，回 3；09:00（含）之後仍是這種回應，
+            # 表示報價來源異常，回 4。兩種情況 --allow-stale-quotes 都不放行
+            if as_of.time() >= MARKET_OPEN:
+                print(f"無法取得即時報價：現在 {as_of:%H:%M:%S} 應該已經開盤，報價來源卻沒有提供開盤、最高、最低、成交量"
+                      f"（o、h、l、v）欄位，視為來源異常：{exc}")
+                return EXIT_QUOTES_FAILED
             print(f"尚未開盤：{exc}；請在 {MARKET_OPEN:%H:%M} 之後執行")
             return EXIT_STALE_QUOTES
         except ProviderError as exc:

@@ -531,8 +531,9 @@ class RawPayloadClient:
         raise ProviderError("測試不連網")
 
 
-@pytest.mark.parametrize("as_of", [datetime(2026, 12, 3, 8, 22, 57), datetime(2026, 12, 3, 9, 30)],
-                         ids=["at_0822", "after_0900"])
+# 09:00 之前收到盤前形狀的回應：尚未開盤，回 3。09:00（含）之後收到同樣的回應：來源異常，回 4（見下一個測試）
+@pytest.mark.parametrize("as_of", [datetime(2026, 12, 3, 8, 22, 57), datetime(2026, 12, 3, 8, 59, 59)],
+                         ids=["at_0822", "at_085959"])
 @pytest.mark.parametrize("allow", [False, True], ids=["without_flag", "with_allow_stale_quotes"])
 def test_run_with_the_pre_open_response_aborts_with_code_3(tmp_path, small_db, fake_sync, no_notify, allow, as_of,
                                                           capsys):
@@ -544,6 +545,24 @@ def test_run_with_the_pre_open_response_aborts_with_code_3(tmp_path, small_db, f
     printed = capsys.readouterr().out
     assert "尚未開盤" in printed and "07:50:00" in printed      # 07:50:00 是回應的 t，時間檢查的訊息不會有
     assert "無法取得即時報價" not in printed
+    assert _files(out) == [] and fake_sync.calls == [] and no_notify == []
+    assert set(client.urls) == {realtime.URL}
+
+
+@pytest.mark.parametrize("as_of", [datetime(2026, 12, 3, 9, 0, 0), datetime(2026, 12, 3, 9, 30)],
+                         ids=["at_0900", "at_0930"])
+@pytest.mark.parametrize("allow", [False, True], ids=["without_flag", "with_allow_stale_quotes"])
+def test_run_with_the_pre_open_response_during_trading_hours_aborts_with_code_4(tmp_path, small_db, fake_sync,
+                                                                              no_notify, allow, as_of, capsys):
+    # 已經開盤卻仍收到沒有開高低量欄位的回應：不是「尚未開盤」，而是報價來源異常
+    out = tmp_path / "out"
+    client = RawPayloadClient("quotes_pre_open_0822")
+    code = _run("left", small_db, out, client, as_of=as_of, allow_stale_quotes=allow, notify=True)
+    assert code == cli.EXIT_QUOTES_FAILED == 4
+    printed = capsys.readouterr().out
+    assert "尚未開盤" not in printed
+    assert "應該已經開盤" in printed and "o、h、l、v" in printed
+    assert "交易所尚未發布開盤資料" in printed and "07:50:00" in printed      # 附上錯誤本身的訊息
     assert _files(out) == [] and fake_sync.calls == [] and no_notify == []
     assert set(client.urls) == {realtime.URL}
 

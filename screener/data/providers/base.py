@@ -66,7 +66,9 @@ class HttpClient:
                 self._sleep(remaining)
         self._last_request[host] = self._clock()
 
-    def _get(self, url: str, params):
+    def _get(self, url: str, params, *, retry_blank: bool = False):
+        """retry_blank 為 True 時，HTTP 200 但內容空白（空字串或只有空白、換行）的回應視同連線失敗，
+        依同樣的次數與間隔重試；重試用完仍空白時丟 ProviderError。"""
         host = urlparse(url).netloc
         last_error: Exception | None = None
         for _ in range(self._retries + 1):
@@ -79,11 +81,16 @@ class HttpClient:
             if response.status_code != 200:
                 last_error = ProviderError(f"HTTP {response.status_code}")
                 continue
+            if retry_blank and not response.text.strip():
+                last_error = ProviderError(f"HTTP 200 但回應內容空白（{len(response.text)} 個字元）")
+                continue
             return response
         raise ProviderError(f"{url} 連線失敗（已重試 {self._retries} 次）：{last_error}") from last_error
 
     def get_json(self, url: str, params=None):
-        response = self._get(url, params)
+        # 2026-12-03 09:20 實測：mis 偶爾回 HTTP 200、內容只有換行字元（20 批中 2 批），重試即可。
+        # 不是空白、卻無法解析成 JSON 的內容仍是格式錯誤，不重試。
+        response = self._get(url, params, retry_blank=True)
         try:
             return response.json()
         except ValueError as exc:

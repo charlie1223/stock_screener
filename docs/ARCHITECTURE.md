@@ -73,13 +73,13 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | 結束碼 | 意思 | 有沒有寫檔 |
 |---|---|---|
 | 0 | 正常完成 | CSV 與執行紀錄 |
-| 2 | 資料庫沒有公司清單（先執行 `sync`） | 沒有 |
+| 2 | 資料庫沒有公司清單（先執行 `sync`） | 不寫 CSV 也不寫執行紀錄；但在這之前為了取得公司清單而做的那次同步，可能已經寫入資料庫 |
 | 3 | 報價日期不是今天且沒有加 `--allow-stale-quotes`，或今天還沒開盤 | 沒有 |
 | 4 | 取不到即時報價，或某個市場的報價涵蓋率低於 `quote_min_coverage` | 沒有 |
 | 5 | 選股完成、檔案照常寫出，但這次同步有錯誤或有資料集缺最近一個交易日（終端機摘要最前面、執行紀錄與 Discord 通知都會列出） | CSV 與執行紀錄 |
 | 1 | 程式丟出未處理的例外（Python 預設的結束碼，終端機有 traceback） | 視中斷位置而定 |
 
-`--skip-sync` 時沒有同步，所以不會因為同步而回 5。`sync` 子指令有同步錯誤時回 1。
+`--skip-sync` 時通常沒有同步，所以不會因為同步而回 5。例外是第一次執行（資料庫沒有公司清單）：這時為了取得公司清單一定會先做一次真正的同步，即使加了 `--skip-sync`，這次同步有問題時仍會回 5，執行紀錄的 `sync.skipped` 也是 `false`。`sync` 子指令有同步錯誤時回 1。
 
 `run()` 另有一個關鍵字參數 `fetch_quotes`：取即時報價的函式，簽章是 `(client, stocks) -> Quotes`，預設是 `screener.data.providers.realtime.fetch_quotes`。指令列（`main()`）目前沒有傳這個參數，所以用的是預設的 mis 報價。換報價來源的做法見第 6 節。
 
@@ -159,7 +159,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 
 資料來源停止更新（例如某份報表改版、每天都解析失敗）時，資料庫裡留下的是舊資料。`MarketContext` 不會把舊資料當成現況，而是讓篩選器看到「無資料」，於是該步驟的無資料檔數變多，終端機、`summary.csv` 與執行紀錄都看得到。規則如下（`screener/context.py` 開頭的說明與各方法）：
 
-- **參考交易日**：這次執行的同步找到的最近交易日（`cli.run()` 傳入 `latest_trading_day`）。沒有同步（`--skip-sync`）或同步沒找到交易日時，取資料庫中交易日之前日K的最新日期（不分市場）。資料庫完全沒有日K時沒有參考交易日，不做檢查。
+- **參考交易日**：通常是這次執行的同步找到的最近交易日（`cli.run()` 傳給 `MarketContext` 的 `latest_trading_day`）。交易日曆是上市日K報表（`sync.py` 的 `CALENDAR_DATASET`）：從交易日前一天往回逐一查各個平日，有資料的日子才算交易日，回「沒有資料」的日子當作假日。如果在找到第一個交易日之前，有某一天抓取失敗（連線錯誤或解析錯誤），程式無法確認那天是不是交易日，同步回報會把失敗的日子中最新的一天記在 `latest_unresolved_day`，`cli.run()` 改以這一天作為參考交易日。這時資料庫中所有的日K、法人、融資與 `market_daily` 都落後它，全部視為過期，讀這些資料的步驟都顯示無資料，終端機摘要的同步問題第一行會直接說明。沒有同步（`--skip-sync`）或同步沒找到交易日時，取資料庫中交易日之前日K的最新日期（不分市場）。資料庫完全沒有日K時沒有參考交易日，不做檢查。實際用了哪一天，記在執行紀錄的 `reference_day`。
 - 以股票所屬的市場（上市或上櫃）判斷，下列查詢在該市場的資料落後參考交易日時回空表：
   - `bars()`：該市場交易日之前最新的日K日期早於參考交易日。
   - `institutional()`、`margin()`：該市場最新的法人或融資報表日早於參考交易日（融資原本另有一條：該股最新一列必須在其市場最新的融資報表日）。
@@ -168,7 +168,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 - `valuation()`（本益比）不做這個檢查：它取該股最新一筆估值，用當天的收盤價與本益比反推近四季每股盈餘（EPS），再以現價重算本益比。近四季 EPS 只在新一季財報公布時才改變，不會每天變動，所以估值舊幾天不影響結果。同步只補最近 5 個交易日的估值（`sync.py` 的 `DATASETS`）。
 - 月營收（`revenue()`）也沒有日期上限。
 
-同步有錯誤或缺最近一個交易日的資料時，選股仍然完成（依設計文件第 9 節「執行繼續，但在輸出開頭列出缺漏的資料集」），結束碼是 5。
+同步有錯誤或缺最近一個交易日的資料時，選股仍然完成（依設計文件第 9 節「執行繼續，但在輸出開頭列出缺漏的資料集」），結束碼是 5。這條規則抓不到的情況列在第 9 節「已知限制」。
 
 ### 執行紀錄
 
@@ -182,7 +182,8 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `session_date` | 報價所屬的交易日 |
 | `stale_quotes` | 報價日期是否不是執行當天（加了 `--allow-stale-quotes`） |
 | `market_time` | 交給 `MarketContext` 的盤中時間；`stale_quotes` 為 true 時是交易日 13:30 |
-| `sync` | `skipped`（是否略過同步）、`errors`、`missing_latest`、`latest_trading_day`（參考交易日，沒有同步時為 null） |
+| `reference_day` | `MarketContext` 實際使用的參考交易日：同步傳入的那一天，或沒有傳入時由日K推得的日期；資料庫沒有日K時為 null |
+| `sync` | `skipped`（是否略過同步）、`errors`、`missing_latest`、`latest_trading_day`（同步找到的最近交易日，沒有同步或沒找到時為 null）、`latest_unresolved_day`（交易日曆無法確認的最新一天，沒有時為 null） |
 | `quotes` | `requested`、`returned`、`missing_ids`、`coverage`（各市場的涵蓋率） |
 | `candidates` | `total`、`by_market`（各市場檔數） |
 | `steps` | 每一步的 `step`、`name`、`on_no_data`、`input`、`output`、`no_data` |
@@ -208,7 +209,13 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
    - `tests/screener/strategies/test_strategies.py` 的 `test_left_has_eleven_steps_in_legacy_order`、`test_right_has_seven_steps_in_legacy_order`、`test_no_data_policies_follow_the_rulings`：它們把步驟清單與每步的無資料處理寫死成舊程式的樣子，證明新清單和舊程式一模一樣。
    - 整條策略的等價比對：`tests/screener/equivalence/test_pipeline_equivalence.py` 的 `test_step_by_step_counts_match_legacy`，以及全市場版 `tests/screener/equivalence/test_full_market.py` 的 `test_full_market_matches_legacy`（平常跳過）。它們拿 `module.STEPS` 一步一步對照舊程式的流水線（`legacy.py` 的 `run_legacy_pipeline`），全市場版還會檢查「舊流水線與新策略的步驟數不同」。
 
-   新增步驟代表刻意偏離舊程式，處理方式是：(a) 更新上面三個測試中寫死的清單，並在測試的說明中寫下這一步沒有舊程式對應；(b) 在兩個等價測試中，凡是用 `module.STEPS` 去對照舊程式的地方（建立 `window`、`names`、呼叫 `_new_steps`，以及全市場版的比對 2 迴圈），改用「排除新步驟後的清單」（例如 `[step for step in module.STEPS if step.screener_cls is not 新篩選器]`），讓比較的仍是與舊程式相同的那幾步；新步驟本身的正確性由第 2 點的單元測試負責。不要為了讓測試通過而改動 `EXPECTED_WINDOW_EXCLUDED` 或比對的容許上限。
+   新增步驟代表刻意偏離舊程式，處理方式是：
+   - (a) 更新 `test_strategies.py` 那三個測試中寫死的清單（類別順序與 `on_no_data`），並在測試的說明中寫下這一步沒有舊程式對應。
+   - (b) 在兩個等價測試的函式開頭各加一行 `steps = [step for step in module.STEPS if step.screener_cls is not 新篩選器]`（排除新步驟後的清單，也就是與舊程式相同的那幾步），再把該函式內所有的 `module.STEPS` 換成 `steps`：
+     - `test_pipeline_equivalence.py` 的 `test_step_by_step_counts_match_legacy`：呼叫 `_new_steps` 的那一行、建立 `window` 的那一行，以及右側檢查 `outcome.compared_steps == len(module.STEPS)` 的那一行（約第 117 行）。
+     - `test_full_market.py` 的 `test_full_market_matches_legacy`：建立 `window` 與 `names` 的兩行、呼叫 `_new_steps` 的一行、`assert len(legacy_alone) == len(module.STEPS)` 的一行，以及比對 2 的 `zip(module.STEPS, names, legacy_alone)` 迴圈。
+   - 同一個檔案中的 `test_each_step_matches_its_screener_on_all_candidates`、`test_chained_steps_match_screeners_applied_by_hand` 不需要改：它們只檢查策略執行器的接線，不和舊程式比，會連新步驟一起驗證。`_missing_market_cap` 用到 `module.STEPS` 只是檢查有沒有換手率步驟，也不需要改。
+   - 新步驟本身的正確性由第 2 點的單元測試負責。不要為了讓測試通過而改動 `EXPECTED_WINDOW_EXCLUDED` 或比對的容許上限。
 
 ### 新增一個資料來源（以接永豐 Shioaji 的即時報價為例）
 
@@ -337,5 +344,10 @@ venv/bin/python scripts/build_equivalence_fixture.py
 
 - 已下市的股票不會從 `stock_info` 移除（同步只新增或更新），所以每天「有請求但沒有報價」的代號會慢慢變多；它們會出現在 `missing_ids`，也計入報價涵蓋率的分母。
 - 「交易日 12:30–15:00 不要執行」這條規則（`scripts/` 中會連網的程式與報價存檔指令）只是約定，寫在說明文字裡，程式不會阻止。
-- 中止的執行（結束碼 2、3、4）不留下任何檔案，只有終端機訊息與結束碼；未處理的例外以結束碼 1 結束，也沒有執行紀錄。
+- 中止的執行（結束碼 2、3、4）不留下 CSV 或執行紀錄，只有終端機訊息與結束碼（結束碼 2 之前的第一次同步可能已寫入資料庫）；未處理的例外以結束碼 1 結束，也沒有執行紀錄。
+- 過期判定（第 5 節「過期的資料」）抓不到下列情況：
+  - 交易所對一個真正的交易日回了「沒有資料」的空回應時，交易日曆會把那天當成假日，不會有任何警示，選股用的是到前一個交易日的資料。要分辨這種情況和真正的假日，需要第二個交易日曆來源。
+  - `market_daily` 中前一交易日的那一列，如果只有期貨報表寫入、現貨金額是空的，日期規則看不出現貨已經過期；不過外資動向的文字仍會顯示現貨資料不足。
+  - 過去某一天一直抓取失敗時，每次執行都會重抓，所以結束碼 5 與警示會天天出現，直到那天的資料補齊為止。
+  - 加 `--skip-sync` 時，資料庫已經好幾天沒有同步也不會被發現（執行紀錄只記錄「略過同步」）。
 - 估值（`valuation()`）與月營收（`revenue()`）沒有過期檢查，理由見第 5 節「過期的資料」。

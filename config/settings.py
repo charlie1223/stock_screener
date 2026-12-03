@@ -166,3 +166,14 @@ SCREENING_PARAMS.update({
     "holders_max_age_days": 21,              # 集保最新一週比交易日早超過 21 個日曆天即視為過期（無資料）
     "quote_min_coverage": 0.9,               # 即時報價每個市場的取得比例下限，低於此值中止選股
 })
+
+# ---- 大盤環境（子專案 2）：只呈現數字，不影響選股。定義見 docs/superpowers/specs/2026-12-03-market-environment-design.md 第 4 節 ----
+SCREENING_PARAMS.update({
+    "env_ma_periods": [20, 60, 240],         # 站上均線比例看的均線
+    "env_high_low_days": 250,                # 一年新高／新低：當天與之前 249 個交易列比
+    "env_turnover_avg_days": 20,             # 成交量能：成交金額 ÷ 之前 20 個交易日的平均
+    "env_margin_change_days": 5,             # 融資增減的多日視窗（報表日）
+    "env_foreign_sum_days": [5, 20],         # 外資累計買賣超的視窗（交易日）
+    "env_percentile_days": 250,              # 相對位置最多看過去幾個交易日
+    "env_percentile_min_days": 60,           # 歷史少於這個天數不給相對位置
+})

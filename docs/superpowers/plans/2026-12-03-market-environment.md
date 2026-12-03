@@ -943,7 +943,7 @@ git commit -m "feat: MarketContext 提供整張日K、融資合計與大盤資�
 
 ### Task 5: 計算模組與參數
 
-這個任務的程式與測試已經由計畫作者在暫存區實際執行過（25 個測試通過，`-W error`；在本機真實資料庫上計算一次約 1 秒）。請照抄，不要重新設計；若照抄後有測試失敗，停下來回報，不要改測試的預期值。
+這個任務的程式與測試已經由計畫作者在暫存區實際執行過（26 個測試通過，`-W error`；在本機真實資料庫上計算一次約 1 秒）。請照抄，不要重新設計；若照抄後有測試失敗，停下來回報，不要改測試的預期值。
 
 **Files:**
 - Create: `screener/market/environment.py`
@@ -970,6 +970,7 @@ git commit -m "feat: MarketContext 提供整張日K、融資合計與大盤資�
 ```python
 """大盤環境計算的測試：小參數、手算得出來的樣本；不讀資料庫、不連網。"""
 import math
+from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -1275,6 +1276,33 @@ def test_margin_gap_day_does_not_break_metrics():
     # 少了 12-01 那一天：單日增減改和 11-30 比（99 − 102），2 日增減往前第 2 個報表日（99 − 100）
     assert twse["detail"]["change_1d"] == pytest.approx(-3e8) and twse["detail"]["change_nd"] == pytest.approx(-1e8)
     assert _item(_compute(margin=margin)[0], "margin", "ALL")["status"] == "ok"
+
+# ---- 從 MarketContext 取資料 ----
+class FakeContext:
+    """只提供 analyze() 會用到的東西。"""
+    quotes, session_date, reference_day, params = QUOTES, SESSION, "2026-12-02", PARAMS
+    as_of = datetime(2026, 12, 3, 11, 15)        # 已交易 135／270 分鐘 = 0.5
+
+    def all_bars(self):
+        return BARS
+
+    def bars_stale(self, market):
+        return market == "TPEX"
+
+    def market_margin(self):
+        return MARGIN
+
+    def market_daily_history(self):
+        return MARKET_DAILY
+
+
+def test_analyze_reads_context_and_scales_turnover_by_elapsed_time():
+    snapshot, history = env.analyze(FakeContext(), intraday=True)
+    assert snapshot["session_date"] == SESSION and snapshot["reference_day"] == "2026-12-02"
+    assert _item(snapshot, "breadth_3", "TPEX")["reason"] == "日K過期"       # ctx.bars_stale 的結果有被用上
+    assert _item(snapshot, "turnover", "TWSE")["detail"]["amount"] == pytest.approx(4_940_000)
+    assert _item(snapshot, "margin", "TWSE")["value"] == pytest.approx(99e8)
+    assert not history.empty
 ```
 
 `tests/screener/market/test_environment_settings.py`：
@@ -1637,7 +1665,7 @@ SCREENING_PARAMS.update({
 - [ ] **Step 4: 執行，確認通過**
 
 Run: `venv/bin/python -m pytest tests/screener/market/ -q -W error`
-Expected: 全部通過（`test_environment.py` 25 個、`test_environment_settings.py` 2 個，加上既有的 `test_index_status.py`、`test_sentiment.py`）。
+Expected: 全部通過（`test_environment.py` 26 個、`test_environment_settings.py` 2 個，加上既有的 `test_index_status.py`、`test_sentiment.py`）。
 
 - [ ] **Step 5: 完整測試後 commit**
 

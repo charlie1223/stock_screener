@@ -14,6 +14,7 @@ from __future__ import annotations
 import pandas as pd
 
 from screener.strategies.runner import RunResult
+from screener.reports import market_env as market_env_report
 
 WIDTH = 60
 MISSING_QUOTES_SHOWN = 10
@@ -94,6 +95,18 @@ def _market_lines(index_status: dict) -> list[str]:
     return lines
 
 
+def _env_lines(snapshot: dict) -> list[str]:
+    return _section(market_env_report.TITLE) + market_env_report.render_lines(snapshot)
+
+
+def render_market_env(snapshot: dict, sync_report) -> str:
+    """market 指令的輸出：同步狀況在最前面，接著是大盤環境區塊。"""
+    lines = ["=" * WIDTH, "  大盤環境", "=" * WIDTH]
+    lines += _sync_lines(sync_report)
+    lines += _env_lines(snapshot)
+    return "\n".join(lines)
+
+
 def _step_lines(result: RunResult) -> list[str]:
     lines = _section("逐步篩選")
     for s in result.stats:
@@ -154,13 +167,16 @@ def _final_lines(final: pd.DataFrame) -> list[str]:
 
 
 def render_summary(strategy_name: str, result: RunResult, sync_report, sentiment: dict, index_status: dict,
-                   *, missing_quote_ids=()) -> str:
-    """sync_report 為 None 表示本次略過同步；missing_quote_ids 是有請求但沒有報價的代號。"""
+                   *, missing_quote_ids=(), market_env: dict | None = None) -> str:
+    """sync_report 為 None 表示本次略過同步；missing_quote_ids 是有請求但沒有報價的代號；
+    market_env 是大盤環境的 snapshot，None 表示不顯示該區塊。"""
     lines = ["=" * WIDTH, f"  {strategy_name}", "=" * WIDTH]
     lines += _sync_lines(sync_report)
     lines += _missing_quote_lines(tuple(missing_quote_ids))
     lines += _sentiment_lines(sentiment)
     lines += _market_lines(index_status)
+    if market_env is not None:
+        lines += _env_lines(market_env)
     lines += _step_lines(result)
     lines += _final_lines(result.final)
     return "\n".join(lines)

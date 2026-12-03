@@ -158,3 +158,32 @@ def test_summary_says_plainly_when_the_calendar_could_not_confirm_the_latest_day
     assert "集保、本益比、月營收不受影響" in line and "所有歷史資料" not in line
     assert text.index(line) < text.index("缺最近一個交易日的資料集")      # 放在同步問題的最前面
     assert "交易日曆" not in console.render_summary(NAME, _result(), SyncReport(), SENTIMENT, SAFE_INDEX)
+
+
+# ---- 大盤環境區塊（子專案 2） ----
+ENV_SNAPSHOT = {"session_date": "2026-12-03", "intraday": True, "reference_day": "2026-12-02", "items": [
+    {"key": "advance", "market": "TWSE", "status": "ok", "reason": None, "value": 0.5, "percentile": 40,
+     "history_days": 250, "timing": "intraday", "data_date": "2026-12-03", "detail": {"up": 5, "down": 4, "flat": 1}},
+]}
+
+
+def test_summary_without_market_env_has_no_env_section():
+    text = console.render_summary(NAME, _result(), SyncReport(), SENTIMENT, SAFE_INDEX)
+    assert "大盤環境" not in text
+
+
+def test_summary_puts_market_env_between_index_status_and_steps():
+    text = console.render_summary(NAME, _result(), SyncReport(), SENTIMENT, SAFE_INDEX, market_env=ENV_SNAPSHOT)
+    index = text.index("大盤/OTC 均線狀態監控")
+    section = text.index("大盤環境（只呈現數字，不影響選股）")
+    steps = text.index("逐步篩選")
+    assert index < section < steps
+    assert "    上漲率：50.0%（漲 5／跌 4／平 1）｜近 250 日第 40 百分位｜盤中" in text
+
+
+def test_render_market_env_lists_sync_state_then_section():
+    report = SyncReport(missing_latest=["twse_margin_total"])
+    text = console.render_market_env(ENV_SNAPSHOT, report)
+    assert text.index("缺最近一個交易日的資料集：twse_margin_total") < text.index("大盤環境（只呈現數字，不影響選股）")
+    assert "【上市】" in text and "逐步篩選" not in text
+    assert "已略過資料同步" in console.render_market_env(ENV_SNAPSHOT, None)

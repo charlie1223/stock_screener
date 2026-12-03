@@ -17,14 +17,14 @@ import numpy as np
 import pandas as pd
 
 
-def _jsonable(value):
-    """遞迴轉成 json 可直接寫出的值。"""
+def to_jsonable(value):
+    """遞迴轉成 json 可直接寫出的值（大盤環境的輸出也用這個函式）。"""
     if isinstance(value, dict):
-        return {str(key): _jsonable(item) for key, item in value.items()}
+        return {str(key): to_jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple, set)):
-        return [_jsonable(item) for item in value]
+        return [to_jsonable(item) for item in value]
     if isinstance(value, np.ndarray):
-        return [_jsonable(item) for item in value.tolist()]
+        return [to_jsonable(item) for item in value.tolist()]
     if isinstance(value, np.generic):
         value = value.item()
     if value is None or value is pd.NA or value is pd.NaT:
@@ -40,6 +40,6 @@ def write_run_record(record: dict, out_dir: Path, mode: str, as_of: datetime) ->
     """把 record 寫成 out_dir/run_{mode}_{HHMMSS}.json（時間取自 as_of），回傳檔案路徑。"""
     path = Path(out_dir) / f"run_{mode}_{as_of:%H%M%S}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(_jsonable(record), ensure_ascii=False, indent=2, allow_nan=False)
+    text = json.dumps(to_jsonable(record), ensure_ascii=False, indent=2, allow_nan=False)
     path.write_text(text + "\n", encoding="utf-8")
     return path

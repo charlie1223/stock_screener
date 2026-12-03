@@ -37,3 +37,8 @@ def test_converts_numpy_pandas_and_nan_to_json_values(tmp_path):
         "a": 3, "b": 1.5, "c": None, "d": None, "e": True, "f": None, "g": None, "h": [1, 2], "i": {"5": 2.0},
         "j": [7, None], "k": "2026-12-02T00:00:00", "l": "2026-12-02", "m": "2026-12-03T13:10:05",
     }
+
+
+def test_to_jsonable_is_public_and_converts_nan_and_numpy():
+    import numpy as np
+    assert run_record.to_jsonable({"a": float("nan"), "b": np.int64(3), "c": (1, 2)}) == {"a": None, "b": 3, "c": [1, 2]}

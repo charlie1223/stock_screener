@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -173,6 +174,8 @@ def _market_env(ctx: MarketContext, *, intraday: bool) -> tuple[dict, pd.DataFra
     try:
         snapshot, history = environment.analyze(ctx, intraday=intraday)
         market_env_report.render_lines(snapshot)   # 排不出來的 snapshot 也當成計算失敗，不讓摘要中斷選股
+        # 無法序列化的 snapshot 同樣當成計算失敗，大盤環境檔案與執行紀錄都不會因它寫入失敗
+        json.dumps(run_record.to_jsonable(snapshot), ensure_ascii=False, allow_nan=False)
         return snapshot, history
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}"

@@ -950,3 +950,22 @@ def test_market_command_returns_1_when_writing_fails(tmp_path, sample_db, sample
     assert _market(sample_db, tmp_path / "out", FakeClient(sample_quotes)) == 1
     printed = capsys.readouterr().out
     assert "大盤環境檔案寫入失敗：OSError: 磁碟已滿" in printed and "大盤環境已儲存至" not in printed
+
+
+def test_unserialisable_market_env_becomes_a_failed_snapshot(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch,
+                                                             capsys):
+    def odd_value(ctx, *, intraday):
+        snapshot, history = _unrenderable_snapshot(ctx, intraday=intraday)
+        snapshot["items"] = []
+        snapshot["extra"] = object()            # to_jsonable 原樣保留，json.dumps 會丟 TypeError
+        return snapshot, history
+
+    monkeypatch.setattr(cli.environment, "analyze", odd_value)
+    out = tmp_path / "out"
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == 0
+    folder = out / "20261202"
+    assert (folder / "screener_left_131000.csv").exists()
+    record = _record(out, "20261202", "left", "131000")
+    assert record["exit_code"] == 0
+    assert record["market_env"]["error"].startswith("TypeError: ") and record["market_env"]["items"] == []
+    assert "計算失敗：TypeError" in capsys.readouterr().out

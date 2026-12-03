@@ -47,6 +47,8 @@ def replay(store_path, out_dir, quotes: Quotes, modes=MODES) -> dict[str, int]:
     """各模式跑一次，回傳 {模式: 結束碼}。輸出在 out_dir/<交易日 YYYYMMDD>/。"""
     if Path(store_path).resolve() == Path(settings.DATA_STORE_PATH).resolve():
         raise SystemExit("請指定資料庫的複本，不要直接用正式資料庫")
+    if not Path(store_path).is_file():
+        raise SystemExit(f"資料庫不存在：{store_path}")
     as_of = datetime.combine(date.fromisoformat(quotes.session_date), REPLAY_TIME)
     return {
         mode: cli.run(mode, as_of=as_of, store_path=Path(store_path), output_root=Path(out_dir), client=None,
@@ -72,6 +74,11 @@ def _same(path_a: Path, path_b: Path) -> bool:
 def compare(dir_a, dir_b) -> list[str]:
     """回傳差異說明；空清單表示兩次的名單與每步計數完全相同。"""
     dir_a, dir_b = Path(dir_a), Path(dir_b)
+    missing = [f"資料夾不存在：{folder}" for folder in (dir_a, dir_b) if not folder.is_dir()]
+    if missing:
+        return missing
+    if not any(_list_files(folder, mode) for folder in (dir_a, dir_b) for mode in MODES):
+        return ["兩邊都沒有可比較的檔案（資料夾層級是否正確？）"]
     differences = []
     for mode in MODES:
         files_a, files_b = _list_files(dir_a, mode), _list_files(dir_b, mode)

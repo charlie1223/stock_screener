@@ -79,3 +79,46 @@ def test_compare_reports_missing_file(tmp_path, sample_db, quotes):
     folder = quotes.session_date.replace("-", "")
     (tmp_path / "b" / folder / "screener_left_131000.csv").unlink()
     assert any("檔案清單不同" in text for text in replay_run.compare(tmp_path / "a" / folder, tmp_path / "b" / folder))
+
+
+def test_compare_reports_nonexistent_directory(tmp_path):
+    missing = tmp_path / "missing"
+    differences = replay_run.compare(missing, missing)
+    assert differences and any(str(missing) in text for text in differences)
+
+
+def test_compare_reports_two_empty_directories(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert replay_run.compare(tmp_path / "a", tmp_path / "b") != []
+
+
+def test_compare_reports_folder_one_level_too_high(tmp_path, sample_db, quotes):
+    replay_run.replay(sample_db, tmp_path / "a", quotes)
+    replay_run.replay(sample_db, tmp_path / "b", quotes)
+    assert replay_run.compare(tmp_path / "a", tmp_path / "b") != []
+
+
+def test_cli_compare_of_empty_directories_exits_nonzero(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    assert replay_run.main(["compare", str(tmp_path / "a"), str(tmp_path / "b")]) != 0
+
+
+def test_compare_detects_order_only_difference(tmp_path, sample_db, quotes):
+    replay_run.replay(sample_db, tmp_path / "a", quotes)
+    replay_run.replay(sample_db, tmp_path / "b", quotes)
+    folder = quotes.session_date.replace("-", "")
+    step = sorted((tmp_path / "b" / folder / "steps_right_131000").glob("step_01_*.csv"))[0]
+    frame = pd.read_csv(step, encoding="utf-8-sig", dtype={"stock_id": str})
+    assert len(frame) >= 2 and frame.loc[0, "stock_id"] != frame.loc[1, "stock_id"]
+    frame.iloc[[1, 0] + list(range(2, len(frame)))].to_csv(step, index=False, encoding="utf-8-sig")
+    differences = replay_run.compare(tmp_path / "a" / folder, tmp_path / "b" / folder)
+    assert any(step.name in text for text in differences)
+
+
+def test_replay_refuses_missing_database(tmp_path, quotes):
+    missing = tmp_path / "nowhere" / "market.db"
+    with pytest.raises(SystemExit, match="不存在"):
+        replay_run.replay(missing, tmp_path / "out", quotes)
+    assert not missing.exists()

@@ -43,7 +43,7 @@ def test_lines_show_value_position_and_timing():
     assert "    上漲率：55.1%（漲 580／跌 420／平 52）｜近 250 日第 35 百分位｜盤中" in lines
     assert "    一年新高：6 檔（可比較 1054 檔）｜歷史不足（51 日），不比較｜盤中" in lines
     assert "    成交量能：1.04 倍（今日估 4,500 億／近期日均 4,335 億）｜近 250 日第 56 百分位｜估算" in lines
-    assert ("    融資餘額：4,341.8 億（單日 +1.3 億 +0.03%；5 日 -52.0 億 -1.18%）｜近 250 日第 8 百分位｜前一交易日 2026-12-02"
+    assert ("    融資餘額：4,341.8 億（單日 +1.3 億 +0.03%；5 日 -52.0 億 -1.18%）｜5 日增減幅近 250 日第 8 百分位｜前一交易日 2026-12-02"
             in lines)
 
 
@@ -94,3 +94,51 @@ def test_write_market_env_overwrites_and_skips_csv_without_history(tmp_path):
     failed = {"session_date": "2026-12-03", "error": "RuntimeError: x", "items": []}
     json_path, csv_path = market_env.write_market_env(failed, pd.DataFrame(), out)
     assert csv_path is None and json.loads(json_path.read_text(encoding="utf-8"))["error"] == "RuntimeError: x"
+
+
+# ---- 修正第 1 輪：融資相對位置、整日資料日期、過期日期、history=None ----
+FULL_DAY_SNAPSHOT = {"session_date": "2026-12-03", "intraday": False, "reference_day": "2026-12-03", "items": [
+    _item("breadth_240", value=0.1938, percentile=13, history_days=61, timing="full_day",
+          detail={"above": 205, "eligible": 1058, "excluded": 31}),
+    _item("advance", value=0.5512, timing="full_day", detail={"up": 580, "down": 420, "flat": 52}),
+    _item("turnover", value=1.0381, percentile=56, timing="estimate",
+          detail={"amount": 4.5e11, "average": 4.335e11, "estimated": True}),
+]}
+
+
+def test_margin_position_is_the_n_day_change_percentile():
+    (line,) = [text for text in market_env.render_lines(SNAPSHOT) if "4,341.8 億" in text]
+    assert "｜5 日增減幅近 250 日第 8 百分位｜" in line
+    (first_day,) = [text for text in market_env.render_lines(SNAPSHOT) if "1,312.5 億" in text]
+    assert "｜歷史不足（0 日），不比較｜" in first_day
+
+
+def test_full_day_snapshot_shows_the_trading_day():
+    lines = market_env.render_lines(FULL_DAY_SNAPSHOT)
+    assert ("    站上 240 日線：19.4%（205/1058 檔，另 31 檔歷史不足未計）｜近 61 日第 13 百分位｜整日 2026-12-03"
+            in lines)
+    assert "    上漲率：55.1%（漲 580／跌 420／平 52）｜近 250 日第 35 百分位｜整日 2026-12-03" in lines
+    assert ("    成交量能：1.04 倍（今日估 4,500 億／近期日均 4,335 億）｜近 250 日第 56 百分位｜整日估算 2026-12-03"
+            in lines)
+
+
+def test_intraday_estimate_stays_plain_and_missing_intraday_key_counts_as_intraday():
+    turnover = [text for text in market_env.render_lines(SNAPSHOT) if "成交量能" in text][0]
+    assert turnover.endswith("｜估算")
+    no_flag = {key: value for key, value in FULL_DAY_SNAPSHOT.items() if key != "intraday"}
+    turnover = [text for text in market_env.render_lines(no_flag) if "成交量能" in text][0]
+    assert turnover.endswith("｜估算")
+
+
+def test_no_data_with_latest_date_shows_it():
+    stale = _item("foreign_60", status="no_data", reason="外資買賣超過期", percentile=None, history_days=0,
+                  timing="prev_day", data_date=None, detail={"latest_date": "2026-11-28"})
+    snapshot = {**SNAPSHOT, "items": [stale, NO_DATA]}
+    lines = market_env.render_lines(snapshot)
+    assert "    外資近 60 日累計：無資料（外資買賣超過期，最新 2026-11-28）" in lines
+    assert "    站上 20 日線：無資料（日K過期）" in lines
+
+
+def test_write_market_env_accepts_none_history(tmp_path):
+    json_path, csv_path = market_env.write_market_env(SNAPSHOT, None, tmp_path)
+    assert csv_path is None and json_path.exists() and not (tmp_path / "market_env.csv").exists()

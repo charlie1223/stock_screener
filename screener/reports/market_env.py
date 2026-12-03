@@ -58,19 +58,32 @@ def _value_text(item: dict) -> str:
 
 def _position_text(item: dict) -> str:
     if item["percentile"] is not None:
-        return f"近 {item['history_days']} 日第 {item['percentile']} 百分位"
+        position = f"近 {item['history_days']} 日第 {item['percentile']} 百分位"
+        if item["key"] == "margin":   # 融資的百分位是 N 日增減幅的位置，不是餘額本身
+            return f"{item['detail']['days']} 日增減幅{position}"
+        return position
     if item["key"].startswith("foreign_") and item["detail"]["days"] < item["detail"]["of"]:
         return "未滿日數，不比較"
     return f"歷史不足（{item['history_days']} 日），不比較"
 
 
-def _line(item: dict) -> str:
+def _timing_text(item: dict, intraday: bool) -> str:
+    """時點文字；整日與前一交易日的資料標出是哪一天，非盤中的估算標成「整日估算 日期」。"""
+    timing = item["timing"]
+    if timing == "estimate":
+        return TIMING_LABELS[timing] if intraday else f"整日估算 {item['data_date']}"
+    if timing in ("full_day", "prev_day"):
+        return f"{TIMING_LABELS[timing]} {item['data_date']}"
+    return TIMING_LABELS[timing]
+
+
+def _line(item: dict, intraday: bool = True) -> str:
     label = _label(item["key"])
     if item["status"] != "ok":
-        return f"    {label}：無資料（{item['reason']}）"
-    timing = TIMING_LABELS[item["timing"]]
-    if item["timing"] == "prev_day":
-        timing += f" {item['data_date']}"
+        latest = (item.get("detail") or {}).get("latest_date")
+        suffix = f"，最新 {latest}" if latest else ""
+        return f"    {label}：無資料（{item['reason']}{suffix}）"
+    timing = _timing_text(item, intraday)
     return f"    {label}：{_value_text(item)}｜{_position_text(item)}｜{timing}"
 
 
@@ -79,25 +92,28 @@ def render_lines(snapshot: dict) -> list[str]:
     if snapshot.get("error"):
         return [f"  計算失敗：{snapshot['error']}"]
     items = snapshot["items"]
+    intraday = snapshot.get("intraday", True)   # 沒有 intraday 鍵時視為盤中
     lines = []
     for market, label in MARKET_LABELS.items():
         lines.append(f"  【{label}】")
-        lines += [_line(i) for i in items if i["market"] == market and not i["key"].startswith("foreign_")]
+        lines += [_line(i, intraday) for i in items
+                  if i["market"] == market and not i["key"].startswith("foreign_")]
     foreign = [i for i in items if i["key"].startswith("foreign_")]
     if foreign:
         lines.append("  【外資（僅上市）】")
-        lines += [_line(i) for i in foreign]
+        lines += [_line(i, intraday) for i in foreign]
     return lines
 
 
-def write_market_env(snapshot: dict, history: pd.DataFrame, out_dir: Path) -> tuple[Path, Path | None]:
-    """寫出 out_dir/market_env.json 與 market_env.csv（每次覆寫），回傳兩個路徑；history 為空時不寫 CSV，第二個為 None。"""
+def write_market_env(snapshot: dict, history: pd.DataFrame | None, out_dir: Path) -> tuple[Path, Path | None]:
+    """寫出 out_dir/market_env.json 與 market_env.csv（每次覆寫），回傳兩個路徑；
+    history 為 None 或空時不寫 CSV，第二個為 None。"""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / ENV_JSON
     text = json.dumps(to_jsonable(snapshot), ensure_ascii=False, indent=2, allow_nan=False)
     json_path.write_text(text + "\n", encoding="utf-8")
-    if history.empty:
+    if history is None or history.empty:
         return json_path, None
     csv_path = out_dir / ENV_CSV
     history.to_csv(csv_path, index=False, encoding="utf-8-sig")

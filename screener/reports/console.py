@@ -1,6 +1,7 @@
 """終端機摘要：一次執行的結果整理成一段文字，由 cli 印出。
 
-順序：資料同步的缺漏與錯誤（最前面）→ 即時報價缺漏 → 外資動向 → 大盤均線 → 逐步篩選 → 最終結果。
+順序：資料同步的缺漏與錯誤（最前面）→ 即時報價缺漏 → 外資動向 → 大盤均線 → 大盤環境（有傳入 market_env 時）
+→ 逐步篩選 → 最終結果。大盤環境區塊的排版在 screener/reports/market_env.py（新功能，不沿用舊程式）。
 各段文字沿用舊程式：
 - 外資動向：src/pipeline.py:347-372（_print_foreign_sentiment）
 - 大盤均線：src/pipeline.py:90-134（print_market_status）

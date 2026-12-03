@@ -408,3 +408,78 @@ def test_without_bars_and_without_latest_trading_day_no_staleness_check_is_made(
 def test_reference_day_is_latest_bar_before_session_or_the_given_day(stale_store):
     assert _stale_ctx(stale_store).reference_day == "2026-12-02"
     assert _stale_ctx(stale_store, latest_trading_day="2026-12-01").reference_day == "2026-12-01"
+
+
+# ---- 大盤環境用的讀取入口（子專案 2） ----
+BAR_COLUMNS_ALL = ["date", "stock_id", "market", "open", "high", "low", "close", "volume", "value"]
+NO_QUOTES = pd.DataFrame(columns=["stock_id"])
+
+
+@pytest.fixture
+def env_store(tmp_path):
+    """上市日K到 12-02、上櫃只到 12-01；融資合計與 market_daily 各有一列落在 session 當天（不得被讀到）。"""
+    s = Store(tmp_path / "env.db")
+    s.upsert("daily_bars", pd.DataFrame([
+        ["2026-12-01", "2330", "TWSE", 10, 11, 9, 10.5, 100, 1e6],
+        ["2026-12-02", "2330", "TWSE", 11, 12, 10, 11.5, 200, 2e6],
+        ["2026-12-03", "2330", "TWSE", 99, 99, 99, 99.0, 999, 9e6],
+        ["2026-12-01", "6488", "TPEX", 50, 51, 49, 50.0, 30, 1e5],
+    ], columns=BAR_COLUMNS_ALL))
+    s.upsert("market_margin", pd.DataFrame({
+        "date": ["2026-12-01", "2026-12-02", "2026-12-03"], "market": ["TWSE"] * 3,
+        "margin_amount": [1e11, 2e11, 9e11], "margin_units": [1.0, 2.0, 9.0]}))
+    s.upsert("market_daily", pd.DataFrame({
+        "date": ["2026-11-27", "2026-11-30", "2026-12-01", "2026-12-03"], "foreign_spot_net": [1e9, 2e9, 3e9, 9e9]}))
+    yield s
+    s.close()
+
+
+def test_all_bars_returns_every_stock_before_session(env_store):
+    ctx = MarketContext(env_store, NO_QUOTES, SESSION, AS_OF, params={})
+    frame = ctx.all_bars()
+    assert list(frame.columns) == BAR_COLUMNS_ALL
+    assert sorted(zip(frame["date"], frame["stock_id"])) == [
+        ("2026-12-01", "2330"), ("2026-12-01", "6488"), ("2026-12-02", "2330")]
+
+
+def test_all_bars_shares_the_read_with_bars(env_store, monkeypatch):
+    ctx = MarketContext(env_store, NO_QUOTES, SESSION, AS_OF, params={})
+    reads = []
+    original = env_store.read
+
+    def counting_read(table, **kwargs):
+        reads.append(table)
+        return original(table, **kwargs)
+
+    monkeypatch.setattr(env_store, "read", counting_read)
+    ctx.bars("2330", 2)
+    ctx.all_bars()
+    ctx.all_bars()
+    assert reads.count("daily_bars") == 1
+
+
+def test_bars_stale_is_judged_per_market(env_store):
+    ctx = MarketContext(env_store, NO_QUOTES, SESSION, AS_OF, params={}, latest_trading_day="2026-12-02")
+    assert ctx.bars_stale("TWSE") is False
+    assert ctx.bars_stale("TPEX") is True           # 上櫃只到 12-01
+    assert ctx.bars_stale("OTHER") is True          # 完全沒有資料的市場
+    newest = MarketContext(env_store, NO_QUOTES, SESSION, AS_OF, params={})
+    assert newest.bars_stale("TPEX") is True        # 沒有傳入時，參考交易日是全表最新的 12-02
+
+
+def test_bars_stale_is_false_without_any_reference_day(tmp_path):
+    empty = Store(tmp_path / "empty.db")
+    try:
+        ctx = MarketContext(empty, NO_QUOTES, SESSION, AS_OF, params={})
+        assert ctx.reference_day is None and ctx.bars_stale("TWSE") is False
+    finally:
+        empty.close()
+
+
+def test_market_margin_and_market_daily_history_exclude_session_day(env_store):
+    ctx = MarketContext(env_store, NO_QUOTES, SESSION, AS_OF, params={}, latest_trading_day="2026-12-02")
+    assert ctx.market_margin()["date"].tolist() == ["2026-12-01", "2026-12-02"]
+    history = ctx.market_daily_history()
+    # 最新一列（12-01）早於參考交易日也照樣回傳：過期與否由大盤環境自己逐項判斷
+    assert history["date"].tolist() == ["2026-11-27", "2026-11-30", "2026-12-01"]
+    assert ctx.market_daily(days=2).empty           # 既有方法的行為不變

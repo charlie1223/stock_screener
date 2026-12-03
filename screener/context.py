@@ -48,6 +48,7 @@ class MarketContext:
         self._history_end = (date.fromisoformat(session_date) - timedelta(days=1)).isoformat()
         self._quotes_by_id = quotes.set_index("stock_id").to_dict("index") if not quotes.empty else {}
         self._groups: dict[str, dict[str, pd.DataFrame]] = {}
+        self._frames: dict[str, pd.DataFrame] = {}
         self._report_dates: dict[str, dict[str | None, list[str]]] = {}
         self._latest_trading_day = latest_trading_day
 
@@ -56,6 +57,7 @@ class MarketContext:
         if table not in self._groups:
             end = self._history_end if date_column == "date" else None
             frame = self.store.read(table, end=end, date_column=date_column)
+            self._frames[table] = frame
             self._groups[table] = {stock_id: group for stock_id, group in frame.groupby("stock_id", sort=False)}
             if table in ("daily_bars", "institutional", "margin"):
                 # 報表日期：各市場（None 為全表）在 session 前出現過的日期，由舊到新
@@ -185,3 +187,28 @@ class MarketContext:
         if reference is not None and not rows.empty and rows["date"].iloc[-1] < reference:
             return rows.iloc[0:0]
         return rows
+
+    # ---- 大盤環境用：整張表的讀取入口（不依股票切分） ----
+    def all_bars(self) -> pd.DataFrame:
+        """session 之前的全部日K（長表）。與 bars() 共用同一次讀取；不做過期過濾，請搭配 bars_stale()。
+        回傳的是快取本身，呼叫端不得就地修改。"""
+        self._by_stock("daily_bars")
+        return self._frames["daily_bars"]
+
+    def bars_stale(self, market: str) -> bool:
+        """該市場的日K在 session 之前的最新日期早於參考交易日（或完全沒有資料）時為 True；
+        沒有參考交易日時一律 False。"""
+        reference = self.reference_day
+        if reference is None:
+            return False
+        self._by_stock("daily_bars")
+        dates = self._report_dates["daily_bars"].get(market, [])
+        return not dates or dates[-1] < reference
+
+    def market_margin(self) -> pd.DataFrame:
+        """session 之前的全部全市場融資合計（market_margin）。"""
+        return self.store.read("market_margin", end=self._history_end)
+
+    def market_daily_history(self) -> pd.DataFrame:
+        """session 之前的全部大盤資料列。與 market_daily() 不同：不限筆數，也不因最新一列過期而回空表。"""
+        return self.store.read("market_daily", end=self._history_end)

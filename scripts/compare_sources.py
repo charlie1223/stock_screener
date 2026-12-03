@@ -7,7 +7,7 @@
 - 每檔以匿名方式（不帶 token、不帶 Authorization、不讀 .env 與任何環境變數）向 FinMind 查
   近 60 個交易日的日K、三大法人、融資融券，以及近 400 天的財報（算近四季 EPS），每檔 4 次請求，
   請求之間至少間隔 1 秒。
-- 遇到 HTTP 402、403、429 立刻停止，不重試，回報已完成的檔數。
+- 遇到 HTTP 402、403、429（HTTP 狀態碼或 JSON 回應中的 status）立刻停止，不重試，回報已完成的檔數。
 - FinMind 對某個資料集拒絕匿名查詢（回應 status 不是 200）時，記下訊息，之後不再查這個資料集。
 
 比對規則：
@@ -66,6 +66,23 @@ class StopAll(Exception):
     """FinMind 回 402/403/429：立刻停止全部請求。"""
 
 
+def _status_code(raw) -> int | None:
+    """JSON 回應中的 status（整數或數字字串）轉成整數；無法轉換時回 None。"""
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def pe_price(stock_id: str, quotes: pd.DataFrame, local_bars: pd.DataFrame) -> float | None:
+    """本益比比對用的價格：報價存檔的價格；存檔沒有（停牌等）時用本機最後收盤價；兩者都沒有時回 None。"""
+    if stock_id in quotes.index:
+        return float(quotes.loc[stock_id, "price"])
+    if local_bars.empty:
+        return None
+    return float(local_bars["close"].iloc[-1])
+
+
 class FinMind:
     def __init__(self):
         self.session = requests.Session()
@@ -92,6 +109,8 @@ class FinMind:
             self.refused[dataset] = f"HTTP {response.status_code}：{response.text[:200]}"
             return None
         payload = response.json()
+        if _status_code(payload.get("status")) in STOP_STATUSES:
+            raise StopAll(f"status {payload.get('status')}：{payload.get('msg')}")
         if payload.get("status") not in (200, "200"):
             self.refused[dataset] = f"status {payload.get('status')}：{payload.get('msg')}"
             return None
@@ -281,7 +300,7 @@ def main() -> int:
     finmind = FinMind()
     bars, inst, margin_twse, margin_tpex = Tally("日K"), Tally("三大法人"), Tally("融資（上市）"), Tally("融資（上櫃，參考）")
     zero_rows, short_matches, volume_stats = [0, 0], [0, 0], {}
-    pe_rows, completed, stopped = [], 0, None
+    pe_rows, completed, stopped, no_price = [], 0, None, []
     try:
         for stock_id, market in sample.itertuples(index=False):
             args = (stock_id, start, end)
@@ -302,8 +321,12 @@ def main() -> int:
                 tally = margin_twse if market == "TWSE" else margin_tpex
                 compare_margin(tally, short_matches, stock_id, market, local_margin, remote)
             statements = finmind.get("TaiwanStockFinancialStatements", stock_id, statements_start, end)
-            # 報價存檔中沒有的股票（停牌等）以本機最後收盤價代替
-            price = float(quotes.loc[stock_id, "price"]) if stock_id in quotes.index else float(local_bars["close"].iloc[-1])
+            # 報價存檔中沒有的股票（停牌等）以本機最後收盤價代替；兩者都沒有時這檔不比本益比，只計數
+            price = pe_price(stock_id, quotes, local_bars)
+            if price is None:
+                no_price.append(stock_id)
+                completed += 1
+                continue
             old_eps, old_ratio = old_pe(price, statements)
             new_eps, new_ratio, new_note = new_pe(conn, stock_id, price, session_date)
             pe_rows.append((stock_id, price, old_eps, old_ratio, new_eps, new_ratio, new_note))
@@ -338,6 +361,8 @@ def main() -> int:
         print(f"{stock_id}｜{price}｜{fmt(old_eps)}｜{fmt(old_ratio, 1)}｜{fmt(new_eps)}｜{fmt(new_ratio, 1)}｜"
               f"{note}｜{'是' if cross else ''}")
     print(f"跨越門檻（新舊通過結果不同）：{crossing} / {len(pe_rows)} 檔")
+    if no_price:
+        print(f"沒有價格（報價存檔與本機日K都沒有）而未比本益比：{len(no_price)} 檔（{'、'.join(no_price)}）")
     return 1 if stopped else 0
 
 

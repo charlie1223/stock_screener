@@ -45,11 +45,18 @@
    csv_report.py  → data/output_v2/YYYYMMDD/screener_{left|right}_HHMMSS.csv
                     data/output_v2/YYYYMMDD/steps_{left|right}_HHMMSS/step_NN_名稱.csv、summary.csv
                     data/output_v2/YYYYMMDD/foreign_sentiment.csv
+   run_record.py  → data/output_v2/YYYYMMDD/run_{left|right}_HHMMSS.json（執行紀錄，見第 5 節的「執行紀錄」）
    console.py     → 終端機摘要
    discord.py     → Discord 通知（只有加 --notify 才會發送）
 ```
 
-整個流程由 `screener/cli.py` 的 `run()` 串起來，順序是：開資料庫 → 取公司清單 → 取即時報價 → 檢查報價日期 → 同步歷史資料 → 建 `MarketContext` → 外資與大盤判讀 → 跑策略 → 寫 CSV → 印摘要 →（可選）發通知。
+整個流程由 `screener/cli.py` 的 `run()` 串起來，順序是：開資料庫 → 取公司清單 → 取即時報價 → 檢查報價（日期、是否已開盤、各市場涵蓋率）→ 同步歷史資料 → 建 `MarketContext` → 外資與大盤判讀 → 跑策略 → 寫 CSV → 印摘要 →（可選）發通知 → 寫執行紀錄。
+
+取得報價後有三道檢查。中止時不寫任何檔案，也不會同步歷史資料（第一次執行、為了取得公司清單而做的那次同步除外）：
+
+- **報價日期不是今天**：預設中止（結束碼 3）。加 `--allow-stale-quotes` 時以報價日期當作交易日繼續；這時報價是一整天的資料，所以交給 `MarketContext` 的盤中時間固定是**交易日當天 13:30**，量比不會依執行當下的時間放大（清晨執行時若用執行時間，已交易時間比例會落到下限 0.1，量比被放大約 10 倍）。終端機會印出「盤中時間以 … 13:30 計算」。輸出資料夾、檔名、通知與執行紀錄的時間仍用真正的執行時間。
+- **報價日期是今天但還沒開盤**（執行時間早於 09:00）：這時 mis 給的是盤前狀態、沒有成交，一律中止（結束碼 3），`--allow-stale-quotes` 也不能略過。
+- **某個市場的報價太少**：公司清單中每個市場（上市、上櫃）各自計算「取得報價的檔數 ÷ 請求的檔數」，任一市場低於 `config/settings.py` 的 `quote_min_coverage`（0.9）就印出各市場的數字並中止（結束碼 4），避免只用一個市場選股。平常每天約有 9 檔沒有報價（停牌、下市），遠低於這個門檻。
 
 執行方式：
 
@@ -61,7 +68,20 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 
 `run` 的其他選項：`--allow-stale-quotes`（報價日期不是今天時，以報價日期當作交易日繼續；非交易時段測試用）、`--skip-sync`（不補資料，直接用資料庫現有內容）、`--notify`（發 Discord）。
 
-`run` 的結束碼：0 正常；2 資料庫沒有公司清單；3 報價日期不是今天且沒有加 `--allow-stale-quotes`；4 取不到即時報價。`sync` 有同步錯誤時回 1。
+`run` 的結束碼：
+
+| 結束碼 | 意思 | 有沒有寫檔 |
+|---|---|---|
+| 0 | 正常完成 | CSV 與執行紀錄 |
+| 2 | 資料庫沒有公司清單（先執行 `sync`） | 沒有 |
+| 3 | 報價日期不是今天且沒有加 `--allow-stale-quotes`，或今天還沒開盤 | 沒有 |
+| 4 | 取不到即時報價，或某個市場的報價涵蓋率低於 `quote_min_coverage` | 沒有 |
+| 5 | 選股完成、檔案照常寫出，但這次同步有錯誤或有資料集缺最近一個交易日（終端機摘要最前面、執行紀錄與 Discord 通知都會列出） | CSV 與執行紀錄 |
+| 1 | 程式丟出未處理的例外（Python 預設的結束碼，終端機有 traceback） | 視中斷位置而定 |
+
+`--skip-sync` 時沒有同步，所以不會因為同步而回 5。`sync` 子指令有同步錯誤時回 1。
+
+`run()` 另有一個關鍵字參數 `fetch_quotes`：取即時報價的函式，簽章是 `(client, stocks) -> Quotes`，預設是 `screener.data.providers.realtime.fetch_quotes`。指令列（`main()`）目前沒有傳這個參數，所以用的是預設的 mis 報價。換報價來源的做法見第 6 節。
 
 ## 3. 各層職責與檔案對照
 
@@ -70,7 +90,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | 檔案 | 做什麼 | 依賴 |
 |---|---|---|
 | `screener/cli.py` | 指令入口；全專案唯一讀取現在時間的地方（`main()`），也只在這裡載入 `.env` | 幾乎所有模組、`config/settings.py` |
-| `screener/context.py` | `MarketContext`：篩選器查資料的唯一入口，只給「交易日之前」的歷史與當天的即時報價 | `data/store.py` |
+| `screener/context.py` | `MarketContext`：篩選器查資料的唯一入口，只給「交易日之前」的歷史與當天的即時報價；落後的資料當成無資料（見第 5 節「過期的資料」） | `data/store.py` |
 | `screener/data/schema.py` | 資料表欄位、單位、主鍵定義；日期與數字的轉換函式；「普通股＝4 碼數字」的規則；大盤代理 ETF（0050、006201） | 無 |
 | `screener/data/store.py` | `Store`：SQLite 讀寫（`upsert`、`read`、`dates`、`log_sync` 等） | `schema.py` |
 | `screener/data/sync.py` | `sync()`：找出缺的交易日並補抓；`DATASETS` 列出所有資料集與各自的歷史長度 | providers、`store.py` |
@@ -84,7 +104,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/indicators/moving_average.py` | 均線、均線斜率、多頭排列 | 無 |
 | `screener/indicators/rsi.py` | RSI | 無 |
 | `screener/indicators/swing.py` | 波段低點、底底高次數 | 無 |
-| `screener/indicators/volume.py` | 量比、盤中已交易時間比例、連續縮量 | 無 |
+| `screener/indicators/volume.py` | 量比、盤中已交易時間比例（連續縮量的計算在篩選器 `VolumeShrinkScreener` 裡） | 無 |
 | `screener/screeners/base.py` | 篩選器基底類別 `Screener`、判斷結果 `Verdict`、整批結果 `ScreenResult` | 無 |
 | `screener/screeners/fundamentals.py` | 市值、營收成長、本益比 | `base.py` |
 | `screener/screeners/trend.py` | 當日漲幅、均線多頭排列、底底高、回調狀態、RSI | `base.py`、indicators |
@@ -97,8 +117,9 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/market/index_status.py` | 大盤與櫃買的均線狀態與警示 | `schema.py` |
 | `screener/reports/csv_report.py` | 最終結果、逐步結果、`summary.csv`、外資動向 CSV | `strategies/runner.py` |
 | `screener/reports/console.py` | 終端機摘要 | `strategies/runner.py` |
-| `screener/reports/discord.py` | Discord 通知 | 無 |
-| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用 | 無 |
+| `screener/reports/discord.py` | Discord 通知；同步有問題時訊息第一行是「⚠️ 資料警示」 | 無 |
+| `screener/reports/run_record.py` | 執行紀錄 `run_{mode}_HHMMSS.json` 的寫檔（內容由 `cli.py` 組成） | 無 |
+| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）與 `quote_min_coverage`（報價涵蓋率下限） | 無 |
 
 ## 4. 四條設計規則與理由
 
@@ -131,7 +152,47 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 - `foreign_holding` 與 `margin` 的限額目前只存不用，留給之後的功能。
 - `market_daily` 的兩個欄位由兩個來源分別寫入；`Store.upsert()` 只覆蓋傳進來的欄位，所以兩者不會互相清掉。
 - 外資現貨買賣超（BFI82U）不接受日期參數，只能拿到最近一個交易日，所以這一欄沒有歷史；只有在每天執行同步時才會逐日累積。
-- 第一次建立資料庫（300 個交易日）約需 945 個請求、程式計時約 25 分鐘；之後每天的增量同步只需數十秒。
+- 第一次建立資料庫（300 個交易日）約需 945 個請求、程式計時約 25 分鐘。之後的實測（2026-12-03 清晨，見驗證報告）：左側一次執行全部 30.65 秒，其中同步送出 10 個請求；右側 21.82 秒，同步沒有送出請求。兩者都含全市場即時報價的 20 批請求。盤中正式執行時要補前一交易日的各報表，請求數會比這兩次多，還沒有實測。
+- 同步時某個資料集遇到非預期的例外（例如報表改版造成解析程式 `KeyError`）也不會中斷：記為該日失敗（`sync_log` 的 `error`），寫進同步回報的錯誤清單，其他資料集照常同步，和網路錯誤的處理相同。
+
+### 過期的資料
+
+資料來源停止更新（例如某份報表改版、每天都解析失敗）時，資料庫裡留下的是舊資料。`MarketContext` 不會把舊資料當成現況，而是讓篩選器看到「無資料」，於是該步驟的無資料檔數變多，終端機、`summary.csv` 與執行紀錄都看得到。規則如下（`screener/context.py` 開頭的說明與各方法）：
+
+- **參考交易日**：這次執行的同步找到的最近交易日（`cli.run()` 傳入 `latest_trading_day`）。沒有同步（`--skip-sync`）或同步沒找到交易日時，取資料庫中交易日之前日K的最新日期（不分市場）。資料庫完全沒有日K時沒有參考交易日，不做檢查。
+- 以股票所屬的市場（上市或上櫃）判斷，下列查詢在該市場的資料落後參考交易日時回空表：
+  - `bars()`：該市場交易日之前最新的日K日期早於參考交易日。
+  - `institutional()`、`margin()`：該市場最新的法人或融資報表日早於參考交易日（融資原本另有一條：該股最新一列必須在其市場最新的融資報表日）。
+  - `market_daily()`：最新一列早於參考交易日，外資動向因此顯示「資料不足」。
+- `holders()`（集保，每週一份）：該股最新一週比交易日早超過 `holders_max_age_days`（21）個日曆天時回空表。
+- `valuation()`（本益比）不做這個檢查：它取該股最新一筆估值，用當天的收盤價與本益比反推近四季每股盈餘（EPS），再以現價重算本益比。近四季 EPS 只在新一季財報公布時才改變，不會每天變動，所以估值舊幾天不影響結果。同步只補最近 5 個交易日的估值（`sync.py` 的 `DATASETS`）。
+- 月營收（`revenue()`）也沒有日期上限。
+
+同步有錯誤或缺最近一個交易日的資料時，選股仍然完成（依設計文件第 9 節「執行繼續，但在輸出開頭列出缺漏的資料集」），結束碼是 5。
+
+### 執行紀錄
+
+每次走到輸出階段的執行（結束碼 0 或 5）都會在輸出資料夾寫一份 `run_{left|right}_HHMMSS.json`（UTF-8、中文不轉義；`screener/reports/run_record.py`）。它讓之後的程式或網頁不必重跑就能讀到這次執行的狀態，也讓「資料不完整」「非交易時段執行」留下紀錄。欄位：
+
+| 欄位 | 內容 |
+|---|---|
+| `schema_version` | 目前是 1 |
+| `mode`、`strategy_name` | `left`／`right`，策略顯示名稱 |
+| `as_of` | 真正的執行時間（ISO 格式） |
+| `session_date` | 報價所屬的交易日 |
+| `stale_quotes` | 報價日期是否不是執行當天（加了 `--allow-stale-quotes`） |
+| `market_time` | 交給 `MarketContext` 的盤中時間；`stale_quotes` 為 true 時是交易日 13:30 |
+| `sync` | `skipped`（是否略過同步）、`errors`、`missing_latest`、`latest_trading_day`（參考交易日，沒有同步時為 null） |
+| `quotes` | `requested`、`returned`、`missing_ids`、`coverage`（各市場的涵蓋率） |
+| `candidates` | `total`、`by_market`（各市場檔數） |
+| `steps` | 每一步的 `step`、`name`、`on_no_data`、`input`、`output`、`no_data` |
+| `final` | `count`、`stock_ids`（依輸出順序） |
+| `sentiment`、`index_status` | 外資動向與大盤均線的判讀結果 |
+| `files` | `final_csv`、`steps_dir`（相對於輸出資料夾的路徑） |
+| `exit_code` | 0 或 5 |
+| `notify` | `requested`（是否加了 `--notify`）、`sent`（是否發送成功；沒有要求時為 null）。發送失敗只會印一行提示，不改變結束碼 |
+
+紀錄中沒有任何環境變數或 webhook 網址。數值缺值寫成 `null`，不會出現 `NaN`。中止的執行（結束碼 2、3、4）不寫紀錄，只有終端機訊息與結束碼。
 
 ## 6. 常見工作怎麼做
 
@@ -143,6 +204,11 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
    - 需要計算的指標放進 `screener/indicators/`，保持篩選器只做判斷。
 2. 在 `tests/screener/screeners/` 寫測試，至少要有通過、淘汰、無資料三種案例。
 3. 加進策略的步驟清單（見下）。若新欄位要出現在 CSV，要加進 `screener/reports/csv_report.py` 的欄位白名單。
+4. **加進 `left.STEPS` 或 `right.STEPS` 之後，有幾個測試會刻意失敗**，這是預期的：
+   - `tests/screener/strategies/test_strategies.py` 的 `test_left_has_eleven_steps_in_legacy_order`、`test_right_has_seven_steps_in_legacy_order`、`test_no_data_policies_follow_the_rulings`：它們把步驟清單與每步的無資料處理寫死成舊程式的樣子，證明新清單和舊程式一模一樣。
+   - 整條策略的等價比對：`tests/screener/equivalence/test_pipeline_equivalence.py` 的 `test_step_by_step_counts_match_legacy`，以及全市場版 `tests/screener/equivalence/test_full_market.py` 的 `test_full_market_matches_legacy`（平常跳過）。它們拿 `module.STEPS` 一步一步對照舊程式的流水線（`legacy.py` 的 `run_legacy_pipeline`），全市場版還會檢查「舊流水線與新策略的步驟數不同」。
+
+   新增步驟代表刻意偏離舊程式，處理方式是：(a) 更新上面三個測試中寫死的清單，並在測試的說明中寫下這一步沒有舊程式對應；(b) 在兩個等價測試中，凡是用 `module.STEPS` 去對照舊程式的地方（建立 `window`、`names`、呼叫 `_new_steps`，以及全市場版的比對 2 迴圈），改用「排除新步驟後的清單」（例如 `[step for step in module.STEPS if step.screener_cls is not 新篩選器]`），讓比較的仍是與舊程式相同的那幾步；新步驟本身的正確性由第 2 點的單元測試負責。不要為了讓測試通過而改動 `EXPECTED_WINDOW_EXCLUDED` 或比對的容許上限。
 
 ### 新增一個資料來源（以接永豐 Shioaji 的即時報價為例）
 
@@ -155,8 +221,15 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 - `stocks` 有 `stock_id`、`market`（`TWSE`／`TPEX`）兩欄。
 - 回傳 `Quotes(frame, session_date, missing_ids)`：`frame` 的欄位是 `QUOTE_COLUMNS`（`stock_id`、`stock_name`、`price`、`open`、`high`、`low`、`volume`（張）、`prev_close`、`change_pct`（%）、`market`）；`session_date` 是報價所屬交易日（`YYYY-MM-DD`）；`missing_ids` 是有請求但沒有報價的代號。
 - 失敗時丟 `ProviderError`（或其子類別），呼叫端會以結束碼 4 中止，不會用不完整的報價選股。
+- 新的來源要填的就是 `Quotes` 這三個欄位（`screener/data/providers/realtime.py` 的 `Quotes`）：`frame` 的欄位與單位同上（成交量是張、漲跌幅是 %、`market` 只能是 `TWSE` 或 `TPEX`）；`session_date` 決定交易日，`run()` 用它判斷報價是不是今天的；`missing_ids` 可以是空的 tuple，但最好列出有請求卻沒有報價的代號，終端機與執行紀錄會顯示。
 
-接 Shioaji 的做法：新增 `screener/data/providers/shioaji.py`，實作一個同樣簽章、同樣回傳 `Quotes` 的函式（`client` 參數可改為 Shioaji 的連線物件），把 Shioaji 的單位與格式在這個檔案裡轉成上面的欄位與單位。然後修改 `screener/cli.py` 的 `run()` 中取報價的那一行（目前是 `realtime.fetch_quotes(client, stocks)`），改呼叫新函式。篩選器、`MarketContext`、輸出都不需要改。
+接 Shioaji 的做法：`run()` 已經有替換報價來源的參數 `fetch_quotes`（見第 2 節）。
+
+1. 新增 `screener/data/providers/shioaji.py`，寫一個 `fetch_quotes(client, stocks) -> Quotes` 的函式，把 Shioaji 的單位與格式在這個檔案裡轉成上面的欄位與單位。
+2. `run()` 呼叫它時傳入的 `client` 是同步用的 HTTP 連線（`HttpClient`），同步歷史資料仍然靠它；Shioaji 的連線物件不要取代它，而是由這個函式自己持有（例如在 `main()` 建好連線，用 `functools.partial` 或閉包把連線帶進函式，忽略傳入的 `client`）。
+3. 在 `screener/cli.py` 的 `main()` 呼叫 `run(...)` 時加上 `fetch_quotes=新函式`。
+
+篩選器、`MarketContext`、輸出、報價涵蓋率的檢查都不需要改。
 
 若是新增歷史資料的來源（例如另一份每日報表）：在 provider 中寫 `fetch_xxx(client, date: str) -> pd.DataFrame`，欄位符合 `schema.py` 的資料表定義；假日或尚未發布丟 `NoDataError`，格式不符丟 `FormatError`；再到 `screener/data/sync.py` 的 `DATASETS` 加一個 `Dataset(名稱, 資料表, fetch 函式, history_days=..., kind="daily" 或 "latest")`。如果需要新的資料表，先在 `schema.py` 的 `TABLES` 定義（`Store` 開啟時會自動建表），再在 `MarketContext` 加一個讀取方法給篩選器用。
 
@@ -175,7 +248,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 
 ## 7. 各資料來源的已知怪癖
 
-以下整理自 `screener/data/providers/` 各檔案的註解與文件字串。
+以下大多整理自 `screener/data/providers/` 各檔案的程式、註解與文件字串；標「（設計文件）」的幾點來自設計文件 `docs/superpowers/specs/2026-12-03-new-core-design.md` 第 7 節的實測紀錄，程式裡沒有對應的註解。
 
 **共通**
 - 證交所網站（`www.twse.com.tw`）對連續請求較敏感，`HttpClient` 對它的請求間隔是 2 秒，其他主機 1 秒；連線失敗或 HTTP 非 200 重試 2 次（`screener/data/providers/base.py`）。
@@ -197,8 +270,8 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 - 外資持股比例走 OpenAPI，只有最新一日。
 
 **集保（`tdcc.py`）**
-- 只提供最新一週、不接受日期參數；代號欄有補空白（例如 `"2330  "`）。
-- 第 15 級是 1,000,001 股以上，第 16 級是差異數調整，第 17 級是合計。
+- 只提供最新一週、不接受日期參數（`tdcc.py` 的 `fetch_holders` 只帶 `id=1-5`）；代號欄有補空白，例如 `"2330  "`（設計文件 7.2 節；程式以 `clean_id` 去除）。
+- 第 15 級是 1,000,001 股以上，第 16 級是差異數調整，第 17 級是合計（設計文件 7.3 節，以台積電 2026-11-27 的資料核對）。
 
 **期交所（`taifex.py`）**
 - 回應是 HTML 表格，多層欄位；「臺股期貨／外資」列的未平倉多空淨額口數在第 13 欄（從 0 起算）。
@@ -212,10 +285,10 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 - 部分 4 碼 ETF（例如 0050–0061 中的 8 檔）查不到發行股數，市值與換手率會是無資料。
 
 **即時報價（`realtime.py`）**
-- 上市與上櫃用同一個介面，代號前綴 `tse_`／`otc_`；每批 100 檔（約 400 檔會因網址過長被拒）。
+- 上市與上櫃用同一個介面，代號前綴 `tse_`／`otc_`；每批 100 檔（`fetch_quotes` 的 `batch_size`）。一批 400 檔會因網址過長被拒（HTTP 414，設計文件 7.5 節）。
 - 成交價 `z` 為 `-`（尚未成交）時，依序改用最佳買價、昨收。
 - 對不認得的代號（例如已下市）回一個沒有名稱、交易所、日期的佔位元素，列入 `missing_ids`。
-- 回應的 `d` 是報價所屬交易日。非交易時段會回前一個交易日的收盤資料；約早上 8、9 點起改為當天盤前狀態（日期是當天、沒有成交價）。`run()` 預設要求 `d` 等於執行當天。
+- 回應的 `d` 是報價所屬交易日。非交易時段會回前一個交易日的收盤資料；約早上 8、9 點起改為當天盤前狀態（日期是當天、沒有成交價）。`run()` 預設要求 `d` 等於執行當天，而且執行時間早於 09:00 時一律中止（見第 2 節）。
 - 盤中（13:00–13:25）的實際行為尚未在交易時段實測過。
 
 ## 8. 測試
@@ -226,7 +299,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 venv/bin/python -m pytest tests/ -q
 ```
 
-測試不連網，也不讀寫正式資料庫 `data/store/market.db`。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`）。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
+測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`）；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
 
 ### 等價測試是什麼
 
@@ -258,4 +331,11 @@ venv/bin/python scripts/build_equivalence_fixture.py
 
 ### 資料源比對
 
-`scripts/compare_sources.py` 抽 30 檔，以匿名方式向 FinMind（舊程式的資料來源）查詢，與本機資料庫的日K、法人、融資逐日比對，並比較新舊兩種本益比算法。會送出約 120 個請求，交易日 12:30–15:00 不要執行。
+`scripts/compare_sources.py` 抽 30 檔，以匿名方式向 FinMind（舊程式的資料來源）查詢，與本機資料庫的日K、法人、融資逐日比對，並比較新舊兩種本益比算法。會送出約 120 個請求，交易日 12:30–15:00 不要執行。FinMind 回 402、403、429（HTTP 狀態碼或 JSON 中的 `status`）時整個比對立刻停止。
+
+## 9. 已知限制
+
+- 已下市的股票不會從 `stock_info` 移除（同步只新增或更新），所以每天「有請求但沒有報價」的代號會慢慢變多；它們會出現在 `missing_ids`，也計入報價涵蓋率的分母。
+- 「交易日 12:30–15:00 不要執行」這條規則（`scripts/` 中會連網的程式與報價存檔指令）只是約定，寫在說明文字裡，程式不會阻止。
+- 中止的執行（結束碼 2、3、4）不留下任何檔案，只有終端機訊息與結束碼；未處理的例外以結束碼 1 結束，也沒有執行紀錄。
+- 估值（`valuation()`）與月營收（`revenue()`）沒有過期檢查，理由見第 5 節「過期的資料」。

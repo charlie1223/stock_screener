@@ -391,3 +391,19 @@ def test_object_dtype_bar_columns_are_coerced_on_a_copy():
         assert _compute(bars=no_high)[0] == _compute(bars=BARS.assign(high=float("nan")))[0]
         assert _compute(bars=as_object)[0] == _compute()[0]
     assert no_high.dtypes.equals(before[0]) and as_object.dtypes.equals(before[1])
+
+
+# ---- 修正第 2 輪 ----
+def test_foreign_stale_even_when_window_has_no_amount():
+    market_daily = MARKET_DAILY.assign(foreign_spot_net=[10e8, 20e8, None, None])   # 只有 11-27、11-30 有金額
+    snapshot, _ = _compute(market_daily=market_daily)
+    for key in ("foreign_2", "foreign_3"):
+        item = _item(snapshot, key, "TWSE")
+        assert item["status"] == "no_data" and item["reason"] == "外資買賣超過期"
+        assert item["detail"] == {"latest_date": "2026-11-30"}
+
+
+def test_foreign_without_any_amount_is_no_foreign_data():
+    snapshot, _ = _compute(market_daily=MARKET_DAILY.assign(foreign_spot_net=None))
+    for key in ("foreign_2", "foreign_3"):
+        assert _item(snapshot, key, "TWSE")["reason"] == "沒有外資買賣超資料"

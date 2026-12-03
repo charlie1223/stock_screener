@@ -244,16 +244,15 @@ def _foreign_items(foreign: pd.DataFrame, reference_day: str | None, params: dic
         if latest is None or (reference_day is not None and latest["date"] != reference_day):
             items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "沒有外資買賣超資料"))
             continue
+        dated = known.loc[known["_has_amount"], "date"]
+        if not latest["_has_amount"] and not dated.empty:
+            # 參考交易日本身沒有外資金額（之前有）：合計不含當天，不能標成該日的資料；先於視窗內天數判斷
+            items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "外資買賣超過期", {"latest_date": dated.iloc[-1]}))
+            continue
         have = int(latest[f"foreign_days_{days}"])
         detail = {"days": have, "of": days}
         if have == 0:
             items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "沒有外資買賣超資料", detail))
-            continue
-        if not latest["_has_amount"]:
-            # 參考交易日本身沒有外資金額：合計不含當天，不能標成該日的資料
-            dated = known.loc[known["_has_amount"], "date"]
-            items.append(_no_data(key, MARKET_TWSE, TIMING_PREV_DAY, "外資買賣超過期",
-                                  {"latest_date": dated.iloc[-1] if not dated.empty else None}))
             continue
         value = float(latest[f"foreign_sum_{days}"])
         # 只和「滿 N 日」的歷史合計比；今天未滿 N 日時不給相對位置

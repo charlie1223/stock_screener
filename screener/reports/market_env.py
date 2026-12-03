@@ -49,7 +49,8 @@ def _value_text(item: dict) -> str:
     if key in ("new_high", "new_low"):
         return f"{value} 檔（可比較 {detail['eligible']} 檔）"
     if key == "turnover":
-        return f"{value:.2f} 倍（今日估 {detail['amount'] / YI:,.0f} 億／近期日均 {detail['average'] / YI:,.0f} 億）"
+        return (f"{value:.2f} 倍（當日估 {detail['amount'] / YI:,.0f} 億／"
+                f"前 {detail['days']} 日均 {detail['average'] / YI:,.0f} 億）")
     if key == "margin":
         return (f"{value / YI:,.1f} 億（單日 {_signed_yi(detail['change_1d'])} {_signed_pct(detail['change_1d_pct'])}；"
                 f"{detail['days']} 日 {_signed_yi(detail['change_nd'])} {_signed_pct(detail['change_nd_pct'])}）")
@@ -107,14 +108,15 @@ def render_lines(snapshot: dict) -> list[str]:
 
 def write_market_env(snapshot: dict, history: pd.DataFrame | None, out_dir: Path) -> tuple[Path, Path | None]:
     """寫出 out_dir/market_env.json 與 market_env.csv（每次覆寫），回傳兩個路徑；
-    history 為 None 或空時不寫 CSV，第二個為 None。"""
+    history 為 None 或空時不寫 CSV、刪掉資料夾裡前一次留下的 CSV（避免和這次的 JSON 對不上），第二個為 None。"""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / ENV_JSON
     text = json.dumps(to_jsonable(snapshot), ensure_ascii=False, indent=2, allow_nan=False)
     json_path.write_text(text + "\n", encoding="utf-8")
-    if history is None or history.empty:
-        return json_path, None
     csv_path = out_dir / ENV_CSV
+    if history is None or history.empty:
+        csv_path.unlink(missing_ok=True)
+        return json_path, None
     history.to_csv(csv_path, index=False, encoding="utf-8-sig")
     return json_path, csv_path

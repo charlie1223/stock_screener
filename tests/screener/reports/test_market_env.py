@@ -18,7 +18,7 @@ BREADTH = _item("breadth_240", value=0.1938, percentile=13, history_days=61,
 ADVANCE = _item("advance", value=0.5512, detail={"up": 580, "down": 420, "flat": 52})
 NEW_HIGH = _item("new_high", value=6, percentile=None, history_days=51, detail={"eligible": 1054, "excluded": 35})
 TURNOVER = _item("turnover", value=1.0381, percentile=56, timing="estimate",
-                 detail={"amount": 4.5e11, "average": 4.335e11, "estimated": True})
+                 detail={"amount": 4.5e11, "average": 4.335e11, "estimated": True, "days": 20})
 MARGIN = _item("margin", value=434_179_602_000.0, percentile=8, timing="prev_day", data_date="2026-12-02",
                detail={"change_1d": 127_164_000.0, "change_1d_pct": 0.000293, "change_nd": -5.2e9,
                        "change_nd_pct": -0.01184, "days": 5})
@@ -42,7 +42,7 @@ def test_lines_show_value_position_and_timing():
     assert "    站上 240 日線：19.4%（205/1058 檔，另 31 檔歷史不足未計）｜近 61 日第 13 百分位｜盤中" in lines
     assert "    上漲率：55.1%（漲 580／跌 420／平 52）｜近 250 日第 35 百分位｜盤中" in lines
     assert "    一年新高：6 檔（可比較 1054 檔）｜歷史不足（51 日），不比較｜盤中" in lines
-    assert "    成交量能：1.04 倍（今日估 4,500 億／近期日均 4,335 億）｜近 250 日第 56 百分位｜估算" in lines
+    assert "    成交量能：1.04 倍（當日估 4,500 億／前 20 日均 4,335 億）｜近 250 日第 56 百分位｜估算" in lines
     assert ("    融資餘額：4,341.8 億（單日 +1.3 億 +0.03%；5 日 -52.0 億 -1.18%）｜5 日增減幅近 250 日第 8 百分位｜前一交易日 2026-12-02"
             in lines)
 
@@ -102,7 +102,7 @@ FULL_DAY_SNAPSHOT = {"session_date": "2026-12-03", "intraday": False, "reference
           detail={"above": 205, "eligible": 1058, "excluded": 31}),
     _item("advance", value=0.5512, timing="full_day", detail={"up": 580, "down": 420, "flat": 52}),
     _item("turnover", value=1.0381, percentile=56, timing="estimate",
-          detail={"amount": 4.5e11, "average": 4.335e11, "estimated": True}),
+          detail={"amount": 4.5e11, "average": 4.335e11, "estimated": True, "days": 20}),
 ]}
 
 
@@ -118,7 +118,7 @@ def test_full_day_snapshot_shows_the_trading_day():
     assert ("    站上 240 日線：19.4%（205/1058 檔，另 31 檔歷史不足未計）｜近 61 日第 13 百分位｜整日 2026-12-03"
             in lines)
     assert "    上漲率：55.1%（漲 580／跌 420／平 52）｜近 250 日第 35 百分位｜整日 2026-12-03" in lines
-    assert ("    成交量能：1.04 倍（今日估 4,500 億／近期日均 4,335 億）｜近 250 日第 56 百分位｜整日估算 2026-12-03"
+    assert ("    成交量能：1.04 倍（當日估 4,500 億／前 20 日均 4,335 億）｜近 250 日第 56 百分位｜整日估算 2026-12-03"
             in lines)
 
 
@@ -142,3 +142,15 @@ def test_no_data_with_latest_date_shows_it():
 def test_write_market_env_accepts_none_history(tmp_path):
     json_path, csv_path = market_env.write_market_env(SNAPSHOT, None, tmp_path)
     assert csv_path is None and json_path.exists() and not (tmp_path / "market_env.csv").exists()
+
+
+# ---- 最終修正波次 ----
+def test_write_market_env_removes_previous_csv_without_history(tmp_path):
+    out = tmp_path / "20261203"
+    _, old_csv = market_env.write_market_env(SNAPSHOT, pd.DataFrame({"date": ["2026-12-02"]}), out)
+    assert old_csv.exists()
+    failed = {"session_date": "2026-12-03", "error": "RuntimeError: x", "items": []}
+    for history in (pd.DataFrame(), None):
+        json_path, csv_path = market_env.write_market_env(failed, history, out)
+        assert csv_path is None and not (out / "market_env.csv").exists()
+        assert json.loads(json_path.read_text(encoding="utf-8"))["error"] == "RuntimeError: x"

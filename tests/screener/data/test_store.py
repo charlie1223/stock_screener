@@ -159,8 +159,6 @@ def test_upsert_rejects_null_primary_key_and_writes_nothing(store, bad_id):
 
 
 def test_primary_key_columns_are_not_null_in_database(store):
-    import sqlite3
-
     with pytest.raises(sqlite3.IntegrityError):
         store._conn.execute("INSERT INTO daily_bars (date, stock_id) VALUES ('2026-12-01', NULL)")
 

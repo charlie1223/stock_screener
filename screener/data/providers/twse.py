@@ -8,7 +8,7 @@ import pandas as pd
 
 from screener.data.providers.base import FormatError, NoDataError, require_fields
 from screener.data.schema import (
-    INDEX_PROXIES, MARKET_TWSE, TABLES, clean_id, is_common_stock, iso_to_compact, roc_to_iso, to_float,
+    INDEX_PROXIES, MARKET_TWSE, TABLES, THOUSAND, clean_id, is_common_stock, iso_to_compact, roc_to_iso, to_float,
 )
 
 BASE = "https://www.twse.com.tw/rwd/zh"
@@ -192,9 +192,6 @@ def parse_margin(payload: dict, date: str) -> pd.DataFrame:
 
 def fetch_margin(client, date: str) -> pd.DataFrame:
     return parse_margin(_get(client, "/marginTrading/MI_MARGN", date, selectType="STOCK"), date)
-
-
-THOUSAND = 1000   # 官方合計以仟元為單位，存進資料庫時換成元
 
 
 # ---- 全市場融資合計 ----

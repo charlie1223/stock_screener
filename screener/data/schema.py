@@ -19,6 +19,8 @@ MARKET_TPEX = "TPEX"
 # 以 ETF 代理大盤與櫃買指數（沿用舊程式做法）
 INDEX_PROXIES = {MARKET_TWSE: "0050", MARKET_TPEX: "006201"}
 
+THOUSAND = 1000   # 官方全市場融資合計以仟元為單位，存進資料庫時換成元
+
 TABLES: dict[str, dict] = {
     "daily_bars": {
         "columns": {

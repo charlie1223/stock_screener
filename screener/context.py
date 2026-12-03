@@ -57,7 +57,8 @@ class MarketContext:
         if table not in self._groups:
             end = self._history_end if date_column == "date" else None
             frame = self.store.read(table, end=end, date_column=date_column)
-            self._frames[table] = frame
+            if table == "daily_bars":           # 整表只留日K（給 all_bars()），其他表只需要分組
+                self._frames[table] = frame
             self._groups[table] = {stock_id: group for stock_id, group in frame.groupby("stock_id", sort=False)}
             if table in ("daily_bars", "institutional", "margin"):
                 # 報表日期：各市場（None 為全表）在 session 前出現過的日期，由舊到新

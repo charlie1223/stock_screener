@@ -969,3 +969,36 @@ def test_unserialisable_market_env_becomes_a_failed_snapshot(tmp_path, sample_db
     assert record["exit_code"] == 0
     assert record["market_env"]["error"].startswith("TypeError: ") and record["market_env"]["items"] == []
     assert "計算失敗：TypeError" in capsys.readouterr().out
+
+
+# ---- 大盤環境最終修正波次 ----
+def test_market_command_help_lists_exit_codes():
+    commands = next(a for a in cli._parser()._actions if a.dest == "command")
+    text = commands.choices["market"].format_help()
+    for code in ("0", "1", "2", "3", "4", "5"):
+        assert f"{code}" in text
+    assert "結束碼" in text and "同步有缺漏" in text and "計算或寫檔失敗" in text
+
+
+def test_session_fields_and_sync_report_type():
+    import dataclasses
+    fields = {f.name: f.type for f in dataclasses.fields(cli._Session)}
+    assert "stocks" not in fields
+    assert fields["sync_report"] == "SyncReport | None"
+
+
+def test_market_env_failure_with_incomplete_sync_still_returns_5(tmp_path, sample_db, sample_quotes, monkeypatch):
+    def boom(ctx, *, intraday):
+        raise KeyError("close")
+
+    report = SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_margin_total"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    monkeypatch.setattr(cli.environment, "analyze", boom)
+    out = tmp_path / "out"
+    folder = out / "20261202"
+    folder.mkdir(parents=True)
+    (folder / "market_env.csv").write_text("date\n2026-12-01\n", encoding="utf-8")   # 前一次執行留下的
+    assert _run("left", sample_db, out, FakeClient(sample_quotes)) == cli.EXIT_INCOMPLETE_DATA == 5
+    assert (folder / "screener_left_131000.csv").exists() and not (folder / "market_env.csv").exists()
+    assert json.loads((folder / "market_env.json").read_text(encoding="utf-8"))["error"] == "KeyError: 'close'"
+    assert _record(out, "20261202", "left", "131000")["exit_code"] == 5

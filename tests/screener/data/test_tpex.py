@@ -434,3 +434,14 @@ def test_fetch_margin_total_requests_balance_report(load):
     assert url == "https://www.tpex.org.tw/www/zh-tw/margin/balance"
     assert params == {"date": "2026/12/02", "id": "", "response": "json"}
     assert df.iloc[0]["margin_amount"] == TPEX_MARGIN_TOTAL_AMOUNT
+
+
+# ---- 大盤環境最終修正波次：缺列 ----
+@pytest.mark.parametrize("drop", ["合計", "融資金"])
+def test_margin_total_missing_summary_row_raises_format_error(load, drop):
+    payload = load("margin_balance_summary")
+    summary = payload["tables"][0]["summary"]
+    payload["tables"][0]["summary"] = [row for row in summary if not row[1].startswith(drop)]
+    assert len(payload["tables"][0]["summary"]) == 1
+    with pytest.raises(FormatError, match="找不到"):
+        tpex.parse_margin_total(payload, DATE)

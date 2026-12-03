@@ -483,3 +483,12 @@ def test_market_margin_and_market_daily_history_exclude_session_day(env_store):
     # 最新一列（12-01）早於參考交易日也照樣回傳：過期與否由大盤環境自己逐項判斷
     assert history["date"].tolist() == ["2026-11-27", "2026-11-30", "2026-12-01"]
     assert ctx.market_daily(days=2).empty           # 既有方法的行為不變
+
+
+# ---- 大盤環境最終修正波次 ----
+def test_only_daily_bars_whole_table_is_kept(report_ctx):
+    report_ctx.institutional("FULL", days=3)
+    report_ctx.margin("OTC")
+    report_ctx.bars("FULL", 2)
+    assert set(report_ctx._frames) == {"daily_bars"}           # 其他表只留分組，不留整表
+    assert report_ctx.all_bars() is report_ctx._frames["daily_bars"]

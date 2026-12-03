@@ -3,6 +3,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
+from screener.data.providers import tpex, twse
 from screener.data.providers.base import NoDataError, ProviderError
 from screener.data.store import Store
 from screener.data.sync import CALENDAR_DATASET, DATASETS, Dataset, sync
@@ -403,3 +404,21 @@ def test_foreign_spot_does_not_overwrite_futures_column(store):
                                        Dataset("twse_foreign_spot_daily", "market_daily", spot, history_days=1)])
     row = store.read("market_daily").iloc[0]
     assert row["foreign_spot_net"] == 7.0 and row["futures_foreign_oi_net"] == -32000.0
+
+
+# ---- 大盤環境最終修正波次 ----
+def test_market_environment_datasets_use_the_matching_fetchers():
+    by_name = {dataset.name: dataset for dataset in DATASETS}
+    assert by_name["twse_margin_total"].fetch is twse.fetch_margin_total
+    assert by_name["tpex_margin_total"].fetch is tpex.fetch_margin_total
+    assert by_name["twse_foreign_spot_daily"].fetch is twse.fetch_foreign_spot
+
+
+def test_futures_dataset_does_not_overwrite_foreign_spot_column(store):
+    store.upsert("market_daily", pd.DataFrame({"date": ["2026-12-02"], "foreign_spot_net": [7.0]}))
+    bars = Recorder("daily_bars")
+    futures = lambda client, date: pd.DataFrame({"date": [date], "futures_foreign_oi_net": [-32000.0]})   # noqa: E731
+    sync(store, None, SESSION, AS_OF, [Dataset(CALENDAR_DATASET, "daily_bars", bars, history_days=1),
+                                       Dataset("taifex_futures_oi", "market_daily", futures, history_days=1)])
+    row = store.read("market_daily").iloc[0]
+    assert row["futures_foreign_oi_net"] == -32000.0 and row["foreign_spot_net"] == 7.0

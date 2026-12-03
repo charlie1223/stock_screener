@@ -28,7 +28,7 @@ from screener.data.providers import realtime
 from screener.data.providers.base import HttpClient, MarketNotOpenError, ProviderError
 from screener.data.schema import is_common_stock
 from screener.data.store import Store
-from screener.data.sync import sync as sync_store
+from screener.data.sync import SyncReport, sync as sync_store
 from screener.market import environment, index_status, sentiment
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
 from screener.strategies import left, right
@@ -95,12 +95,11 @@ def _sync_problems(sync_report) -> list[str]:
 @dataclass
 class _Session:
     """一次執行在選股之前準備好的東西（run 與 market 共用）。"""
-    stocks: pd.DataFrame
     quotes: realtime.Quotes
     stale_quotes: bool
     coverage: dict
     market_time: datetime
-    sync_report: object            # SyncReport；略過同步且不是第一次執行時為 None
+    sync_report: SyncReport | None  # 略過同步且不是第一次執行時為 None
     latest_trading_day: str | None
 
 
@@ -164,7 +163,7 @@ def _prepare(store: Store, *, as_of: datetime, client, allow_stale_quotes: bool,
         sync_report = sync_store(store, client, quotes.session_date, as_of)
         latest_trading_day = sync_report.latest_unresolved_day or (
             sync_report.trading_days[0] if sync_report.trading_days else None)
-    return _Session(stocks=stocks, quotes=quotes, stale_quotes=stale_quotes, coverage=coverage,
+    return _Session(quotes=quotes, stale_quotes=stale_quotes, coverage=coverage,
                     market_time=market_time, sync_report=sync_report, latest_trading_day=latest_trading_day)
 
 
@@ -365,7 +364,9 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
     run_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 通知（網址取自環境變數 {WEBHOOK_ENV}）")
     market_help = "只算大盤環境（市場寬度、上漲率、新高新低、量能、融資、外資累計），不跑選股"
-    market_parser = commands.add_parser("market", help=market_help, description=market_help)
+    market_exit_codes = ("結束碼：0 完成；1 計算或寫檔失敗；2／3／4 與 run 相同的中止"
+                         "（2 沒有公司清單；3 尚未開盤或報價不是今天；4 報價抓取失敗或來源異常）；5 同步有缺漏")
+    market_parser = commands.add_parser("market", help=market_help, description=f"{market_help}。{market_exit_codes}")
     market_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
     market_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
     sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"

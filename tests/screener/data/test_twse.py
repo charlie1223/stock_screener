@@ -402,3 +402,18 @@ def test_fetch_foreign_spot_sends_day_type_and_date(load):
     assert client.calls == [("https://www.twse.com.tw/rwd/zh/fund/BFI82U",
                              {"type": "day", "dayDate": "20261201", "response": "json"})]
     assert df.iloc[0]["date"] == BFI_DATED
+
+
+# ---- 大盤環境最終修正波次：無資料與非數字 ----
+def test_margin_total_without_ok_stat_raises_no_data(load):
+    with pytest.raises(NoDataError, match="很抱歉"):
+        twse.parse_margin_total({"stat": "很抱歉，沒有符合條件的資料!"}, DATE)
+
+
+def test_margin_total_placeholder_balance_raises_format_error(load):
+    payload = load("mi_margn_ms")
+    for row in payload["tables"][0]["data"]:
+        if str(row[0]).startswith("融資金額"):
+            row[5] = "--"
+    with pytest.raises(FormatError, match="不是數字"):
+        twse.parse_margin_total(payload, DATE)

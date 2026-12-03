@@ -494,3 +494,27 @@ def test_margin_percentile_skipped_when_today_n_day_change_is_empty():
 
 def test_turnover_detail_names_average_days():
     assert _item(_compute()[0], "turnover", "TWSE")["detail"]["days"] == 2
+
+
+def test_combined_turnover_percentile_by_hand():
+    snapshot, _ = _compute(elapsed_fraction=0.6)
+    item = _item(snapshot, "turnover", "ALL")
+    # 今天：上市 (100*12 + 50*19 + 10*32)*1000 + 上櫃 20*56*1000 = 3,590,000，÷ 0.6
+    # 每日合計：11-25 到 11-30 各 4 檔 4,000,000；12-01、12-02 有 1103，各 5,000,000
+    # 比前 2 日均：11-27 1.0、11-30 1.0、12-01 1.25、12-02 5/4.5；今天 (3,590,000/0.6)/5,000,000 ≈ 1.197
+    assert item["detail"]["amount"] == pytest.approx(3_590_000 / 0.6)
+    assert item["detail"]["average"] == pytest.approx(5_000_000)
+    assert item["value"] == pytest.approx(3_590_000 / 0.6 / 5_000_000)
+    assert (item["percentile"], item["history_days"]) == (75, 4)          # 4 天中 1.0、1.0、1.111 <= 今天
+
+
+def test_combined_margin_percentile_by_hand():
+    margin = pd.DataFrame({
+        "date": DAYS * 2, "market": ["TWSE"] * 6 + ["TPEX"] * 6,
+        "margin_amount": [100e8, 101e8, 103e8, 102e8, 104e8, 105e8] + [50e8] * 6, "margin_units": 1.0})
+    item = _item(_compute(margin=margin)[0], "margin", "ALL")
+    # 合計 150、151、153、152、154、155 億；2 日增減幅：11-27 3/150、11-30 1/151、12-01 1/153、12-02 3/152
+    assert item["value"] == pytest.approx(155e8) and item["data_date"] == "2026-12-02"
+    assert item["detail"]["change_1d"] == pytest.approx(1e8) and item["detail"]["change_1d_pct"] == pytest.approx(1 / 154)
+    assert item["detail"]["change_nd"] == pytest.approx(3e8) and item["detail"]["change_nd_pct"] == pytest.approx(3 / 152)
+    assert (item["percentile"], item["history_days"]) == (67, 3)          # 3 天中 1/151、1/153 <= 3/152

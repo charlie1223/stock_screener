@@ -6,9 +6,9 @@
 
 ## 目前的狀態（先讀這段）
 
-- 每個交易日由排程自動執行的，**仍然是舊程式 `src/`**（macOS launchd 排程，設定檔由 `scripts/setup_scheduler.py` 產生，名稱為 `com.stockscreener.left`、`com.stockscreener.right`、`com.stockscreener.institutional`）。
-- 新程式目前只能手動執行，結果寫到 `data/output_v2/`，不發 Discord 通知（除非執行時明確加上 `--notify`）。
-- 要不要把排程切換到新程式、什麼時候切換，專案擁有者還沒有決定。切換前不要修改排程、`src/` 或 `.env`。
+- 2026-12-04 起，每個交易日由排程自動執行的是**新程式 `screener/`**：macOS launchd 的 `com.stockscreener.v2.left`（13:15）與 `com.stockscreener.v2.right`（13:20），各執行一次 `screener.cli run --mode <模式> --notify`，結果寫到 `data/output_v2/`，並發 Discord 通知。排程原稿與安裝、停用方式在 `deploy/launchd/`。
+- 舊程式 `src/` 的排程（launchd 的 `com.stockscreener.left`、`right`、`institutional` 與 crontab 兩行）已在同一天依專案擁有者的要求停用，設定檔留有備份（位置寫在 `deploy/launchd/README.md`）。`src/` 的程式碼還在，但不再自動執行；`scripts/setup_scheduler.py` 是舊排程的安裝程式，不要再執行。
+- 修改排程、`.env`，或刪除 `src/` 之前，仍然要先問專案擁有者。
 - 新舊程式共用同一份門檻設定 `config/settings.py`。
 
 ## 1. 這個專案在做什麼
@@ -363,7 +363,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 
 ### 調整門檻
 
-門檻都在 `config/settings.py` 的 `SCREENING_PARAMS`。**新舊程式共用這份設定**：在排程還在跑舊程式的期間，改這裡會同時改變當天下午排程的選股結果。改完之後：
+門檻都在 `config/settings.py` 的 `SCREENING_PARAMS`。**新舊程式共用這份設定**：排程每個交易日下午會用這份設定選股並發通知，改這裡當天就會生效。改完之後：
 
 1. 執行 `venv/bin/python -m pytest tests/ -q`（有些測試以目前的門檻為前提）。
 2. 手動跑一次受影響的策略，對照改動前後每一步的檔數（`summary.csv`）與最終名單。
@@ -488,7 +488,7 @@ venv/bin/python scripts/replay_run.py compare <資料夾 A>/<YYYYMMDD> <資料�
 
 - 已下市的股票不會從 `stock_info` 移除（同步只新增或更新），所以每天「有請求但沒有報價」的代號會慢慢變多；它們會出現在 `missing_ids`，也計入報價涵蓋率的分母。
 - 「交易日 12:30–15:00 不要執行」這條規則（`scripts/` 中會連網的程式與報價存檔指令）只是約定，寫在說明文字裡，程式不會阻止。
-- 同步也不看時段：資料庫缺很多天（例如第一次建立、回補中斷、或歷史長度又被拉長）時，下一次 `run` 會在執行當下把缺的日子全部補抓，即使是在交易日 12:30–15:00。只有同一個資料集連續 5 次抓取失敗才會停。目前排程跑的是舊程式，所以眼前沒有影響；新程式接手排程前要決定怎麼處理（見大盤環境驗證報告「需要你決定的事」）。
+- 同步也不看時段：資料庫缺很多天（例如第一次建立、回補中斷、或歷史長度又被拉長）時，下一次 `run` 會在執行當下把缺的日子全部補抓，即使是在交易日 12:30–15:00。只有同一個資料集連續 5 次抓取失敗才會停。新程式已在 2026-12-04 接手排程，而這個保護還沒有做：資料庫是最新的時候，每次執行只補前一個交易日；只有電腦停機多日之後的第一次執行會受影響。處理方式見大盤環境驗證報告「需要你決定的事」。
 - 中止的執行（結束碼 2、3、4）不留下 CSV 或執行紀錄，只有終端機訊息與結束碼（結束碼 2 之前的第一次同步可能已寫入資料庫）；未處理的例外以結束碼 1 結束，也沒有執行紀錄。
 - 過期判定（第 5 節「過期的資料」）抓不到下列情況：
   - 交易所對一個真正的交易日回了「沒有資料」的空回應時，交易日曆會把那天當成假日，不會有任何警示，選股用的是到前一個交易日的資料。要分辨這種情況和真正的假日，需要第二個交易日曆來源。

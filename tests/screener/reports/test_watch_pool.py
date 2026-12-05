@@ -1,0 +1,75 @@
+"""觀察池輸出（終端機、CSV、JSON）與 Discord 摘要的測試。池子用 helpers.compute_inputs 算出來：
+池子 2330（新進）、1101；剔除 1102、1216、2317；沒有報價，所以沒有 B2。"""
+import json
+from datetime import datetime
+
+import pandas as pd
+
+from screener.reports import discord, watch_pool
+from screener.watch import pool
+from tests.screener.watch.helpers import PARAMS_VALUE, compute_inputs
+
+
+def _result(**overrides):
+    return pool.compute(**compute_inputs(**overrides))
+
+
+def test_render_lines_summary_and_order():
+    lines = watch_pool.render_lines(_result())
+    assert lines[0] == "  參考日 2026-12-02｜今天 2026-12-03（整日）"
+    assert lines[1] == "  ⚠️  上櫃日K過期，這個市場的股票不計入"
+    assert lines[2] == "  池子 2 檔｜新進 1 檔｜剔除 3 檔｜今日 B2 0 檔"
+    assert lines[3] == "  新進：2330"
+    assert lines[4] == "  剔除 1102：3 日平均成交金額 1,000 萬元，低於 2,000 萬元"
+    text = "\n".join(lines)
+    assert text.index("  2330 台積電｜") < text.index("  1101 台泥｜")             # 新進排前面
+    assert "入池 2026-11-30（3+ 天）" in text                                     # 1101 到達 3 天上限
+    assert "B1：外資成立；融資資料不足（沒有融資資料）；大戶資料不足（沒有集保資料）" in text
+    assert "B2 資料不足（今天沒有可用的報價）" in text
+
+
+def test_render_lines_for_an_empty_pool():
+    lines = watch_pool.render_lines(_result(reference_day=None))
+    assert "  池子 0 檔｜新進 0 檔｜剔除 0 檔｜今日 B2 0 檔" in lines and lines[-1] == "  今天池子是空的"
+
+
+def test_write_watch_pool_json_and_csv(tmp_path):
+    json_path, csv_path = watch_pool.write_watch_pool(_result(), PARAMS_VALUE, tmp_path / "20261203")
+    document = json.loads(json_path.read_text(encoding="utf-8"))
+    assert document["schema_version"] == 1
+    assert (document["session_date"], document["reference_day"], document["intraday"]) == ("2026-12-03", "2026-12-02", False)
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 0}
+    assert document["params"]["watch_min_avg_value"] == 2e7 and document["params"]["holders_max_age_days"] == 21
+    assert [row["stock_id"] for row in document["pool"]] == ["2330", "1101"]
+    assert document["pool"][1]["margin_change_pct"] is None                    # NaN 寫成 null
+    assert document["excluded"][1] == {"stock_id": "1216", "name": None, "market": "TWSE", "industry": None,
+                                       "reasons": ["價格可能未還原"], "price_suspect": True}
+    assert len(document["history"]) == 10                                      # 4 + 4 + 2 筆
+    table = pd.read_csv(csv_path, dtype={"stock_id": str})
+    assert table.columns.tolist() == watch_pool.CSV_COLUMNS
+    assert table[["status", "stock_id"]].values.tolist() == [["池中", "2330"], ["池中", "1101"], ["剔除", "1102"],
+                                                             ["剔除", "1216"], ["剔除", "2317"]]
+    assert table.loc[3, "price_suspect"] and table.loc[3, "reasons"] == "價格可能未還原"
+
+
+def test_write_watch_pool_with_an_empty_pool(tmp_path):
+    json_path, csv_path = watch_pool.write_watch_pool(_result(reference_day=None), PARAMS_VALUE, tmp_path)
+    assert json.loads(json_path.read_text(encoding="utf-8"))["pool"] == []
+    assert pd.read_csv(csv_path).columns.tolist() == watch_pool.CSV_COLUMNS
+
+
+def test_watch_payload_summary_and_warning():
+    payload = discord.build_watch_payload(_result(), datetime(2026, 12, 3, 13, 20), sync_problems=["缺 margin"])
+    embed = payload["embeds"][0]
+    assert embed["title"] == "👀 觀察池" and embed["color"] == discord.COLOR_EMPTY
+    assert embed["description"].split("\n") == [
+        "⚠️ 資料警示：缺 margin", "參考日 2026-12-02｜池子 2 檔", "今日 B2 0 檔", "新進 1 檔：2330",
+        "剔除 3 檔：1102、1216、2317", "⚠️ 上櫃日K過期，這個市場的股票不計入"]
+
+
+def test_notify_watch_sends_once_and_needs_a_webhook():
+    sent = []
+    assert discord.notify_watch(_result(), "", post=lambda url, payload: sent.append(payload)) is False and not sent
+    assert discord.notify_watch(_result(), "https://example.invalid/hook",
+                                post=lambda url, payload: sent.append(payload) or 204) is True
+    assert len(sent) == 1

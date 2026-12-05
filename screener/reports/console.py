@@ -16,6 +16,7 @@ import pandas as pd
 
 from screener.strategies.runner import RunResult
 from screener.reports import market_env as market_env_report
+from screener.reports import watch_pool as watch_report
 
 WIDTH = 60
 MISSING_QUOTES_SHOWN = 10
@@ -105,6 +106,16 @@ def render_market_env(snapshot: dict, sync_report) -> str:
     lines = ["=" * WIDTH, "  大盤環境", "=" * WIDTH]
     lines += _sync_lines(sync_report)
     lines += _env_lines(snapshot)
+    return "\n".join(lines)
+
+
+def render_watch(result, sync_report) -> str:
+    """watch 指令的輸出：同步狀況在最前面，接著是觀察池區塊（screener/reports/watch_pool.py 排版）。
+    result 為 None（計算失敗）時只列同步狀況。"""
+    lines = ["=" * WIDTH, f"  {watch_report.TITLE}", "=" * WIDTH]
+    lines += _sync_lines(sync_report)
+    if result is not None:
+        lines += watch_report.render_lines(result)
     return "\n".join(lines)
 
 

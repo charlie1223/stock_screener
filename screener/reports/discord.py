@@ -86,7 +86,11 @@ def notify(final: pd.DataFrame, strategy_name: str, webhook_url: str | None, *,
     if not webhook_url:
         logger.warning("Discord Webhook 網址未設定，不發送通知")
         return False
-    payload = build_payload(final, strategy_name, as_of, sync_problems=sync_problems)
+    return _send(build_payload(final, strategy_name, as_of, sync_problems=sync_problems), webhook_url, post)
+
+
+def _send(payload: dict, webhook_url: str, post) -> bool:
+    """送出一則 webhook；HTTP 204 回 True。網址不出現在 log 與回傳值。"""
     try:
         status = (post or _post)(webhook_url, payload)
     except Exception as exc:
@@ -97,3 +101,33 @@ def notify(final: pd.DataFrame, strategy_name: str, webhook_url: str | None, *,
         return True
     logger.error("Discord 發送失敗：HTTP %s", status)
     return False
+
+
+def build_watch_payload(result, as_of: datetime | None = None, *, sync_problems: list[str] | None = None) -> dict:
+    """觀察池摘要（設計文件第 7 節）：池子檔數、新進、剔除、今日 B2。result 是 screener.watch.pool.WatchResult。"""
+    pool = result.pool
+    new = pool.loc[pool["is_new"].astype(bool), "stock_id"].tolist() if not pool.empty else []
+    b2 = pool.loc[pool["b2"].astype(bool), "stock_id"].tolist() if not pool.empty else []
+    exited = result.excluded["stock_id"].tolist()
+    lines = [f"參考日 {result.reference_day or '無'}｜池子 {len(pool)} 檔"]
+    for label, ids in (("今日 B2", b2), ("新進", new), ("剔除", exited)):
+        lines.append(f"{label} {len(ids)} 檔" + (f"：{'、'.join(ids[:MAX_STOCKS])}{'…' if len(ids) > MAX_STOCKS else ''}"
+                                                 if ids else ""))
+    lines += [f"⚠️ {note}" for note in result.notes]
+    warning = _warning_line(sync_problems)
+    if warning is not None:
+        lines.insert(0, warning)
+    embed = {"title": "👀 觀察池", "description": "\n".join(lines), "color": COLOR_MATCH if b2 else COLOR_EMPTY}
+    if as_of is not None:
+        embed["timestamp"] = as_of.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    embed["footer"] = FOOTER
+    return {"embeds": [embed]}
+
+
+def notify_watch(result, webhook_url: str | None, *, as_of: datetime | None = None,
+                 sync_problems: list[str] | None = None, post=None) -> bool:
+    """送出觀察池摘要；成功回 True。網址為空時不嘗試送出。"""
+    if not webhook_url:
+        logger.warning("Discord Webhook 網址未設定，不發送通知")
+        return False
+    return _send(build_watch_payload(result, as_of, sync_problems=sync_problems), webhook_url, post)

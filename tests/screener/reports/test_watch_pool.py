@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 
 import pandas as pd
+import pytest
 
 from screener.reports import discord, watch_pool
 from screener.watch import pool
@@ -105,3 +106,36 @@ def test_render_lines_marks_labels_without_data():
     assert "｜新進、近期創一年新高資料不足、外資逆勢資料不足、融資逆勢資料不足" in unknown
     assert "資料不足" not in known.split("\n")[-1].split("｜", 1)[-1]
     assert known.endswith("｜外資逆勢")
+
+
+def _broken_csv_frame(result):
+    raise KeyError("status")
+
+
+def test_write_watch_pool_leaves_no_file_when_the_csv_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(watch_pool, "csv_frame", _broken_csv_frame)
+    out = tmp_path / "20261203"
+    with pytest.raises(KeyError):
+        watch_pool.write_watch_pool(_result(), PARAMS_VALUE, out)
+    assert not out.exists() or list(out.iterdir()) == []                       # 沒有 json、csv，也沒有暫存檔
+
+
+def test_write_watch_pool_failure_keeps_the_earlier_files(tmp_path, monkeypatch):
+    out = tmp_path / "20261203"
+    json_path, csv_path = watch_pool.write_watch_pool(_result(), PARAMS_VALUE, out)
+    before = {path.name: path.read_bytes() for path in (json_path, csv_path)}
+    monkeypatch.setattr(watch_pool, "csv_frame", _broken_csv_frame)
+    with pytest.raises(KeyError):
+        watch_pool.write_watch_pool(_result(reference_day=None), PARAMS_VALUE, out)
+    assert {path.name: path.read_bytes() for path in out.iterdir()} == before
+
+
+def test_write_watch_pool_bytes_match_direct_writers(tmp_path):
+    """JSON 是 UTF-8 加結尾換行；CSV 與 DataFrame.to_csv(encoding="utf-8-sig") 直接寫檔逐位元組相同（含 BOM）。"""
+    for result in (_result(), _result(reference_day=None)):
+        json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path / "out")
+        text = json.dumps(watch_pool.to_document(result, PARAMS_VALUE), ensure_ascii=False, indent=2, allow_nan=False)
+        assert json_path.read_bytes() == (text + "\n").encode("utf-8")
+        watch_pool.csv_frame(result).to_csv(tmp_path / "direct.csv", index=False, encoding="utf-8-sig")
+        assert csv_path.read_bytes() == (tmp_path / "direct.csv").read_bytes()
+        assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")

@@ -1114,3 +1114,17 @@ def test_watch_command_help_lists_exit_codes():
     commands = next(a for a in cli._parser()._actions if a.dest == "command")
     text = commands.choices["watch"].format_help()
     assert "結束碼" in text and "計算或寫檔失敗" in text and "同步有缺漏" in text and "--notify" in text
+
+
+def test_watch_command_returns_1_without_files_or_notification_when_writing_fails(tmp_path, sample_db,
+                                                                                 sample_quotes, fake_sync,
+                                                                                 no_watch_notify, monkeypatch,
+                                                                                 capsys):
+    def broken_csv_frame(result):
+        raise OSError("磁碟已滿")
+
+    monkeypatch.setattr(cli.watch_report, "csv_frame", broken_csv_frame)
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes), notify=True) == cli.EXIT_WATCH_FAILED
+    assert _files(out) == [] and no_watch_notify == []
+    assert "觀察池計算或寫檔失敗：OSError: 磁碟已滿" in capsys.readouterr().out

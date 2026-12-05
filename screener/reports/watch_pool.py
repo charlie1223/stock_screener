@@ -115,11 +115,23 @@ def csv_frame(result: WatchResult) -> pd.DataFrame:
 
 
 def write_watch_pool(result: WatchResult, params: dict, out_dir: Path) -> tuple[Path, Path]:
-    """寫出 out_dir/watch_pool.json 與 watch_pool.csv（每次覆寫），回傳兩個路徑。池子是空的也照常寫出。"""
+    """寫出 out_dir/watch_pool.json 與 watch_pool.csv（每次覆寫），回傳兩個路徑。池子是空的也照常寫出。
+    兩個檔案的內容先在記憶體裡全部產生，再寫到同目錄的暫存檔，兩個都寫好才改名成正式檔名；
+    中途失敗時刪掉暫存檔並重新拋出，同一天之前寫好的檔案保持原樣（不留下半套檔案）。"""
     out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     json_path, csv_path = out_dir / WATCH_JSON, out_dir / WATCH_CSV
     text = json.dumps(to_document(result, params), ensure_ascii=False, indent=2, allow_nan=False)
-    json_path.write_text(text + "\n", encoding="utf-8")
-    csv_frame(result).to_csv(csv_path, index=False, encoding="utf-8-sig")
+    contents = {json_path: (text + "\n").encode("utf-8"),
+                csv_path: csv_frame(result).to_csv(index=False).encode("utf-8-sig")}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    temporary = {path: path.with_name(path.name + ".tmp") for path in contents}
+    try:
+        for path, data in contents.items():
+            temporary[path].write_bytes(data)
+        for path, temp in temporary.items():
+            temp.replace(path)
+    except BaseException:
+        for temp in temporary.values():
+            temp.unlink(missing_ok=True)
+        raise
     return json_path, csv_path

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -128,15 +129,23 @@ def _window(table: pd.DataFrame, position: int, params: dict):
     return raw, raw.ffill().bfill(), raw.notna().sum() / (span + 1)
 
 
-def _stale(frame: pd.DataFrame, day: str, label: str) -> dict[str, str]:
-    """各市場在 day 之前（含）最新一筆早於 day 時的原因文字（設計文件第 9 節）。"""
+def _market_dates(frame: pd.DataFrame) -> dict[str, list[str]]:
+    """長表中各市場有資料的日期（不重複、由舊到新），給 _stale 逐日查詢用，不必每天重掃整張長表。"""
+    if frame.empty:
+        return {market: [] for market in MARKETS}
+    return {market: sorted(frame.loc[frame["market"] == market, "date"].dropna().unique()) for market in MARKETS}
+
+
+def _stale(dates_by_market: dict[str, list[str]], day: str, label: str) -> dict[str, str]:
+    """各市場在 day 之前（含）最新一筆早於 day 時的原因文字（設計文件第 9 節）。dates_by_market 是 _market_dates 的結果。"""
     reasons = {}
     for market in MARKETS:
-        dates = frame.loc[(frame["market"] == market) & (frame["date"] <= day), "date"] if not frame.empty else []
-        if len(dates) == 0:
+        dates = dates_by_market.get(market, [])
+        known = bisect_right(dates, day)            # dates[:known] 是 day 之前（含）的日期
+        if known == 0:
             reasons[market] = f"沒有{label}資料"
-        elif dates.max() < day:
-            reasons[market] = f"{label}過期（最新 {dates.max()}）"
+        elif dates[known - 1] < day:
+            reasons[market] = f"{label}過期（最新 {dates[known - 1]}）"
     return reasons
 
 
@@ -246,34 +255,45 @@ def holders_item(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict)
     out = _item_frame(stocks, "holders", ["holders_pct", "holders_rises"])
     out["holders_reason"] = "沒有集保資料"
     weeks, rises = params["watch_holders_weeks"], params["watch_holders_rises"]
-    known = series[series["date"] <= day]
-    today = date.fromisoformat(day)
-    for stock, group in known.groupby("stock_id", sort=False):
-        if stock not in out.index:
-            continue
-        recent = group.tail(weeks)
-        values, dates = recent["pct"].to_numpy(dtype=float), [date.fromisoformat(d) for d in recent["date"]]
-        streak = 0
-        for earlier, later in zip(values[::-1][1:], values[::-1]):
-            if not later > earlier + EPSILON:
-                break
-            streak += 1
-        out.loc[stock, ["holders_pct", "holders_rises"]] = [values[-1], streak]
-        gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
-        if len(values) < weeks:
-            reason = f"週資料只有 {len(values)} 份"
-        elif any(gap > params["watch_holders_max_gap_days"] for gap in gaps):
-            reason = f"相鄰兩週相隔超過 {params['watch_holders_max_gap_days']} 天"
-        elif (today - dates[-1]).days > params["holders_max_age_days"]:
-            reason = f"最新一週 {recent['date'].iloc[-1]} 已過期"
-        elif np.isnan(values).any():
-            reason = "週資料有缺值"
+    known = series[(series["date"] <= day) & series["stock_id"].isin(stocks)]
+    if known.empty:
+        return out
+    # 每股最近 weeks 份（保持原來的先後順序），整批算，不逐股逐格寫入
+    recent = known.groupby("stock_id", sort=False).tail(weeks)
+    by_stock = recent.groupby("stock_id", sort=False)
+    position = by_stock.cumcount()
+    # 比前一週高（任一邊是缺值就不算）；每股第一份沒有前一週，當成中斷
+    rose = recent["pct"] > by_stock["pct"].shift(1) + EPSILON
+    last_break = position.where(~rose).groupby(recent["stock_id"], sort=False).max()
+    count = by_stock.size()
+    streak = count - 1 - last_break                 # 最後一次中斷之後連續增加的次數
+    dates = pd.to_datetime(recent["date"], format="%Y-%m-%d")
+    wide_gap = ((dates - dates.groupby(recent["stock_id"], sort=False).shift(1)).dt.days
+                > params["watch_holders_max_gap_days"]).groupby(recent["stock_id"], sort=False).any()
+    has_nan = recent["pct"].isna().groupby(recent["stock_id"], sort=False).any()
+    latest = recent.drop_duplicates("stock_id", keep="last").set_index("stock_id")
+    age = (pd.Timestamp(date.fromisoformat(day)) - pd.to_datetime(latest["date"], format="%Y-%m-%d")).dt.days
+    values = latest["pct"].to_numpy(dtype=float)
+    pct, rise_count = out["holders_pct"].to_dict(), out["holders_rises"].to_dict()
+    status, reason = out["holders_status"].to_dict(), out["holders_reason"].to_dict()
+    for k, stock in enumerate(latest.index):
+        n, run = int(count[stock]), int(streak[stock])
+        pct[stock], rise_count[stock] = values[k], run
+        if n < weeks:
+            reason[stock] = f"週資料只有 {n} 份"
+        elif wide_gap[stock]:
+            reason[stock] = f"相鄰兩週相隔超過 {params['watch_holders_max_gap_days']} 天"
+        elif age[stock] > params["holders_max_age_days"]:
+            reason[stock] = f"最新一週 {latest['date'].iloc[k]} 已過期"
+        elif has_nan[stock]:
+            reason[stock] = "週資料有缺值"
         else:
-            passed = streak >= rises
-            out.loc[stock, "holders_status"] = PASS if passed else FAIL
-            out.loc[stock, "holders_reason"] = None if passed else f"最後 {rises} 週中只連續增加 {streak} 次"
-            continue
-        out.loc[stock, "holders_reason"] = reason
+            passed = run >= rises
+            status[stock] = PASS if passed else FAIL
+            reason[stock] = None if passed else f"最後 {rises} 週中只連續增加 {run} 次"
+    for column, values_by_stock in (("holders_status", status), ("holders_reason", reason),
+                                    ("holders_pct", pct), ("holders_rises", rise_count)):
+        out[column] = pd.Series([values_by_stock[stock] for stock in stocks], index=stocks, dtype=object)
     return out
 
 
@@ -422,7 +442,9 @@ def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, 
     frame = frame.join(margin_item(tables["margin"], tables["closes"], position, stocks, params))
     frame = frame.join(holders_item(tables["holders"], day, stocks, params))
     for item, label in (("foreign", "外資持股比例"), ("margin", "融資")):
-        reasons = _stale(tables[f"{item}_long"], day, label)
+        # compute() 事先算好各市場的日期；只給長表時（例如直接呼叫本函式）才在這裡算
+        dates = tables[f"{item}_dates"] if f"{item}_dates" in tables else _market_dates(tables[f"{item}_long"])
+        reasons = _stale(dates, day, label)
         for market, reason in reasons.items():
             in_market = frame["market"] == market
             frame.loc[in_market, f"{item}_status"] = NO_DATA
@@ -485,7 +507,8 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
                        .groupby("date", sort=False)}
     tables = {"foreign": wide(foreign, "foreign_pct", calendar), "margin": wide(margin, "margin_balance", calendar),
               "closes": wide(features, "close", calendar).ffill(), "holders": holders_series(holders, params),
-              "foreign_long": foreign, "margin_long": margin}
+              "foreign_long": foreign, "margin_long": margin,
+              "foreign_dates": _market_dates(foreign), "margin_dates": _market_dates(margin)}
     evaluations = {day: _evaluate_day(calendar.index(day), day, features_by_day, tables, set(stale), params)
                    for day in days}
     membership = pd.DataFrame({day: frame["in_pool"] for day, frame in evaluations.items()}).T.reindex(days)
@@ -502,6 +525,7 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     last_close = features.groupby("stock_id")["close"].last()
     factors = today_factors(events, last_close, today, reference_day, session_date)
     rows = []
+    bars_by_stock = features.groupby("stock_id", sort=False)
     for stock in in_pool:
         row = current.loc[stock]
         streak = 0
@@ -509,7 +533,7 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
             if not flag:
                 break
             streak += 1
-        history_rows = features[features["stock_id"] == stock]
+        history_rows = bars_by_stock.get_group(stock)
         scale = float(factors.get(stock, 1.0))
         scaled = history_rows[["high", "low", "close"]] * scale
         scaled["volume"] = history_rows["volume"]

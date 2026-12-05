@@ -21,6 +21,9 @@ INDEX_PROXIES = {MARKET_TWSE: "0050", MARKET_TPEX: "006201"}
 
 THOUSAND = 1000   # 官方全市場融資合計以仟元為單位，存進資料庫時換成元
 
+EVENT_EXRIGHT = "exright"       # price_events.kind：除權息
+EVENT_REDUCTION = "reduction"   # price_events.kind：減資恢復買賣
+
 TABLES: dict[str, dict] = {
     "daily_bars": {
         "columns": {
@@ -93,6 +96,17 @@ TABLES: dict[str, dict] = {
             "margin_units": "REAL",    # 全市場融資餘額（張／交易單位）
         },
         "pk": ["date", "market"],
+    },
+    "price_events": {
+        # 除權息與減資：還原價只存事件，讀取時才計算（觀察池設計文件 4.5）
+        "columns": {
+            "date": "TEXT",        # 除權息交易日／減資恢復買賣日（事件之後的第一個交易日）
+            "stock_id": "TEXT", "market": "TEXT",
+            "kind": "TEXT",        # EVENT_EXRIGHT（除權息）或 EVENT_REDUCTION（減資）
+            "prev_close": "REAL",  # 事件前收盤價（元）
+            "ref_price": "REAL",   # 參考價（元）
+        },
+        "pk": ["date", "stock_id", "kind"],
     },
     "sync_log": {
         "columns": {

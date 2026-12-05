@@ -5,11 +5,13 @@ import pandas as pd
 
 from screener.data.providers.base import FormatError, NoDataError, require_fields
 from screener.data.schema import (
-    INDEX_PROXIES, MARKET_TPEX, TABLES, THOUSAND, clean_id, is_common_stock, iso_to_slash, roc_to_iso, to_float,
+    EVENT_EXRIGHT, INDEX_PROXIES, MARKET_TPEX, TABLES, THOUSAND, clean_id, is_common_stock, iso_to_compact,
+    iso_to_slash, roc_to_iso, to_float,
 )
 
 BASE = "https://www.tpex.org.tw/www/zh-tw"
 QFII_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii"
+EXRIGHT_URL = "https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php"
 
 # dailyTrade 表頭 24 欄，買進／賣出／買賣超欄名重複，只能用位置取值（依 2026-12-02 樣本）。
 # 分組：2–4 外資及陸資(不含外資自營商)、5–7 外資自營商、8–10 外資及陸資合計、11–13 投信、
@@ -277,3 +279,55 @@ def parse_foreign_holding(payload) -> pd.DataFrame:
 def fetch_foreign_holding(client, date: str) -> pd.DataFrame:
     """OpenAPI 只提供最新一日、不接受日期參數；date 參數不使用，資料日期以回應為準。"""
     return parse_foreign_holding(client.get_json(QFII_URL))
+
+
+def _roc_slash(iso: str) -> str:
+    """2026-06-01 → 115/06/01（櫃買舊版網頁的日期參數）。"""
+    year, month, day = iso.split("-")
+    return f"{int(year) - 1911}/{month}/{day}"
+
+
+# ---- 價格事件：除權除息計算結果（一次請求抓一段日期區間） ----
+EXRIGHT_FIELDS = ["除權息日期", "代號", "除權息前收盤價", "除權息參考價"]
+
+
+def parse_exright_events(payload, start: str, end: str) -> pd.DataFrame:
+    """只留 4 碼代號；價格缺漏或 <= 0 的列略過。區間內沒有任何事件丟 NoDataError；
+    只有非 4 碼代號的事件時回空表（短區間沒有個股事件是正常的）。
+    回應頂層 date 是「起日~迄日」（西元 8 碼），與請求不符時丟 FormatError。"""
+    source = "TPEx exDailyQ"
+    tables = payload.get("tables") if isinstance(payload, dict) else None
+    if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
+        raise FormatError(f"{source} 回應缺少 tables")
+    table = tables[0]
+    if "data" not in table or "fields" not in table:
+        raise FormatError(f"{source} tables[0] 缺少 fields 或 data")
+    if not table["data"]:
+        raise NoDataError(f"{source}：{start} 至 {end} 沒有除權息資料")
+    expected = f"{iso_to_compact(start)}~{iso_to_compact(end)}"
+    actual = str(payload.get("date", "")).strip()
+    if actual != expected:
+        raise FormatError(f"{source} 回應的期間 {actual!r} 與請求的 {expected!r} 不符")
+    index = _field_index(table, EXRIGHT_FIELDS, source)
+    records = []
+    for item in _rows(table, len(_fields(table)), source):
+        stock_id = clean_id(item[index["代號"]])
+        if not is_common_stock(stock_id):
+            continue
+        prev_close, ref_price = _price(item[index["除權息前收盤價"]]), _price(item[index["除權息參考價"]])
+        if prev_close is None or ref_price is None:
+            continue
+        try:
+            day = roc_to_iso(item[index["除權息日期"]])
+        except ValueError as exc:
+            raise FormatError(f"{source} 無法辨識除權息日期：{item[index['除權息日期']]!r}") from exc
+        records.append({"date": day, "stock_id": stock_id, "market": MARKET_TPEX, "kind": EVENT_EXRIGHT,
+                        "prev_close": prev_close, "ref_price": ref_price})
+    return pd.DataFrame(records, columns=list(TABLES["price_events"]["columns"]))
+
+
+def fetch_exright_events(client, start: str, end: str) -> pd.DataFrame:
+    """2026-12-04 實測一次請求可取 2024-01-01 至 2026-11-30 共 3,601 列。櫃買的減資恢復買賣參考價沒有找到來源
+    （設計文件 5.3），靠還原後的「價格可能未還原」防呆擋下。"""
+    params = {"l": "zh-tw", "d": _roc_slash(start), "ed": _roc_slash(end), "o": "json"}
+    return parse_exright_events(client.get_json(EXRIGHT_URL, params), start, end)

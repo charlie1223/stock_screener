@@ -445,3 +445,37 @@ def test_margin_total_missing_summary_row_raises_format_error(load, drop):
     assert len(payload["tables"][0]["summary"]) == 1
     with pytest.raises(FormatError, match="找不到"):
         tpex.parse_margin_total(payload, DATE)
+
+
+# ---- 價格事件（觀察池設計文件 4.5） ----
+# exright.json：2026-12-04 實際請求 115/06/01～115/08/31 的回應，裁下 4 列（00950B 不是 4 碼，應略過）
+
+
+def test_exright_events_parse(load):
+    df = tpex.parse_exright_events(load("exright"), "2026-06-01", "2026-08-31")
+    assert list(df.columns) == list(TABLES["price_events"]["columns"])
+    base = {"market": "TPEX", "kind": "exright"}
+    assert df.to_dict("records") == [
+        {"date": "2026-06-01", "stock_id": "3709", **base, "prev_close": 88.8, "ref_price": 86.35},    # 除權
+        {"date": "2026-06-01", "stock_id": "4527", **base, "prev_close": 45.95, "ref_price": 42.95},   # 除息
+        {"date": "2026-06-11", "stock_id": "4749", **base, "prev_close": 925.0, "ref_price": 915.12},  # 除權息
+    ]
+
+
+def test_exright_events_period_must_match_the_request(load):
+    with pytest.raises(FormatError, match="期間"):
+        tpex.parse_exright_events(load("exright"), "2026-06-01", "2026-09-30")
+
+
+def test_exright_events_without_rows_raise_no_data(load):
+    payload = load("exright")
+    payload["tables"][0]["data"] = []
+    with pytest.raises(NoDataError):
+        tpex.parse_exright_events(payload, "2026-06-01", "2026-08-31")
+
+
+def test_fetch_exright_events_sends_roc_dates(load):
+    client = FakeClient(load("exright"))
+    assert len(tpex.fetch_exright_events(client, "2026-06-01", "2026-08-31")) == 3
+    assert client.calls == [("https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php",
+                             {"l": "zh-tw", "d": "115/06/01", "ed": "115/08/31", "o": "json"})]

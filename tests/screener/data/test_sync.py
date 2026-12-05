@@ -464,3 +464,71 @@ def test_limited_sync_with_an_up_to_date_store_defers_nothing(store):
     sync(store, None, SESSION, AS_OF, datasets)
     report = sync(store, None, SESSION, AS_OF, datasets, max_backfill_days=3)
     assert report.deferred == {} and report.errors == [] and report.trading_days == EIGHT_DAYS
+
+
+# ---- 價格事件：一次請求抓一段日期區間（觀察池設計文件 5.2） ----
+class RangeRecorder:
+    """區間資料集的假來源：記錄 (起日, 迄日)；error 或 no_data 為 True 時丟對應的例外。"""
+
+    def __init__(self, error=False, no_data=False):
+        self.calls, self.error, self.no_data = [], error, no_data
+
+    def __call__(self, client, start, end):
+        self.calls.append((start, end))
+        if self.error:
+            raise ProviderError("連線失敗")
+        if self.no_data:
+            raise NoDataError("期間內沒有事件")
+        return pd.DataFrame({"date": [end], "stock_id": ["2330"], "market": ["TWSE"], "kind": ["exright"],
+                             "prev_close": [10.0], "ref_price": [9.5]})
+
+
+def _with_events(events, bars_days=4):
+    return [Dataset(CALENDAR_DATASET, "daily_bars", Recorder("daily_bars"), history_days=bars_days),
+            Dataset("twse_exright_events", "price_events", events, kind="range")]
+
+
+def test_range_dataset_first_fetch_covers_two_years_then_overlaps_thirty_days(store):
+    events = RangeRecorder()
+    report = sync(store, None, SESSION, AS_OF, _with_events(events))
+    assert events.calls == [("2024-11-03", "2026-12-03")]        # 2026-12-03 往回 760 天
+    assert report.fetched["twse_exright_events"] == 1 and report.errors == []
+    assert store.read("price_events")["date"].tolist() == ["2026-12-03"]
+    sync(store, None, SESSION, datetime(2026, 12, 3, 13, 20), _with_events(events))
+    assert len(events.calls) == 1                                  # 同一個交易日只抓一次
+    sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 15), _with_events(events))
+    assert events.calls[-1] == ("2026-11-03", "2026-12-04")        # 上次迄日 12-03 往回 30 天
+
+
+def test_range_dataset_failure_is_reported_and_retried_from_the_start(store):
+    events = RangeRecorder(error=True)
+    report = sync(store, None, SESSION, AS_OF, _with_events(events))
+    assert any(message.startswith("twse_exright_events 2026-12-03：") for message in report.errors)
+    assert "twse_exright_events" in report.missing_latest
+    events.error = False
+    report = sync(store, None, SESSION, AS_OF, _with_events(events))
+    assert events.calls == [("2024-11-03", "2026-12-03")] * 2 and report.errors == []
+
+
+def test_range_dataset_without_events_counts_as_done(store):
+    events = RangeRecorder(no_data=True)
+    report = sync(store, None, SESSION, AS_OF, _with_events(events))
+    assert report.errors == [] and report.missing_latest == []
+    sync(store, None, SESSION, AS_OF, _with_events(events))
+    assert len(events.calls) == 1
+
+
+def test_range_dataset_is_not_limited_by_the_intraday_backfill_limit(store):
+    events = RangeRecorder()
+    report = sync(store, None, SESSION, AS_OF, _with_events(events, bars_days=8), max_backfill_days=3)
+    assert events.calls == [("2024-11-03", "2026-12-03")]
+    assert "twse_exright_events" not in report.deferred
+
+
+def test_default_datasets_include_the_three_price_event_sources():
+    by_name = {dataset.name: dataset for dataset in DATASETS}
+    assert len(by_name) == len(DATASETS)
+    expected = {"twse_exright_events": twse.fetch_exright_events, "twse_reduction_events": twse.fetch_reduction_events,
+                "tpex_exright_events": tpex.fetch_exright_events}
+    for name, fetch in expected.items():
+        assert (by_name[name].kind, by_name[name].table, by_name[name].fetch) == ("range", "price_events", fetch)

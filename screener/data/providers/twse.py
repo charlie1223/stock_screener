@@ -8,7 +8,8 @@ import pandas as pd
 
 from screener.data.providers.base import FormatError, NoDataError, require_fields
 from screener.data.schema import (
-    INDEX_PROXIES, MARKET_TWSE, TABLES, THOUSAND, clean_id, is_common_stock, iso_to_compact, roc_to_iso, to_float,
+    EVENT_EXRIGHT, EVENT_REDUCTION, INDEX_PROXIES, MARKET_TWSE, TABLES, THOUSAND, clean_id, is_common_stock,
+    iso_to_compact, roc_to_iso, to_float,
 )
 
 BASE = "https://www.twse.com.tw/rwd/zh"
@@ -307,3 +308,63 @@ def fetch_foreign_spot(client, date: str) -> pd.DataFrame:
     非交易日回應的 stat 不是 OK，由 parse_foreign_spot 丟 NoDataError。"""
     params = {"type": "day", "dayDate": iso_to_compact(date), "response": "json"}
     return parse_foreign_spot(client.get_json(f"{BASE}/fund/BFI82U", params), date)
+
+
+# ---- 價格事件：除權息（TWT49U）與減資恢復買賣（TWTAUU）；一次請求抓一段日期區間 ----
+EXRIGHT_FIELDS = ("資料日期", "股票代號", "除權息前收盤價", "除權息參考價")
+REDUCTION_FIELDS = ("恢復買賣日期", "股票代號", "停止買賣前收盤價格", "恢復買賣參考價")
+
+
+def _check_range(payload: dict, start: str, end: str, source: str) -> None:
+    """回應的 strDate、endDate（西元 8 碼）必須等於請求的起訖日，避免把別段期間的資料當成這一段。"""
+    actual = (str(payload.get("strDate", "")).strip(), str(payload.get("endDate", "")).strip())
+    expected = (iso_to_compact(start), iso_to_compact(end))
+    if actual != expected:
+        raise FormatError(f"{source} 回應的起訖日 {actual} 與請求的 {expected} 不符")
+
+
+def _parse_events(payload: dict, start: str, end: str, source: str, fields: tuple[str, ...], kind: str) -> pd.DataFrame:
+    """fields 依序是：日期、代號、事件前收盤價、參考價。只留 4 碼代號；價格缺漏或 <= 0 的列略過（算不出係數）。
+    區間內只有 ETF 等非 4 碼代號的事件時回空表：短區間沒有個股事件是正常的，不視為格式改變。"""
+    _check_stat(payload, source)
+    _check_range(payload, start, end, source)
+    table = _top_table(payload, source)
+    index = _field_index(table, list(fields), source)
+    day_field, id_field, close_field, ref_field = fields
+    records = []
+    for item in _rows(table, source):
+        stock_id = clean_id(item[index[id_field]])
+        if not is_common_stock(stock_id):
+            continue
+        prev_close, ref_price = _price(item[index[close_field]]), _price(item[index[ref_field]])
+        if prev_close is None or ref_price is None:
+            continue
+        try:
+            day = roc_to_iso(item[index[day_field]])
+        except ValueError as exc:
+            raise FormatError(f"{source} 無法辨識{day_field}：{item[index[day_field]]!r}") from exc
+        records.append({"date": day, "stock_id": stock_id, "market": MARKET_TWSE, "kind": kind,
+                        "prev_close": prev_close, "ref_price": ref_price})
+    return pd.DataFrame(records, columns=list(TABLES["price_events"]["columns"]))
+
+
+def parse_exright_events(payload: dict, start: str, end: str) -> pd.DataFrame:
+    return _parse_events(payload, start, end, "TWSE TWT49U", EXRIGHT_FIELDS, EVENT_EXRIGHT)
+
+
+def parse_reduction_events(payload: dict, start: str, end: str) -> pd.DataFrame:
+    return _parse_events(payload, start, end, "TWSE TWTAUU", REDUCTION_FIELDS, EVENT_REDUCTION)
+
+
+def _range_params(start: str, end: str) -> dict:
+    return {"startDate": iso_to_compact(start), "endDate": iso_to_compact(end), "response": "json"}
+
+
+def fetch_exright_events(client, start: str, end: str) -> pd.DataFrame:
+    """除權除息計算結果表。2026-12-04 實測一次請求可取 2024-01-01 至 2026-11-30 共 3,994 列。"""
+    return parse_exright_events(client.get_json(f"{BASE}/exRight/TWT49U", _range_params(start, end)), start, end)
+
+
+def fetch_reduction_events(client, start: str, end: str) -> pd.DataFrame:
+    """減資恢復買賣參考價格。"""
+    return parse_reduction_events(client.get_json(f"{BASE}/reducation/TWTAUU", _range_params(start, end)), start, end)

@@ -182,3 +182,19 @@ def test_store_adds_market_margin_table_to_existing_database(tmp_path):
         assert store.read("market_daily")["foreign_spot_net"].tolist() == [1.5e9]
     finally:
         store.close()
+
+
+def test_store_adds_price_events_table_to_existing_database(tmp_path):
+    """舊版建立的資料庫沒有 price_events：開啟時自動建立，讀出來是空表（觀察池的還原價因此不還原，由防呆擋下）。"""
+    path = tmp_path / "old.db"
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE daily_bars (date TEXT, stock_id TEXT, PRIMARY KEY (date, stock_id))")
+    connection.commit()
+    connection.close()
+    store = Store(path)
+    try:
+        assert store.read("price_events").empty
+        assert list(store.read("price_events").columns) == ["date", "stock_id", "market", "kind", "prev_close",
+                                                           "ref_price"]
+    finally:
+        store.close()

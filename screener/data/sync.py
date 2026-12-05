@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Callable, Iterator
 
@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 CALENDAR_DATASET = "twse_daily_bars"
 LATEST_MIN_AGE = timedelta(hours=20)
+EVENT_HISTORY_DAYS = 760        # 區間資料集第一次抓的日曆天數：涵蓋日K的 500 個交易日（約兩年）再多一點
+EVENT_OVERLAP_DAYS = 30         # 區間資料集之後每次往回重抓的日曆天數，接住晚公布或更正的事件
 RECHECK_CALENDAR_WEEKDAYS = 5   # 最近幾個平日的「無資料」每次重新確認
 RECHECK_DATASET_DAYS = 3        # 最近幾個交易日的「無資料」每次重新確認
 MAX_CONSECUTIVE_ERRORS = 5      # 單一資料集單次執行連續失敗幾次就停止，避免整段時間耗在逾時上
@@ -31,7 +33,9 @@ class Dataset:
     table: str
     fetch: Callable[[object, str], pd.DataFrame]
     history_days: int = 60
-    kind: str = "daily"   # daily：每個交易日一份；latest：來源只給最新一份
+    # daily：每個交易日一份；latest：來源只給最新一份；
+    # range：一次請求抓一段日期區間（fetch 的簽章是 (client, start, end)），用於價格事件
+    kind: str = "daily"
 
 
 @dataclass
@@ -69,6 +73,10 @@ DATASETS: list[Dataset] = [
     Dataset("revenue", "revenue_monthly", fundamentals.fetch_revenue, kind="latest"),
     Dataset("stock_info", "stock_info", fundamentals.fetch_stock_info, kind="latest"),
     Dataset("tdcc_holders", "holders_weekly", tdcc.fetch_holders, kind="latest"),
+    # 價格事件（觀察池設計文件 4.5、5.2）：第一次抓最近 EVENT_HISTORY_DAYS 個日曆天，之後每個交易日抓一次最近一段
+    Dataset("twse_exright_events", "price_events", twse.fetch_exright_events, kind="range"),
+    Dataset("twse_reduction_events", "price_events", twse.fetch_reduction_events, kind="range"),
+    Dataset("tpex_exright_events", "price_events", tpex.fetch_exright_events, kind="range"),
 ]
 
 
@@ -214,6 +222,21 @@ def _sync_latest(store, client, dataset: Dataset, session_date: str, report, as_
         report.missing_latest.append(dataset.name)
 
 
+def _sync_range(store, client, dataset: Dataset, session_date: str, report, as_of) -> None:
+    """抓 [起日, session_date] 一段期間，成功（含期間內沒有資料）時以 session_date 記入 sync_log。
+    起日：第一次是 session_date 往回 EVENT_HISTORY_DAYS 個日曆天；之後是上次記錄的迄日往回 EVENT_OVERLAP_DAYS 個日曆天。
+    已經抓到 session_date 的不再抓（同一個交易日只請求一次）。只有一個請求，所以不受盤中回補上限影響。"""
+    status = store.sync_status(dataset.name)
+    done = sorted(day for day, state in status.items() if state in ("ok", "no_data"))
+    if done and done[-1] >= session_date:
+        return
+    since, back = (done[-1], EVENT_OVERLAP_DAYS) if done else (session_date, EVENT_HISTORY_DAYS)
+    start = (date.fromisoformat(since) - timedelta(days=back)).isoformat()
+    ranged = replace(dataset, fetch=lambda client_, end: dataset.fetch(client_, start, end))
+    if _fetch_one(store, client, ranged, session_date, report, as_of) == "error":
+        report.missing_latest.append(dataset.name)
+
+
 def sync(store: Store, client, session_date: str, as_of: datetime, datasets: list[Dataset] = DATASETS, *,
          max_backfill_days: int | None = None) -> SyncReport:
     """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓。
@@ -231,6 +254,8 @@ def sync(store: Store, client, session_date: str, as_of: datetime, datasets: lis
         if dataset.kind == "daily":
             _sync_daily(store, client, dataset, report.trading_days[: dataset.history_days], report, as_of,
                         max_backfill_days)
+        elif dataset.kind == "range":
+            _sync_range(store, client, dataset, session_date, report, as_of)
         else:
             _sync_latest(store, client, dataset, session_date, report, as_of)
     return report

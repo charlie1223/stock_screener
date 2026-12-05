@@ -417,3 +417,73 @@ def test_margin_total_placeholder_balance_raises_format_error(load):
             row[5] = "--"
     with pytest.raises(FormatError, match="不是數字"):
         twse.parse_margin_total(payload, DATE)
+
+
+# ---- 價格事件（觀察池設計文件 4.5） ----
+# twt49u.json：2026-12-04 實際請求 2026-06-01～08-31 的回應，裁下 5 列（00939 不是 4 碼，應略過）
+# twtauu.json：2026-12-04 實際請求 2026-01-01～11-30 的回應，原樣 17 列
+EVENT_START, EVENT_END = "2026-06-01", "2026-08-31"
+
+
+def test_exright_events_parse_dates_prices_and_kind(load):
+    df = twse.parse_exright_events(load("twt49u"), EVENT_START, EVENT_END)
+    assert list(df.columns) == list(TABLES["price_events"]["columns"])
+    base = {"market": "TWSE", "kind": "exright"}
+    assert df.to_dict("records") == [
+        {"date": "2026-06-01", "stock_id": "2612", **base, "prev_close": 57.7, "ref_price": 55.5},     # "57.70"、"55.50"
+        {"date": "2026-06-01", "stock_id": "6176", **base, "prev_close": 106.5, "ref_price": 103.0},
+        {"date": "2026-06-11", "stock_id": "1312", **base, "prev_close": 13.2, "ref_price": 13.4},     # 現金增資：參考價高於前收
+        {"date": "2026-06-30", "stock_id": "6592", **base, "prev_close": 64.0, "ref_price": 59.22},    # 權息
+    ]
+
+
+def test_exright_events_range_must_match_the_request(load):
+    with pytest.raises(FormatError, match="起訖日"):
+        twse.parse_exright_events(load("twt49u"), EVENT_START, "2026-09-30")
+
+
+def test_exright_events_without_data_raise_no_data():
+    with pytest.raises(NoDataError):
+        twse.parse_exright_events({"stat": "很抱歉，沒有符合條件的資料!"}, EVENT_START, EVENT_END)
+
+
+def test_exright_events_with_only_etfs_return_an_empty_frame(load):
+    payload = load("twt49u")
+    payload["data"] = [row for row in payload["data"] if row[1] == "00939"]
+    df = twse.parse_exright_events(payload, EVENT_START, EVENT_END)
+    assert df.empty and list(df.columns) == list(TABLES["price_events"]["columns"])
+
+
+def test_exright_events_skip_rows_without_a_price(load):
+    payload = load("twt49u")
+    payload["data"][0][3] = "--"                                   # 2612 的除權息前收盤價
+    assert "2612" not in set(twse.parse_exright_events(payload, EVENT_START, EVENT_END)["stock_id"])
+
+
+def test_exright_events_renamed_field_raises_format_error(load):
+    payload = load("twt49u")
+    payload["fields"][4] = "參考價"
+    with pytest.raises(FormatError, match="除權息參考價"):
+        twse.parse_exright_events(payload, EVENT_START, EVENT_END)
+
+
+def test_reduction_events_parse(load):
+    df = twse.parse_reduction_events(load("twtauu"), "2026-01-01", "2026-11-30")
+    assert len(df) == 17 and set(df["kind"]) == {"reduction"} and set(df["market"]) == {"TWSE"}
+    rows = df.set_index("stock_id")
+    assert (rows.loc["1414", "date"], rows.loc["1414", "prev_close"], rows.loc["1414", "ref_price"]) == \
+        ("2026-01-12", 17.45, 18.27)                               # 退還股款："115/01/12"、"17.45"、"18.27"
+    assert (rows.loc["2323", "date"], rows.loc["2323", "prev_close"], rows.loc["2323", "ref_price"]) == \
+        ("2026-10-12", 11.0, 10.88)                                # 除息併案減資：參考價已含除息
+
+
+def test_fetch_event_sources_send_the_date_range(load):
+    client = FakeClient(load("twt49u"))
+    assert not twse.fetch_exright_events(client, EVENT_START, EVENT_END).empty
+    url, params = client.calls[0]
+    assert url == "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"
+    assert params == {"startDate": "20260601", "endDate": "20260831", "response": "json"}
+    client = FakeClient(load("twtauu"))
+    twse.fetch_reduction_events(client, "2026-01-01", "2026-11-30")
+    assert client.calls[0] == ("https://www.twse.com.tw/rwd/zh/reducation/TWTAUU",
+                               {"startDate": "20260101", "endDate": "20261130", "response": "json"})

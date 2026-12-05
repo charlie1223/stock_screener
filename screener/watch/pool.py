@@ -149,16 +149,31 @@ def _stale(dates_by_market: dict[str, list[str]], day: str, label: str) -> dict[
     return reasons
 
 
-def _item_frame(stocks: pd.Index, prefix: str, columns: list[str]) -> pd.DataFrame:
-    frame = pd.DataFrame(index=stocks, columns=[f"{prefix}_status", f"{prefix}_reason", *columns], dtype=object)
+# B1 各項的關鍵數字欄（狀態、原因之外的欄）；資料不足的列一律是缺值
+ITEM_NUMBERS = {
+    "foreign": ["foreign_change", "foreign_recent_change", "foreign_up_weeks"],
+    "margin": ["margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks"],
+    "holders": ["holders_pct", "holders_rises"],
+}
+
+
+def _item_frame(stocks: pd.Index, prefix: str) -> pd.DataFrame:
+    frame = pd.DataFrame(index=stocks, columns=[f"{prefix}_status", f"{prefix}_reason", *ITEM_NUMBERS[prefix]],
+                         dtype=object)
     frame[f"{prefix}_status"] = NO_DATA
     return frame
+
+
+def _clear_numbers(frame: pd.DataFrame, item: str, rows: pd.Series) -> None:
+    """rows 為 True 的列（資料不足）不留數字：該項的關鍵數字欄改成缺值。"""
+    for column in ITEM_NUMBERS[item]:
+        frame[column] = frame[column].mask(rows)
 
 
 def foreign_item(table: pd.DataFrame, position: int, stocks: pd.Index, params: dict) -> pd.DataFrame:
     """外資持股比例（百分點）。欄位 foreign_status、foreign_reason、foreign_change（比 W 日前）、
     foreign_recent_change（比 watch_recent_days 日前）、foreign_up_weeks。"""
-    out = _item_frame(stocks, "foreign", ["foreign_change", "foreign_recent_change", "foreign_up_weeks"])
+    out = _item_frame(stocks, "foreign")
     span, recent = params["watch_chip_window"], params["watch_recent_days"]
     view = _window(table.reindex(columns=stocks), position, params)
     if view is None:
@@ -188,13 +203,14 @@ def foreign_item(table: pd.DataFrame, position: int, stocks: pd.Index, params: d
     out.loc[thin, "foreign_reason"] = [f"視窗內只有 {int(round(c * (span + 1)))}/{span + 1} 天有資料" for c in coverage[thin]]
     out.loc[missing_now, "foreign_reason"] = "這一天沒有資料"
     out.loc[thin | missing_now, ["foreign_status"]] = NO_DATA
+    _clear_numbers(out, "foreign", out["foreign_status"] == NO_DATA)
     return out
 
 
 def margin_item(table: pd.DataFrame, closes: pd.DataFrame, position: int, stocks: pd.Index, params: dict) -> pd.DataFrame:
     """融資餘額（張）。closes 是還原收盤的寬表（已往後補值）。欄位 margin_status、margin_reason、margin_base（W 日前）、
     margin_balance（這一天）、margin_change_pct、margin_up_weeks。"""
-    out = _item_frame(stocks, "margin", ["margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks"])
+    out = _item_frame(stocks, "margin")
     span = params["watch_chip_window"]
     view = _window(table.reindex(columns=stocks), position, params)
     if view is None:
@@ -236,6 +252,7 @@ def margin_item(table: pd.DataFrame, closes: pd.DataFrame, position: int, stocks
     out.loc[missing_now, "margin_reason"] = "這一天沒有資料"
     out.loc[no_rows, "margin_reason"] = "沒有融資資料（可能沒有信用交易資格）"
     out.loc[no_rows | missing_now | thin | no_price, ["margin_status"]] = NO_DATA
+    _clear_numbers(out, "margin", out["margin_status"] == NO_DATA)
     return out
 
 
@@ -252,7 +269,7 @@ def holders_series(holders: pd.DataFrame, params: dict) -> pd.DataFrame:
 def holders_item(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict) -> pd.DataFrame:
     """最近 watch_holders_weeks 份週資料中，最後 watch_holders_rises 次都比前一週高。
     欄位 holders_status、holders_reason、holders_pct（最新一週）、holders_rises（最後連續增加的次數）。"""
-    out = _item_frame(stocks, "holders", ["holders_pct", "holders_rises"])
+    out = _item_frame(stocks, "holders")
     out["holders_reason"] = "沒有集保資料"
     weeks, rises = params["watch_holders_weeks"], params["watch_holders_rises"]
     known = series[(series["date"] <= day) & series["stock_id"].isin(stocks)]
@@ -294,6 +311,7 @@ def holders_item(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict)
     for column, values_by_stock in (("holders_status", status), ("holders_reason", reason),
                                     ("holders_pct", pct), ("holders_rises", rise_count)):
         out[column] = pd.Series([values_by_stock[stock] for stock in stocks], index=stocks, dtype=object)
+    _clear_numbers(out, "holders", out["holders_status"] == NO_DATA)
     return out
 
 
@@ -449,6 +467,7 @@ def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, 
             in_market = frame["market"] == market
             frame.loc[in_market, f"{item}_status"] = NO_DATA
             frame.loc[in_market, f"{item}_reason"] = reason
+            _clear_numbers(frame, item, in_market)
     frame["b1_status"] = frame.apply(_b1_status, axis=1)
     frame["b1_passed"] = sum((frame[f"{item}_status"] == PASS).astype(int) for item in B1_ITEMS)
     frame["in_pool"] = ((frame["a_status"] == PASS) & (frame["b1_status"] == PASS) & frame["liquid"].astype(bool)

@@ -18,6 +18,8 @@ WATCH_CSV = "watch_pool.csv"
 TITLE = "觀察池（A＋B1 入池，B2 標示，不影響選股）"
 STATUS_TEXT = {PASS: "成立", "fail": "不成立", NO_DATA: "資料不足"}
 CSV_COLUMNS = ["status", *POOL_COLUMNS, "reasons"]
+# 整數欄：有缺值（資料不足、剔除列）時 pandas 會變成浮點，輸出前轉回可為空的整數，CSV 不寫成 3.0、JSON 不寫成 3.0
+INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks"]
 IN_POOL, EXITED = "池中", "剔除"
 
 
@@ -87,6 +89,10 @@ def render_lines(result: WatchResult) -> list[str]:
     return lines
 
 
+def _with_integers(frame: pd.DataFrame) -> pd.DataFrame:
+    return frame.astype({column: "Int64" for column in INTEGER_COLUMNS if column in frame.columns})
+
+
 def to_document(result: WatchResult, params: dict) -> dict:
     """watch_pool.json 的內容。params 只放 watch_ 開頭的鍵與它借用的 holders_max_age_days。"""
     return to_jsonable({
@@ -98,7 +104,7 @@ def to_document(result: WatchResult, params: dict) -> dict:
         "counts": {"pool": len(result.pool), "new": int(result.pool["is_new"].astype(bool).sum()) if len(result.pool) else 0,
                    "excluded": len(result.excluded),
                    "b2": int(result.pool["b2"].astype(bool).sum()) if len(result.pool) else 0},
-        "pool": result.pool.astype(object).where(result.pool.notna(), None).to_dict("records"),
+        "pool": _with_integers(result.pool).astype(object).where(result.pool.notna(), None).to_dict("records"),
         "excluded": result.excluded.astype(object).where(result.excluded.notna(), None).to_dict("records"),
         "history": result.history.to_dict("records"),
     })
@@ -111,7 +117,7 @@ def csv_frame(result: WatchResult) -> pd.DataFrame:
     frames = [frame for frame in (pool, excluded) if not frame.empty]
     if not frames:
         return pd.DataFrame(columns=CSV_COLUMNS)
-    return pd.concat(frames, ignore_index=True).reindex(columns=CSV_COLUMNS)
+    return _with_integers(pd.concat(frames, ignore_index=True).reindex(columns=CSV_COLUMNS))
 
 
 def write_watch_pool(result: WatchResult, params: dict, out_dir: Path) -> tuple[Path, Path]:

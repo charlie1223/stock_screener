@@ -141,6 +141,22 @@ def test_holders_item_only_uses_weeks_up_to_the_day_and_rejects_stale_weeks():
     assert late.loc["A", "holders_reason"] == "最新一週 2026-11-27 已過期"  # 相隔 24 天 > 21
 
 
+def test_no_data_rows_keep_no_numbers():
+    """資料不足的列：狀態與原因之外的數字一律是缺值；成立與不成立的列照常有數字。"""
+    foreign = pool.foreign_item(FOREIGN, REF, STOCKS, PARAMS)
+    numbers = ["foreign_change", "foreign_recent_change", "foreign_up_weeks"]
+    assert foreign.loc[["E", "F", "G"], numbers].isna().all(axis=None)          # 視窗不足九成、參考日沒有、完全沒有
+    assert foreign.loc[["A", "B", "C", "D"], numbers].notna().all(axis=None)
+    margin = pool.margin_item(MARGIN, CLOSES, REF, MARGIN_STOCKS, PARAMS)
+    numbers = ["margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks"]
+    assert margin.loc["E", numbers].isna().all()                                  # 原本 margin_up_weeks 是 0
+    assert margin.loc[["A", "B", "C", "D"], numbers].notna().all(axis=None)
+    holders = pool.holders_item(pool.holders_series(HOLDERS, PARAMS), "2026-12-02", HOLDER_STOCKS, PARAMS)
+    numbers = ["holders_pct", "holders_rises"]
+    assert holders.loc[["C", "D", "E"], numbers].isna().all(axis=None)          # 只有 2 週、相隔太久、沒有資料
+    assert holders.loc[["A", "B"], numbers].notna().all(axis=None)
+
+
 def test_b1_passes_when_any_item_passes():
     row = {"foreign_status": pool.FAIL, "margin_status": pool.NO_DATA, "holders_status": pool.PASS}
     assert pool._b1_status(row) == pool.PASS

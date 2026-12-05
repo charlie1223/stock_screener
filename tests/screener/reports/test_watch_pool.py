@@ -139,3 +139,37 @@ def test_write_watch_pool_bytes_match_direct_writers(tmp_path):
         watch_pool.csv_frame(result).to_csv(tmp_path / "direct.csv", index=False, encoding="utf-8-sig")
         assert csv_path.read_bytes() == (tmp_path / "direct.csv").read_bytes()
         assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def _mixed_result():
+    """1101、2330 的融資都成立（同 test_pool.py 的逆勢標示測試：120 → 180 張，增 50%）；2330 參考日沒有外資資料，
+    外資這一項資料不足（數字是缺值）但仍靠融資入池 → 池子裡的外資數字一檔有值、一檔缺值。"""
+    from tests.screener.watch.helpers import DAYS
+    inputs = compute_inputs()
+    foreign = inputs["foreign"]
+    margin = pd.concat([pd.DataFrame({"date": DAYS, "stock_id": stock, "market": "TWSE",
+                                      "margin_balance": [100.0 + 10 * i for i in range(len(DAYS))]})
+                        for stock in ("1101", "2330")], ignore_index=True)
+    return pool.compute(**{**inputs, "margin": margin,
+                           "foreign": foreign[~((foreign["stock_id"] == "2330") & (foreign["date"] == DAYS[-1]))]})
+
+
+def test_no_data_items_leave_numbers_empty_and_integer_columns_stay_integers(tmp_path):
+    result = _mixed_result()
+    rows = result.pool.set_index("stock_id")
+    assert rows.loc["2330", "foreign_status"] == pool.NO_DATA and rows.loc["1101", "foreign_status"] == pool.PASS
+    json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
+    document = {row["stock_id"]: row for row in json.loads(json_path.read_text(encoding="utf-8"))["pool"]}
+    # 1101 外資：視窗第 2～8 天 12…18，每 2 天取一次 12、14、16、18 → 增加 3 次；融資 120、140、160、180 → 3 次
+    assert document["1101"]["foreign_up_weeks"] == 3 and isinstance(document["1101"]["foreign_up_weeks"], int)
+    assert document["2330"]["foreign_up_weeks"] is None and document["2330"]["foreign_change"] is None
+    assert isinstance(document["2330"]["margin_up_weeks"], int) and isinstance(document["2330"]["pool_days"], int)
+    assert isinstance(document["1101"]["b1_passed"], int)
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    columns = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks"]
+    assert table.loc["1101", columns].tolist()[2:] == ["3", "3"]
+    assert table.loc["2330", "foreign_up_weeks"] == "" and table.loc["2330", "margin_up_weeks"] == "3"
+    assert all("." not in value for value in table[columns].to_numpy().ravel())   # 沒有 3.0 這種寫法
+    assert table.loc[table["status"] == watch_pool.EXITED, columns].eq("").all(axis=None)
+    assert "nan" not in "\n".join(watch_pool.render_lines(result))
+    assert "nan" not in discord.build_watch_payload(result)["embeds"][0]["description"]

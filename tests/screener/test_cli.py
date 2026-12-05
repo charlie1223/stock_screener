@@ -1036,3 +1036,81 @@ def test_sync_command_is_never_limited(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "sync_store", fake)
     assert cli.sync_command(as_of=datetime(2026, 12, 2, 10, 0), store_path=tmp_path / "m.db", client=None) == 0
     assert fake.options == [{}]
+
+
+# ---- watch 子指令（觀察池設計文件第 7 節） ----
+def _watch(store_path, output_root, client, as_of=EQ_AS_OF, **flags):
+    return cli.watch_command(as_of=as_of, store_path=store_path, output_root=output_root, client=client, **flags)
+
+
+@pytest.fixture
+def no_watch_notify(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.discord, "notify_watch", lambda *args, **kwargs: calls.append((args, kwargs)) or True)
+    return calls
+
+
+def test_watch_command_writes_pool_files_without_screening(tmp_path, sample_db, sample_quotes, fake_sync,
+                                                           no_watch_notify, capsys):
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes)) == 0
+    assert _files(out) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    document = json.loads((out / "20261202" / "watch_pool.json").read_text(encoding="utf-8"))
+    assert document["schema_version"] == 1 and document["session_date"] == EQ_SESSION and document["intraday"] is True
+    printed = capsys.readouterr().out
+    assert "觀察池（A＋B1 入池" in printed and "觀察池已儲存至" in printed and "步驟 1：" not in printed
+    assert fake_sync.options == [{"max_backfill_days": 5}] and no_watch_notify == []
+
+
+def test_watch_command_aborts_like_run(tmp_path, sample_db, sample_quotes, fake_sync):
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes), as_of=NEXT_DAY) == 3
+    assert _watch(sample_db, out, FakeClient(sample_quotes, error=ProviderError("mis 連線失敗"))) == 4
+    assert _files(out) == []
+
+
+def test_watch_command_returns_5_when_sync_is_incomplete(tmp_path, sample_db, sample_quotes, monkeypatch):
+    report = SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_margin"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    assert _watch(sample_db, tmp_path / "out", FakeClient(sample_quotes)) == 5
+    assert (tmp_path / "out" / "20261202" / "watch_pool.json").exists()
+
+
+def test_watch_command_returns_1_without_files_or_notification_when_it_fails(tmp_path, sample_db, sample_quotes,
+                                                                            fake_sync, no_watch_notify, monkeypatch,
+                                                                            capsys):
+    def boom(ctx, *, intraday):
+        raise KeyError("close")
+
+    monkeypatch.setattr(cli.watch_pool, "analyze", boom)
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes), notify=True) == cli.EXIT_WATCH_FAILED == 1
+    assert _files(out) == [] and no_watch_notify == []
+    assert "觀察池計算或寫檔失敗：KeyError: 'close'" in capsys.readouterr().out
+
+
+def test_watch_command_notifies_only_with_the_flag(tmp_path, sample_db, sample_quotes, fake_sync, no_watch_notify,
+                                                   monkeypatch):
+    monkeypatch.setenv(cli.WEBHOOK_ENV, "https://example.invalid/hook")
+    assert _watch(sample_db, tmp_path / "a", FakeClient(sample_quotes)) == 0
+    assert no_watch_notify == []
+    assert _watch(sample_db, tmp_path / "b", FakeClient(sample_quotes), notify=True) == 0
+    ((args, kwargs),) = no_watch_notify
+    assert args[1] == "https://example.invalid/hook" and kwargs["as_of"] == EQ_AS_OF and kwargs["sync_problems"] == []
+
+
+def test_main_watch_subcommand(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "HttpClient", lambda: "client")
+    monkeypatch.setattr(cli, "watch_command", lambda **kwargs: calls.append(kwargs) or 5)
+    assert cli.main(["watch", "--skip-sync", "--notify"]) == 5
+    ((kwargs,),) = [calls]
+    assert kwargs["skip_sync"] is True and kwargs["notify"] is True and kwargs["allow_stale_quotes"] is False
+    assert kwargs["store_path"] == cli.settings.DATA_STORE_PATH and kwargs["output_root"] == cli.settings.DATA_OUTPUT_V2_DIR
+
+
+def test_watch_command_help_lists_exit_codes():
+    commands = next(a for a in cli._parser()._actions if a.dest == "command")
+    text = commands.choices["watch"].format_help()
+    assert "結束碼" in text and "計算或寫檔失敗" in text and "同步有缺漏" in text and "--notify" in text

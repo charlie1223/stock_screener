@@ -2,9 +2,10 @@
 
     venv/bin/python -m screener.cli run --mode left|right [--allow-stale-quotes] [--skip-sync] [--notify]
     venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
+    venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--notify]
     venv/bin/python -m screener.cli sync
 
-全專案只有 main() 讀取現在時間；run()、market_command() 與 sync_command() 的時間一律由參數傳入。
+全專案只有 main() 讀取現在時間；run()、market_command()、watch_command() 與 sync_command() 的時間一律由參數傳入。
 .env 只在 main() 載入（做法同 src/main.py:18-19），匯入本模組或直接呼叫 run() 都不會載入。
 輸出只寫到 output_root（預設 config.settings.DATA_OUTPUT_V2_DIR）與資料庫（預設 DATA_STORE_PATH）。
 """
@@ -31,8 +32,10 @@ from screener.data.store import Store
 from screener.data.sync import SyncReport, sync as sync_store
 from screener.market import environment, index_status, sentiment
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
+from screener.reports import watch_pool as watch_report
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
+from screener.watch import pool as watch_pool
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +50,7 @@ EXIT_STALE_QUOTES = 3
 EXIT_QUOTES_FAILED = 4
 EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步有錯誤或缺最近一個交易日的資料
 EXIT_MARKET_ENV_FAILED = 1    # 只用於 market 子指令：大盤環境計算失敗或檔案寫入失敗
+EXIT_WATCH_FAILED = 1         # 只用於 watch 子指令：觀察池計算失敗或檔案寫入失敗
 
 MARKET_OPEN = time(9, 0)
 MARKET_CLOSE = time(13, 30)   # 報價不是當天的（整日資料）時，MarketContext 以交易日的這個時間作為盤中時間
@@ -348,6 +352,42 @@ def market_command(*, as_of: datetime, store_path: Path, output_root: Path, clie
         store.close()
 
 
+def watch_command(*, as_of: datetime, store_path: Path, output_root: Path, client, allow_stale_quotes: bool = False,
+                  skip_sync: bool = False, notify: bool = False, fetch_quotes=None) -> int:
+    """只算觀察池（觀察池設計文件第 7 節）。中止條件與結束碼和 run() 相同（2、3、4 不寫任何檔案；同步有缺漏時 5）；
+    觀察池計算失敗或檔案寫入失敗時回 1（優先於 5），不發通知。
+    寫出 output_root/<YYYYMMDD>/watch_pool.json 與 watch_pool.csv（每次覆寫）。"""
+    store = Store(store_path)
+    try:
+        session = _prepare(store, as_of=as_of, client=client, allow_stale_quotes=allow_stale_quotes,
+                           skip_sync=skip_sync, fetch_quotes=fetch_quotes)
+        if isinstance(session, int):
+            return session
+        ctx = MarketContext(store, session.quotes.frame, session.quotes.session_date, session.market_time,
+                            settings.SCREENING_PARAMS, latest_trading_day=session.latest_trading_day)
+        try:
+            result = watch_pool.analyze(ctx, intraday=_is_intraday(session, as_of))
+            text = console.render_watch(result, session.sync_report)
+            json_path, csv_path = watch_report.write_watch_pool(result, settings.SCREENING_PARAMS,
+                                                                Path(output_root) / f"{as_of:%Y%m%d}")
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            logger.warning("觀察池計算或寫檔失敗：%s", reason, exc_info=exc)
+            print(console.render_watch(None, session.sync_report))
+            print(f"⚠️  觀察池計算或寫檔失敗：{reason}")
+            return EXIT_WATCH_FAILED
+        print(text)
+        print(f"\n觀察池已儲存至: {json_path}、{csv_path}")
+        if notify:
+            sent = discord.notify_watch(result, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
+                                        sync_problems=_sync_problems(session.sync_report))
+            if not sent:
+                print("⚠️  Discord 通知發送失敗（詳見 log）")
+        return EXIT_INCOMPLETE_DATA if _incomplete(session.sync_report) else EXIT_OK
+    finally:
+        store.close()
+
+
 def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
     """只補資料：以 as_of 的日期為 session。同步回報有錯誤時回 1，否則回 0（只缺最新資料不算錯誤，但會列出）。"""
     store = Store(store_path)
@@ -380,6 +420,13 @@ def _parser() -> argparse.ArgumentParser:
     market_parser = commands.add_parser("market", help=market_help, description=f"{market_help}。{market_exit_codes}")
     market_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
     market_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
+    watch_help = "只算觀察池（A＋B1 入池、B2 標示），不跑選股"
+    watch_exit_codes = ("結束碼：0 完成；1 計算或寫檔失敗；2／3／4 與 run 相同的中止"
+                        "（2 沒有公司清單；3 尚未開盤或報價不是今天；4 報價抓取失敗或來源異常）；5 同步有缺漏")
+    watch_parser = commands.add_parser("watch", help=watch_help, description=f"{watch_help}。{watch_exit_codes}")
+    watch_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
+    watch_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
+    watch_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 摘要（網址取自環境變數 {WEBHOOK_ENV}）")
     sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"
     commands.add_parser("sync", help=sync_help, description=sync_help)
     return parser
@@ -393,6 +440,10 @@ def main(argv=None) -> int:
     client = HttpClient()
     if args.command == "sync":
         return sync_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, client=client)
+    if args.command == "watch":
+        return watch_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, output_root=settings.DATA_OUTPUT_V2_DIR,
+                             client=client, allow_stale_quotes=args.allow_stale_quotes, skip_sync=args.skip_sync,
+                             notify=args.notify)
     if args.command == "market":
         return market_command(as_of=as_of, store_path=settings.DATA_STORE_PATH,
                               output_root=settings.DATA_OUTPUT_V2_DIR, client=client,

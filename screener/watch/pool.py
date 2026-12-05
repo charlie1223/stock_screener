@@ -327,3 +327,228 @@ def contrarian_flags(foreign: pd.DataFrame, margin: pd.DataFrame, market_daily: 
                 flags.append(bool(now < then - EPSILON and stock_change[stock] > EPSILON))
         out["margin_contrarian"] = flags
     return out
+
+
+# ---- B2：只看池子裡的股票，今天的報價接在還原日K後面 ----
+def today_rows(quotes: pd.DataFrame, elapsed_fraction: float) -> pd.DataFrame:
+    """今天可用的報價（組法同大盤環境的 price_rows）：有成交且現價、最高、最低都有值；現價夾回 [最低, 最高]；
+    成交量（張）除以已交易時間比例估算成整日。以 stock_id 為索引，欄位 high、low、close、volume、prev_close。"""
+    if quotes.empty:
+        return pd.DataFrame(columns=["high", "low", "close", "volume", "prev_close"])
+    usable = quotes[(quotes["volume"].astype(float) > 0) & quotes[["price", "high", "low"]].notna().all(axis=1)]
+    high, low = usable["high"].astype(float), usable["low"].astype(float)
+    price = usable["price"].astype(float).clip(lower=low, upper=high)
+    return pd.DataFrame({"high": high.to_numpy(), "low": low.to_numpy(), "close": price.to_numpy(),
+                         "volume": (usable["volume"].astype(float) / elapsed_fraction).to_numpy(),
+                         "prev_close": usable["prev_close"].astype(float).to_numpy()},
+                        index=pd.Index(usable["stock_id"].astype(str).to_numpy(), name="stock_id"))
+
+
+def today_factors(events: pd.DataFrame, last_close: pd.Series, today: pd.DataFrame, reference_day: str,
+                  session_date: str) -> pd.Series:
+    """把歷史換算到今天價格基準的係數（股票 → 係數，沒有列出的是 1）。
+    參考日之後、今天（含）的事件優先；今天的事件表還沒有這筆時，用報價的昨收 ÷ 資料庫最後一個收盤（兩者不同時）。"""
+    factors = {}
+    upcoming = events[(events["date"] > reference_day) & (events["date"] <= session_date)]
+    if not upcoming.empty:
+        factors.update(event_factors(upcoming).groupby("stock_id")["factor"].prod().to_dict())
+    for stock, row in today.iterrows():
+        if stock in factors or stock not in last_close.index:
+            continue
+        previous, last = row["prev_close"], last_close[stock]
+        if pd.notna(previous) and pd.notna(last) and last > 0 and abs(previous - last) > EPSILON:
+            factors[stock] = previous / last
+    return pd.Series(factors, dtype=float)
+
+
+def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
+    """history：該股的還原日K（已換算到今天的基準，由舊到新）；quote：today_rows 的一列，沒有報價時為 None。"""
+    statuses = {"pullback_status": NO_DATA, "volume_status": NO_DATA, "low_status": NO_DATA}
+    out = {**statuses, "pullback_pct": None, "volume_ratio": None, "swing_low": None, "low_after": None,
+           "b2_reason": None, "b2": False}
+    if quote is None:
+        out["b2_reason"] = "今天沒有可用的報價"
+        return out
+    today = pd.DataFrame([{"high": quote["high"], "low": quote["low"], "close": quote["close"], "volume": quote["volume"]}])
+    rows = pd.concat([history[["high", "low", "close", "volume"]], today], ignore_index=True)
+    span = params["watch_b2_high_days"]
+    if len(rows) < span:
+        out["b2_reason"] = f"日K不足 {span} 筆"
+        return out
+    recent = rows.iloc[-span:]
+    peak = float(recent["high"].max())
+    price = float(quote["close"])
+    pullback = (1 - price / peak) * 100
+    out["pullback_pct"] = pullback
+    out["pullback_status"] = PASS if (params["watch_b2_pullback_min"] - EPSILON <= pullback
+                                      <= params["watch_b2_pullback_max"] + EPSILON) else FAIL
+    average = float(recent["volume"].tail(params["watch_b2_volume_avg_days"]).mean())
+    if average > 0:
+        ratio = float(rows["volume"].tail(params["watch_b2_volume_days"]).mean()) / average
+        out["volume_ratio"] = ratio
+        out["volume_status"] = PASS if ratio <= params["watch_b2_volume_ratio"] + EPSILON else FAIL
+    peak_position = int(np.flatnonzero(rows["high"].to_numpy() >= peak - EPSILON).max())   # 同高取最近一次
+    after = rows["low"].iloc[peak_position + 1:]
+    low_after = float(after.min()) if not after.empty else price
+    out["low_after"] = low_after
+    lookback = rows["low"].iloc[max(0, peak_position - params["watch_b2_swing_lookback"]): peak_position]
+    lows = swing_lows(lookback.to_numpy(), params["watch_b2_swing_window"])
+    if lows:
+        out["swing_low"] = lows[-1][1]
+        out["low_status"] = PASS if low_after >= lows[-1][1] - EPSILON else FAIL
+    reasons = []
+    if out["volume_status"] == NO_DATA:
+        reasons.append("均量為 0")
+    if out["low_status"] == NO_DATA:
+        reasons.append("找不到高點之前的波段低點")
+    out["b2_reason"] = "；".join(reasons) or None
+    out["b2"] = all(out[key] == PASS for key in statuses)
+    return out
+
+
+# ---- 每一天的池子 ----
+def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, stale: dict, params: dict) -> pd.DataFrame:
+    """某個交易日每檔計入股票的 A、B1、成交金額、防呆與是否在池子裡（in_pool）。"""
+    today = features_by_day.get(day)
+    if today is None or today.empty:
+        return pd.DataFrame(columns=["market", "in_pool"])
+    stocks = today.index
+    frame = today[["market", "close", "ma", "a_status", "a_reason", "avg_value", "liquid", "suspect",
+                   "new_high_recent"]].copy()
+    frame = frame.join(foreign_item(tables["foreign"], position, stocks, params))
+    frame = frame.join(margin_item(tables["margin"], tables["closes"], position, stocks, params))
+    frame = frame.join(holders_item(tables["holders"], day, stocks, params))
+    for item, label in (("foreign", "外資持股比例"), ("margin", "融資")):
+        reasons = _stale(tables[f"{item}_long"], day, label)
+        for market, reason in reasons.items():
+            in_market = frame["market"] == market
+            frame.loc[in_market, f"{item}_status"] = NO_DATA
+            frame.loc[in_market, f"{item}_reason"] = reason
+    frame["b1_status"] = frame.apply(_b1_status, axis=1)
+    frame["b1_passed"] = sum((frame[f"{item}_status"] == PASS).astype(int) for item in B1_ITEMS)
+    frame["in_pool"] = ((frame["a_status"] == PASS) & (frame["b1_status"] == PASS) & frame["liquid"].astype(bool)
+                        & ~frame["suspect"].astype(bool) & ~frame["market"].isin(stale))
+    return frame
+
+
+def _reasons(row, params: dict) -> list[str]:
+    """不在池子裡的原因（參考日）。"""
+    reasons = []
+    if row is None:
+        return ["參考日沒有日K"]
+    if not bool(row["liquid"]):
+        if pd.isna(row["avg_value"]):
+            reasons.append(f"成交金額不足 {params['watch_avg_value_days']} 日")
+        else:
+            reasons.append(f"{params['watch_avg_value_days']} 日平均成交金額 {row['avg_value'] / 1e4:,.0f} 萬元，"
+                           f"低於 {params['watch_min_avg_value'] / 1e4:,.0f} 萬元")
+    if bool(row["suspect"]):
+        reasons.append(SUSPECT_REASON)
+    if row["a_status"] != PASS:
+        reasons.append(f"A {'資料不足' if row['a_status'] == NO_DATA else '不成立'}（{row['a_reason']}）")
+    if row["b1_status"] != PASS:
+        parts = [f"{B1_LABELS[item]}{'資料不足' if row[f'{item}_status'] == NO_DATA else '不成立'}：{row[f'{item}_reason']}"
+                 for item in B1_ITEMS]
+        reasons.append(f"B1 {'資料不足' if row['b1_status'] == NO_DATA else '不成立'}（{'；'.join(parts)}）")
+    return reasons
+
+
+def _info(stock_info: pd.DataFrame) -> pd.DataFrame:
+    if stock_info.empty:
+        return pd.DataFrame(columns=["name", "industry"])
+    return stock_info.drop_duplicates("stock_id", keep="last").set_index("stock_id")[["name", "industry"]]
+
+
+def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, margin: pd.DataFrame,
+            holders: pd.DataFrame, market_margin: pd.DataFrame, market_daily: pd.DataFrame, stock_info: pd.DataFrame,
+            quotes: pd.DataFrame, session_date: str, reference_day: str | None, elapsed_fraction: float,
+            intraday: bool, stale_markets: set[str], params: dict) -> WatchResult:
+    """bars 是還原後的日K（MarketContext.adjusted_bars()）；events 是到今天（含）的價格事件（只用來算今天的係數）。"""
+    stale = sorted(stale_markets)
+    notes = [f"{'上市' if m == 'TWSE' else '上櫃'}日K過期，這個市場的股票不計入" for m in stale]
+    empty = WatchResult(session_date, reference_day, intraday, pd.DataFrame(columns=POOL_COLUMNS),
+                        pd.DataFrame(columns=EXCLUDED_COLUMNS), pd.DataFrame(columns=["date", "stock_id"]), stale, notes)
+    if reference_day is None:
+        empty.notes.append("沒有參考交易日（資料庫沒有日K）")
+        return empty
+    features = price_features(bars[bars["date"] <= reference_day], params)
+    features = features[~features["market"].isin(stale)]
+    calendar = sorted(features["date"].unique())
+    if not calendar or calendar[-1] != reference_day:
+        empty.notes.append(f"參考日 {reference_day} 沒有任何計入股票的日K")
+        return empty
+    days = calendar[-params["watch_history_days"]:]
+    features_by_day = {day: group.set_index("stock_id") for day, group in features[features["date"].isin(days)]
+                       .groupby("date", sort=False)}
+    tables = {"foreign": wide(foreign, "foreign_pct", calendar), "margin": wide(margin, "margin_balance", calendar),
+              "closes": wide(features, "close", calendar).ffill(), "holders": holders_series(holders, params),
+              "foreign_long": foreign, "margin_long": margin}
+    evaluations = {day: _evaluate_day(calendar.index(day), day, features_by_day, tables, set(stale), params)
+                   for day in days}
+    membership = pd.DataFrame({day: frame["in_pool"] for day, frame in evaluations.items()}).T.reindex(days)
+    membership = membership.eq(True).rename_axis(index="date", columns="stock_id")   # 那天沒有算到的股票是空值 → False
+    history = membership.stack()
+    history = history[history].reset_index()[["date", "stock_id"]]
+    current = evaluations[reference_day]
+    previous = membership.iloc[-2] if len(days) >= 2 else pd.Series(False, index=membership.columns)
+    in_pool = current.index[current["in_pool"]]
+    info = _info(stock_info)
+    flags = contrarian_flags(tables["foreign"], tables["margin"], market_daily, market_margin, calendar,
+                             current["market"], params)
+    today = today_rows(quotes, elapsed_fraction)
+    last_close = features.groupby("stock_id")["close"].last()
+    factors = today_factors(events, last_close, today, reference_day, session_date)
+    rows = []
+    for stock in in_pool:
+        row = current.loc[stock]
+        streak = 0
+        for flag in membership[stock].to_numpy()[::-1]:
+            if not flag:
+                break
+            streak += 1
+        history_rows = features[features["stock_id"] == stock]
+        scale = float(factors.get(stock, 1.0))
+        scaled = history_rows[["high", "low", "close"]] * scale
+        scaled["volume"] = history_rows["volume"]
+        b2 = b2_item(scaled, today.loc[stock] if stock in today.index else None, params)
+        rows.append({
+            "stock_id": stock, "name": info["name"].get(stock), "market": row["market"],
+            "industry": info["industry"].get(stock), "close": row["close"], "ma": row["ma"],
+            "ma_gap_pct": (row["close"] / row["ma"] - 1) * 100, "a_reason": row["a_reason"],
+            "new_high_recent": None if pd.isna(row["new_high_recent"]) else bool(row["new_high_recent"]),
+            **{column: row[column] for column in POOL_COLUMNS if column.startswith(("foreign_", "margin_", "holders_"))
+               and not column.endswith("_contrarian")},
+            "b1_passed": int(row["b1_passed"]),
+            "foreign_contrarian": flags.loc[stock, "foreign_contrarian"],
+            "margin_contrarian": flags.loc[stock, "margin_contrarian"],
+            "entry_date": days[-streak], "pool_days": streak, "pool_days_capped": streak == len(days),
+            "is_new": not bool(previous.get(stock, False)), **b2, "price_suspect": False,
+        })
+    pool = pd.DataFrame(rows, columns=POOL_COLUMNS)
+    if not pool.empty:
+        pool = pool.sort_values(["b2", "is_new", "b1_passed", "stock_id"], ascending=[False, False, False, True],
+                                kind="stable").reset_index(drop=True)
+    excluded = []
+    exited = [stock for stock in membership.columns if previous.get(stock, False) and stock not in set(in_pool)]
+    suspects = current.index[(current["a_status"] == PASS) & (current["b1_status"] == PASS)
+                             & current["liquid"].astype(bool) & current["suspect"].astype(bool)]
+    for stock in sorted(set(exited) | set(suspects)):
+        row = current.loc[stock] if stock in current.index else None
+        excluded.append({"stock_id": stock, "name": info["name"].get(stock),
+                         "market": row["market"] if row is not None else None, "industry": info["industry"].get(stock),
+                         "reasons": _reasons(row, params), "price_suspect": bool(row is not None and row["suspect"])})
+    return WatchResult(session_date, reference_day, intraday, pool, pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS),
+                       history, stale, notes)
+
+
+def analyze(ctx, *, intraday: bool) -> WatchResult:
+    """從 MarketContext 取資料後計算。intraday：報價是今天盤中的（False 表示整日資料，成交量不除時間比例）。"""
+    stale = {market for market in MARKETS if ctx.bars_stale(market)}
+    elapsed_fraction = trading_elapsed_fraction(ctx.as_of) if intraday else 1.0
+    return compute(
+        bars=ctx.adjusted_bars(), events=ctx.price_events(), foreign=ctx.foreign_holding_history(),
+        margin=ctx.margin_history(), holders=ctx.holders_history(), market_margin=ctx.market_margin(),
+        market_daily=ctx.market_daily_history(), stock_info=ctx.all_stock_info(), quotes=ctx.quotes,
+        session_date=ctx.session_date, reference_day=ctx.reference_day, elapsed_fraction=elapsed_fraction,
+        intraday=intraday, stale_markets=stale, params=ctx.params,
+    )

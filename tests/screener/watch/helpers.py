@@ -31,3 +31,41 @@ def bars(stock_id, closes, market="TWSE", days=None, value=2000.0, volume=100.0)
 
 def last_row(features, stock_id):
     return features[features["stock_id"] == stock_id].iloc[-1]
+
+
+RISING = [10, 11, 12, 13, 14, 15, 16, 17, 18]
+CHIP_COLUMNS = ["date", "stock_id", "market", "foreign_pct"]
+PARAMS_VALUE = {**PARAMS, "watch_min_avg_value": 2e7}
+
+
+def foreign_rows(stock, values, market="TWSE"):
+    return pd.DataFrame({"date": DAYS, "stock_id": stock, "market": market, "foreign_pct": values})
+
+
+def compute_inputs(**overrides):
+    """compute() 的完整輸入（說明見 test_pool.py 的各測試）；overrides 取代其中幾項。"""
+    value = 3e7
+    frames = [bars("1101", RISING, value=value), bars("2330", RISING, value=value),
+              bars("1216", [10, 11, 12, 13, 14, 15, 16, 17, 20], value=value),
+              bars("2317", [10, 11, 12, 13, 14, 15, 16, 17, 16], value=value),
+              bars("6488", RISING, market="TPEX", value=value)]
+    illiquid = bars("1102", RISING, value=value)
+    illiquid.loc[illiquid.index[-2:], "value"] = 0.0
+    rising_pct = [10, 11, 12, 13, 14, 15, 16, 17, 18]
+    foreign = pd.concat([foreign_rows(s, rising_pct) for s in ("1101", "1102", "1216", "2317")]
+                        + [foreign_rows("2330", [10, 10, 10, 10, 11, 11, 11.5, 11.5, 13]),
+                           foreign_rows("6488", rising_pct, "TPEX")], ignore_index=True)
+    inputs = {
+        "bars": pd.concat(frames + [illiquid], ignore_index=True),
+        "events": pd.DataFrame(columns=["date", "stock_id", "market", "kind", "prev_close", "ref_price"]),
+        "foreign": foreign, "margin": pd.DataFrame(columns=["date", "stock_id", "market", "margin_balance"]),
+        "holders": pd.DataFrame(columns=["date", "stock_id", "level", "holders", "shares", "pct"]),
+        "market_margin": pd.DataFrame(columns=["date", "market", "margin_amount"]),
+        "market_daily": pd.DataFrame(columns=["date", "foreign_spot_net"]),
+        "stock_info": pd.DataFrame({"stock_id": ["1101", "2330"], "name": ["台泥", "台積電"],
+                                    "industry": ["水泥工業", "半導體業"]}),
+        "quotes": pd.DataFrame(columns=["stock_id", "price", "high", "low", "volume", "prev_close"]),
+        "session_date": "2026-12-03", "reference_day": DAYS[-1], "elapsed_fraction": 1.0, "intraday": False,
+        "stale_markets": {"TPEX"}, "params": PARAMS_VALUE,
+    }
+    return {**inputs, **overrides}

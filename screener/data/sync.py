@@ -52,24 +52,27 @@ class SyncReport:
 
 BAR_HISTORY_DAYS = 500      # 240 日線要先有 240 列，再加約一年才有相對位置（大盤環境設計文件 5.2）
 MARKET_HISTORY_DAYS = 270   # 大盤的融資合計與外資金額：250 天相對位置，加上算多日增減與累計要用的前幾天
+CHIP_HISTORY_DAYS = 250     # 個股融資與外資持股比例：觀察池 B1 的 120 日視窗，加上 60 日的池子歷史（觀察池設計文件 5.2）
 
 DATASETS: list[Dataset] = [
     Dataset(CALENDAR_DATASET, "daily_bars", twse.fetch_daily_bars, history_days=BAR_HISTORY_DAYS),
     Dataset("tpex_daily_bars", "daily_bars", tpex.fetch_daily_bars, history_days=BAR_HISTORY_DAYS),
     Dataset("twse_institutional", "institutional", twse.fetch_institutional),
     Dataset("tpex_institutional", "institutional", tpex.fetch_institutional),
-    Dataset("twse_margin", "margin", twse.fetch_margin),
-    Dataset("tpex_margin", "margin", tpex.fetch_margin),
+    Dataset("twse_margin", "margin", twse.fetch_margin, history_days=CHIP_HISTORY_DAYS),
+    Dataset("tpex_margin", "margin", tpex.fetch_margin, history_days=CHIP_HISTORY_DAYS),
     Dataset("twse_margin_total", "market_margin", twse.fetch_margin_total, history_days=MARKET_HISTORY_DAYS),
     Dataset("tpex_margin_total", "market_margin", tpex.fetch_margin_total, history_days=MARKET_HISTORY_DAYS),
-    Dataset("twse_foreign_holding", "foreign_holding", twse.fetch_foreign_holding),
+    Dataset("twse_foreign_holding", "foreign_holding", twse.fetch_foreign_holding, history_days=CHIP_HISTORY_DAYS),
+    # 上櫃外資持股比例改用可指定日期的來源逐日補（取代只給最新一天的 OpenAPI 資料集 tpex_foreign_holding）
+    Dataset("tpex_foreign_holding_daily", "foreign_holding", tpex.fetch_foreign_holding_dated,
+            history_days=CHIP_HISTORY_DAYS),
     Dataset("twse_valuation", "valuation", twse.fetch_valuation, history_days=5),
     Dataset("tpex_valuation", "valuation", tpex.fetch_valuation, history_days=5),
     Dataset("taifex_futures_oi", "market_daily", taifex.fetch_futures_oi, history_days=2),
     # 外資現貨買賣超金額：每個交易日各抓一次（BFI82U 帶 type=day 與 dayDate）。
     # 名稱不沿用舊的 twse_foreign_spot：舊紀錄的日期是執行日而不是資料日，沿用會把那些日子誤判成已抓過
     Dataset("twse_foreign_spot_daily", "market_daily", twse.fetch_foreign_spot, history_days=MARKET_HISTORY_DAYS),
-    Dataset("tpex_foreign_holding", "foreign_holding", tpex.fetch_foreign_holding, kind="latest"),
     Dataset("revenue", "revenue_monthly", fundamentals.fetch_revenue, kind="latest"),
     Dataset("stock_info", "stock_info", fundamentals.fetch_stock_info, kind="latest"),
     Dataset("tdcc_holders", "holders_weekly", tdcc.fetch_holders, kind="latest"),

@@ -12,6 +12,7 @@ from screener.data.schema import (
 BASE = "https://www.tpex.org.tw/www/zh-tw"
 QFII_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_qfii"
 EXRIGHT_URL = "https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php"
+QFII_DATED_URL = "https://www.tpex.org.tw/web/stock/3insti/qfii/qfii_result.php"
 
 # dailyTrade 表頭 24 欄，買進／賣出／買賣超欄名重複，只能用位置取值（依 2026-12-02 樣本）。
 # 分組：2–4 外資及陸資(不含外資自營商)、5–7 外資自營商、8–10 外資及陸資合計、11–13 投信、
@@ -331,3 +332,32 @@ def fetch_exright_events(client, start: str, end: str) -> pd.DataFrame:
     （設計文件 5.3），靠還原後的「價格可能未還原」防呆擋下。"""
     params = {"l": "zh-tw", "d": _roc_slash(start), "ed": _roc_slash(end), "o": "json"}
     return parse_exright_events(client.get_json(EXRIGHT_URL, params), start, end)
+
+
+# ---- 外資持股比率（可指定日期；取代只有最新一日的 OpenAPI，觀察池設計文件 5.2） ----
+QFII_DATED_FIELDS = ["代號", "僑外資及陸資持股比率(E=C/A)"]
+
+
+def parse_foreign_holding_dated(payload, date: str) -> pd.DataFrame:
+    """回應日期（tables[0].date，民國）與請求不符、或沒有資料列時丟 NoDataError（同其他櫃買日報）。"""
+    source = "TPEx qfii_result"
+    table = _first_table(payload, date, source)
+    index = _field_index(table, QFII_DATED_FIELDS, source)
+    records = []
+    for item in _rows(table, len(_fields(table)), source):
+        stock_id = clean_id(item[index["代號"]])
+        if not _keep(stock_id):
+            continue
+        records.append(
+            {
+                "date": date, "stock_id": stock_id, "market": MARKET_TPEX,
+                "foreign_pct": to_float(item[index["僑外資及陸資持股比率(E=C/A)"]]),   # "29.43%" → 29.43
+            }
+        )
+    return _frame(records, "foreign_holding", source)
+
+
+def fetch_foreign_holding_dated(client, date: str) -> pd.DataFrame:
+    """日期參數是民國年 115/11/03；2026-12-04 實測 115/11/03 與 114/12/03 都回該日的資料。"""
+    params = {"l": "zh-tw", "d": _roc_slash(date), "o": "json"}
+    return parse_foreign_holding_dated(client.get_json(QFII_DATED_URL, params), date)

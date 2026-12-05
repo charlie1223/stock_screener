@@ -479,3 +479,44 @@ def test_fetch_exright_events_sends_roc_dates(load):
     assert len(tpex.fetch_exright_events(client, "2026-06-01", "2026-08-31")) == 3
     assert client.calls == [("https://www.tpex.org.tw/web/stock/exright/dailyquo/exDailyQ_result.php",
                              {"l": "zh-tw", "d": "115/06/01", "ed": "115/08/31", "o": "json"})]
+
+
+# ---- 外資持股比率（可指定日期，觀察池設計文件 5.2） ----
+# qfii_dated.json：2026-12-04 實際請求 d=115/11/03 的回應，裁下 4 列（8349A 不是 4 碼，應略過）
+QFII_DATED_DATE = "2026-11-03"
+
+
+def test_foreign_holding_dated_reads_the_percentage_column(load):
+    df = tpex.parse_foreign_holding_dated(load("qfii_dated"), QFII_DATED_DATE)
+    assert list(df.columns) == list(TABLES["foreign_holding"]["columns"])
+    assert df.to_dict("records") == [
+        {"date": QFII_DATED_DATE, "stock_id": "3529", "market": "TPEX", "foreign_pct": 59.75},   # "59.75%"
+        {"date": QFII_DATED_DATE, "stock_id": "8069", "market": "TPEX", "foreign_pct": 41.13},   # "41.13%"
+        {"date": QFII_DATED_DATE, "stock_id": "6488", "market": "TPEX", "foreign_pct": 29.43},   # "29.43%"
+    ]
+
+
+def test_foreign_holding_dated_for_another_day_raises_no_data(load):
+    with pytest.raises(NoDataError, match="2026-11-04.*2026-11-03"):
+        tpex.parse_foreign_holding_dated(load("qfii_dated"), "2026-11-04")
+
+
+def test_foreign_holding_dated_without_rows_raises_no_data(load):
+    payload = load("qfii_dated")
+    payload["tables"][0]["data"] = []
+    with pytest.raises(NoDataError):
+        tpex.parse_foreign_holding_dated(payload, QFII_DATED_DATE)
+
+
+def test_foreign_holding_dated_renamed_field_raises_format_error(load):
+    payload = load("qfii_dated")
+    payload["tables"][0]["fields"][7] = "持股比率"
+    with pytest.raises(FormatError, match="僑外資及陸資持股比率"):
+        tpex.parse_foreign_holding_dated(payload, QFII_DATED_DATE)
+
+
+def test_fetch_foreign_holding_dated_sends_roc_date(load):
+    client = FakeClient(load("qfii_dated"))
+    tpex.fetch_foreign_holding_dated(client, QFII_DATED_DATE)
+    assert client.calls == [("https://www.tpex.org.tw/web/stock/3insti/qfii/qfii_result.php",
+                             {"l": "zh-tw", "d": "115/11/03", "o": "json"})]

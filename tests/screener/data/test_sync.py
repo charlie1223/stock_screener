@@ -532,3 +532,14 @@ def test_default_datasets_include_the_three_price_event_sources():
                 "tpex_exright_events": tpex.fetch_exright_events}
     for name, fetch in expected.items():
         assert (by_name[name].kind, by_name[name].table, by_name[name].fetch) == ("range", "price_events", fetch)
+
+
+# ---- 外資持股比例與個股融資延長到 250 個交易日；上櫃外資持股比例逐日補（觀察池設計文件 5.2） ----
+def test_chip_datasets_keep_250_trading_days_and_tpex_foreign_holding_is_daily():
+    by_name = {dataset.name: dataset for dataset in DATASETS}
+    for name in ("twse_foreign_holding", "tpex_foreign_holding_daily", "twse_margin", "tpex_margin"):
+        assert (by_name[name].kind, by_name[name].history_days) == ("daily", 250), name
+    assert by_name["tpex_foreign_holding_daily"].fetch is tpex.fetch_foreign_holding_dated
+    assert by_name["tpex_foreign_holding_daily"].table == "foreign_holding"
+    assert "tpex_foreign_holding" not in by_name                  # 只給最新一天的 OpenAPI 已被取代
+    assert (by_name["twse_institutional"].history_days, by_name["tpex_institutional"].history_days) == (60, 60)

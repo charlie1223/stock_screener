@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 
 from screener.data.store import Store
+from screener.indicators.adjust import adjust_bars
 
 BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 INSTITUTIONAL_COLUMNS = ["date", "foreign_net", "trust_net", "dealer_net", "total_net"]
@@ -213,3 +214,34 @@ class MarketContext:
     def market_daily_history(self) -> pd.DataFrame:
         """session 之前的全部大盤資料列。與 market_daily() 不同：不限筆數，也不因最新一列過期而回空表。"""
         return self.store.read("market_daily", end=self._history_end)
+
+    # ---- 觀察池用（子專案 3）：整張表的讀取入口，不做過期過濾（過期由 screener/watch/pool.py 自己判斷） ----
+    def price_events(self) -> pd.DataFrame:
+        """session 當天（含）以前的價格事件（除權息、減資）。含當天：盤中當天就是除權息日時，
+        觀察池的 B2 要把歷史換算到今天的價格基準。"""
+        return self.store.read("price_events", end=self.session_date)
+
+    def adjusted_bars(self) -> pd.DataFrame:
+        """all_bars() 經還原（screener/indicators/adjust.py），多一欄 adj_factor。只套用 session 之前（不含當天）的事件，
+        所以資料庫最後一天的價格等於原始價。結果快取；回傳的是快取本身，呼叫端不得就地修改。"""
+        if "adjusted_bars" not in self._frames:
+            events = self.price_events()
+            events = events[events["date"] <= self._history_end]
+            self._frames["adjusted_bars"] = adjust_bars(self.all_bars(), events)
+        return self._frames["adjusted_bars"]
+
+    def foreign_holding_history(self) -> pd.DataFrame:
+        """session 之前的全部外資持股比例（兩個市場）。"""
+        return self.store.read("foreign_holding", end=self._history_end)
+
+    def margin_history(self) -> pd.DataFrame:
+        """session 之前的全部個股融資。"""
+        return self.store.read("margin", end=self._history_end)
+
+    def holders_history(self) -> pd.DataFrame:
+        """session 之前的全部集保各級資料。"""
+        return self.store.read("holders_weekly", end=self._history_end)
+
+    def all_stock_info(self) -> pd.DataFrame:
+        """公司清單（代號、名稱、市場、產業）。"""
+        return self.store.read("stock_info")

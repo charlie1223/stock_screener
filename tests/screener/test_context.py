@@ -492,3 +492,57 @@ def test_only_daily_bars_whole_table_is_kept(report_ctx):
     report_ctx.bars("FULL", 2)
     assert set(report_ctx._frames) == {"daily_bars"}           # 其他表只留分組，不留整表
     assert report_ctx.all_bars() is report_ctx._frames["daily_bars"]
+
+
+# ---- 觀察池用的讀取入口（子專案 3） ----
+WATCH_BAR_COLUMNS = ["date", "stock_id", "market", "open", "high", "low", "close", "volume", "value"]
+
+
+@pytest.fixture
+def watch_store(tmp_path):
+    """2330 在 11-30 除息（100 → 90）；12-03 是 session 當天，當天也有一筆事件（不得套用在歷史上）。"""
+    s = Store(tmp_path / "watch.db")
+    s.upsert("daily_bars", pd.DataFrame([
+        ["2026-11-27", "2330", "TWSE", 100, 101, 99, 100.0, 10, 1e6],
+        ["2026-11-30", "2330", "TWSE", 90, 91, 89, 90.0, 10, 1e6],
+        ["2026-12-02", "2330", "TWSE", 92, 93, 91, 92.0, 10, 1e6],
+        ["2026-12-03", "2330", "TWSE", 99, 99, 99, 99.0, 99, 9e6],
+    ], columns=WATCH_BAR_COLUMNS))
+    s.upsert("price_events", pd.DataFrame([
+        ["2026-11-30", "2330", "TWSE", "exright", 100.0, 90.0],
+        ["2026-12-03", "2330", "TWSE", "exright", 92.0, 46.0],
+        ["2026-12-04", "2330", "TWSE", "exright", 46.0, 40.0],
+    ], columns=["date", "stock_id", "market", "kind", "prev_close", "ref_price"]))
+    s.upsert("foreign_holding", pd.DataFrame({"date": ["2026-12-02", "2026-12-03"], "stock_id": ["2330"] * 2,
+                                              "market": ["TWSE"] * 2, "foreign_pct": [70.0, 99.0]}))
+    s.upsert("margin", pd.DataFrame({"date": ["2026-12-02", "2026-12-03"], "stock_id": ["2330"] * 2,
+                                     "market": ["TWSE"] * 2, "margin_balance": [500.0, 999.0]}))
+    s.upsert("holders_weekly", pd.DataFrame({"date": ["2026-11-27", "2026-12-03"], "stock_id": ["2330"] * 2,
+                                             "level": [15, 15], "pct": [80.0, 99.0]}))
+    s.upsert("stock_info", pd.DataFrame({"stock_id": ["2330"], "name": ["台積電"], "market": ["TWSE"],
+                                         "industry": ["半導體業"]}))
+    yield s
+    s.close()
+
+
+def test_adjusted_bars_apply_only_events_before_the_session(watch_store):
+    ctx = MarketContext(watch_store, NO_QUOTES, SESSION, AS_OF, params={})
+    bars = ctx.adjusted_bars()
+    assert bars["date"].tolist() == ["2026-11-27", "2026-11-30", "2026-12-02"]
+    assert bars["close"].tolist() == pytest.approx([90.0, 90.0, 92.0])     # 11-27 × 0.9；最後一天等於原始價
+    assert bars["adj_factor"].tolist() == pytest.approx([0.9, 1.0, 1.0])
+    assert ctx.all_bars()["close"].tolist() == [100.0, 90.0, 92.0]          # 原始日K不受影響
+    assert ctx.adjusted_bars() is bars                                       # 快取
+
+
+def test_price_events_include_the_session_day_but_not_later(watch_store):
+    ctx = MarketContext(watch_store, NO_QUOTES, SESSION, AS_OF, params={})
+    assert ctx.price_events()["date"].tolist() == ["2026-11-30", "2026-12-03"]
+
+
+def test_chip_histories_and_stock_list_exclude_the_session_day(watch_store):
+    ctx = MarketContext(watch_store, NO_QUOTES, SESSION, AS_OF, params={})
+    assert ctx.foreign_holding_history()["foreign_pct"].tolist() == [70.0]
+    assert ctx.margin_history()["margin_balance"].tolist() == [500.0]
+    assert ctx.holders_history()["pct"].tolist() == [80.0]
+    assert ctx.all_stock_info()[["stock_id", "name", "industry"]].values.tolist() == [["2330", "台積電", "半導體業"]]

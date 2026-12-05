@@ -231,3 +231,26 @@ def test_render_watch_without_a_result_still_shows_the_title_and_sync_status():
     text = console.render_watch(None, SyncReport(errors=["twse_margin 2026-12-02：連線逾時"]))
     assert text.split("\n") == ["=" * console.WIDTH, f"  {watch_pool.TITLE}", "=" * console.WIDTH,
                                 "  ⚠️  同步錯誤 1 則：", "    - twse_margin 2026-12-02：連線逾時"]
+
+
+def test_holders_rises_is_an_integer_in_csv_and_json(tmp_path):
+    """與 _mixed_result 相同的輸入，再給 1101 三週集保：第 12～15 級各 7.0、7.5、8.0 → 合計 28、30、32，連續增加 2 次（成立）；
+    2330 沒有集保 → 大戶資料不足，holders_rises 是缺值。"""
+    holders = pd.DataFrame([{"date": day, "stock_id": "1101", "level": level, "holders": 1, "shares": 1.0, "pct": pct}
+                            for day, pct in (("2026-11-13", 7.0), ("2026-11-20", 7.5), ("2026-11-27", 8.0))
+                            for level in (12, 13, 14, 15)])
+    inputs = compute_inputs()
+    foreign = inputs["foreign"]
+    margin = pd.concat([pd.DataFrame({"date": DAYS, "stock_id": stock, "market": "TWSE",
+                                      "margin_balance": [100.0 + 10 * i for i in range(len(DAYS))]})
+                        for stock in ("1101", "2330")], ignore_index=True)
+    result = pool.compute(**{**inputs, "margin": margin, "holders": holders,
+                             "foreign": foreign[~((foreign["stock_id"] == "2330") & (foreign["date"] == DAYS[-1]))]})
+    rows = result.pool.set_index("stock_id")
+    assert rows.loc["1101", "holders_status"] == pool.PASS and rows.loc["2330", "holders_status"] == pool.NO_DATA
+    json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
+    document = {row["stock_id"]: row for row in json.loads(json_path.read_text(encoding="utf-8"))["pool"]}
+    assert document["1101"]["holders_rises"] == 2 and isinstance(document["1101"]["holders_rises"], int)
+    assert document["2330"]["holders_rises"] is None
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    assert table.loc["1101", "holders_rises"] == "2" and table.loc["2330", "holders_rises"] == ""

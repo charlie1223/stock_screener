@@ -19,7 +19,7 @@ TITLE = "觀察池（A＋B1 入池，B2 標示，不影響選股）"
 STATUS_TEXT = {PASS: "成立", "fail": "不成立", NO_DATA: "資料不足"}
 CSV_COLUMNS = ["status", *POOL_COLUMNS, "reasons"]
 # 整數欄：有缺值（資料不足、剔除列）時 pandas 會變成浮點，輸出前轉回可為空的整數，CSV 不寫成 3.0、JSON 不寫成 3.0
-INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks"]
+INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks", "holders_rises"]
 IN_POOL, EXITED = "池中", "剔除"
 
 

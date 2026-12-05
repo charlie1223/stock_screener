@@ -157,6 +157,22 @@ def test_no_data_rows_keep_no_numbers():
     assert holders.loc[["A", "B"], numbers].notna().all(axis=None)
 
 
+def test_holders_week_missing_a_level_is_no_data_not_a_lower_total():
+    rows = _holders([("F", "2026-11-13", 7.0), ("F", "2026-11-20", 7.5), ("F", "2026-11-27", 8.0),
+                     ("G", "2026-11-13", 7.0), ("G", "2026-11-20", 7.5), ("G", "2026-11-27", 8.0)])
+    missing_row = (rows["stock_id"] == "F") & (rows["date"] == "2026-11-27") & (rows["level"] == 13)
+    rows = rows[~missing_row].copy()                                              # F 最新一週缺第 13 級那一列
+    rows.loc[(rows["stock_id"] == "G") & (rows["date"] == "2026-11-20") & (rows["level"] == 14), "pct"] = None  # G 有列但缺值
+    series = pool.holders_series(rows, PARAMS)
+    # 若照舊把有值的級距相加：F 最新一週 3 × 8.0 = 24 < 30 → 不成立；G 中間那週 3 × 7.5 = 22.5 → 不成立
+    assert series[series["stock_id"] == "F"]["pct"].tolist()[:2] == [28.0, 30.0]
+    assert series[series["stock_id"] == "F"]["pct"].isna().tolist() == [False, False, True]
+    assert series[series["stock_id"] == "G"]["pct"].isna().tolist() == [False, True, False]
+    out = pool.holders_item(series, "2026-12-02", pd.Index(["F", "G"], name="stock_id"), PARAMS)
+    assert out["holders_status"].to_dict() == {"F": pool.NO_DATA, "G": pool.NO_DATA}
+    assert out["holders_reason"].to_dict() == {"F": "週資料有缺值", "G": "週資料有缺值"}
+
+
 def test_b1_passes_when_any_item_passes():
     row = {"foreign_status": pool.FAIL, "margin_status": pool.NO_DATA, "holders_status": pool.PASS}
     assert pool._b1_status(row) == pool.PASS

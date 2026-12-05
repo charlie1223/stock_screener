@@ -24,7 +24,9 @@ def event_factors(events: pd.DataFrame) -> pd.DataFrame:
 
 
 def adjust_bars(bars: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
-    """回傳 bars 的複本：開高低收乘上還原係數，另加一欄 adj_factor（該列乘上的係數，沒有事件為 1.0）。"""
+    """回傳 bars 的複本：開高低收乘上還原係數，另加一欄 adj_factor（該列乘上的係數，沒有事件為 1.0）。
+    前提是事件的 prev_close、ref_price 都大於 0（由 provider 在入庫前保證），這裡不再檢查。
+    回傳的表會重設索引（0 起算），不保留 bars 原本的索引。"""
     out = bars.copy().reset_index(drop=True)
     out[PRICE_COLUMNS] = out[PRICE_COLUMNS].astype(float)
     factor = np.ones(len(out))

@@ -257,12 +257,18 @@ def margin_item(table: pd.DataFrame, closes: pd.DataFrame, position: int, stocks
 
 
 def holders_series(holders: pd.DataFrame, params: dict) -> pd.DataFrame:
-    """大戶占比：每股每週一列（stock_id、date、pct），pct 是 watch_holders_levels 各級占比相加。"""
-    rows = holders[holders["level"].isin(params["watch_holders_levels"])]
+    """大戶占比：每股每週一列（stock_id、date、pct），pct 是 watch_holders_levels 各級占比相加。
+    某週不是每一級都有值（缺那一列或占比是缺值）時，那週的 pct 是缺值，不用其餘級距相加（合計會偏低）。"""
+    levels = set(params["watch_holders_levels"])
+    rows = holders[holders["level"].isin(levels)]
     if rows.empty:
         return pd.DataFrame({"stock_id": pd.Series(dtype=object), "date": pd.Series(dtype=object),
                              "pct": pd.Series(dtype=float)})
-    series = rows.groupby(["stock_id", "date"], as_index=False)["pct"].sum(min_count=1)
+    keys = ["stock_id", "date"]
+    series = rows.groupby(keys, as_index=False)["pct"].sum(min_count=1)
+    filled = rows.dropna(subset=["pct"]).groupby(keys, as_index=False)["level"].nunique()   # 有值的級數
+    series = series.merge(filled, on=keys, how="left")
+    series["pct"] = series["pct"].where(series.pop("level") == len(levels))
     return series.sort_values(["stock_id", "date"], kind="stable").reset_index(drop=True)
 
 
@@ -449,7 +455,8 @@ def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
 
 # ---- 每一天的池子 ----
 def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, stale: dict, params: dict) -> pd.DataFrame:
-    """某個交易日每檔計入股票的 A、B1、成交金額、防呆與是否在池子裡（in_pool）。"""
+    """某個交易日每檔計入股票的 A、B1、成交金額、防呆與是否在池子裡（in_pool）。
+    features_by_day 不含日K過期市場的股票（compute 建表前已濾掉），所以這裡不再用 stale 篩；stale 保留在簽名中。"""
     today = features_by_day.get(day)
     if today is None or today.empty:
         return pd.DataFrame(columns=["market", "in_pool"])
@@ -471,7 +478,7 @@ def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, 
     frame["b1_status"] = frame.apply(_b1_status, axis=1)
     frame["b1_passed"] = sum((frame[f"{item}_status"] == PASS).astype(int) for item in B1_ITEMS)
     frame["in_pool"] = ((frame["a_status"] == PASS) & (frame["b1_status"] == PASS) & frame["liquid"].astype(bool)
-                        & ~frame["suspect"].astype(bool) & ~frame["market"].isin(stale))
+                        & ~frame["suspect"].astype(bool))
     return frame
 
 

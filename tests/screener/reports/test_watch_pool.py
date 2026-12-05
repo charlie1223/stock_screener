@@ -7,9 +7,11 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from screener.reports import discord, watch_pool
+from screener.data.sync import SyncReport
+from screener.reports import console, discord, watch_pool
 from screener.watch import pool
-from tests.screener.watch.helpers import PARAMS_VALUE, compute_inputs
+from tests.screener.watch.helpers import DAYS, PARAMS_VALUE, compute_inputs
+from tests.screener.watch.helpers import bars as make_bars
 
 
 def _result(**overrides):
@@ -144,7 +146,6 @@ def test_write_watch_pool_bytes_match_direct_writers(tmp_path):
 def _mixed_result():
     """1101、2330 的融資都成立（同 test_pool.py 的逆勢標示測試：120 → 180 張，增 50%）；2330 參考日沒有外資資料，
     外資這一項資料不足（數字是缺值）但仍靠融資入池 → 池子裡的外資數字一檔有值、一檔缺值。"""
-    from tests.screener.watch.helpers import DAYS
     inputs = compute_inputs()
     foreign = inputs["foreign"]
     margin = pd.concat([pd.DataFrame({"date": DAYS, "stock_id": stock, "market": "TWSE",
@@ -173,3 +174,60 @@ def test_no_data_items_leave_numbers_empty_and_integer_columns_stay_integers(tmp
     assert table.loc[table["status"] == watch_pool.EXITED, columns].eq("").all(axis=None)
     assert "nan" not in "\n".join(watch_pool.render_lines(result))
     assert "nan" not in discord.build_watch_payload(result)["embeds"][0]["description"]
+
+
+# ---- B2 成立的非空池子一路走完 JSON、CSV、終端機、Discord ----
+def _b2_result():
+    """1101 的收盤改成 10, 11, 12, 13, 12.8, 13.5, 14.5, 15.5, 16.5（單日漲跌都不超過 11%，第 4 列留下一個波段低點），
+    其餘輸入同 compute_inputs；只有 1101 有報價：現價 16.0、最高 16.4、最低 15.9、量 10、昨收 16.5（等於最後收盤，不換算）。
+    - A：4 日線 (13.5 + 14.5 + 15.5 + 16.5) / 4 = 15，收盤 16.5 高於它；2 日前的 4 日線 (13 + 12.8 + 13.5 + 14.5) / 4
+      = 13.45 → 已上揚；乖離 (16.5 / 15 − 1) × 100 = +10.0%。最近 3 天都成立，外資同原本 → 入池 11-30、3 天（上限）。
+    - B2（5 列高點、2 列對 5 列均量、前後各 1 根的波段低點、往回 10 列）：
+      近 5 列最高價 14.0、15.0、16.0、17.0 與今天 16.4 → 17.0（參考日那列）；回檔 (1 − 16 / 17) × 100 = 5.88%，在 3%～20%；
+      量 (100 + 10) / 2 = 55，(100 × 4 + 10) / 5 = 82 → 0.6707 ≤ 0.7；
+      高點之前的低點 9.5、10.5、11.5、12.5、12.3、13.0、14.0、15.0 中，12.3 比前後都低 → 波段低點 12.3；
+      高點之後的最低是今天的 15.9 ≥ 12.3 → 三項成立，B2 成立。
+    - 2330 沒有報價 → B2 資料不足。排序 B2 優先：1101、2330。"""
+    inputs = compute_inputs()
+    bars = inputs["bars"]
+    closes = [10, 11, 12, 13, 12.8, 13.5, 14.5, 15.5, 16.5]
+    rebuilt = bars[bars["stock_id"] != "1101"]
+    bars = pd.concat([rebuilt, make_bars("1101", closes, value=3e7)], ignore_index=True)
+    quotes = pd.DataFrame({"stock_id": ["1101"], "price": [16.0], "high": [16.4], "low": [15.9], "volume": [10.0],
+                           "prev_close": [16.5]})
+    return pool.compute(**{**inputs, "bars": bars, "quotes": quotes})
+
+
+def test_a_pool_with_b2_goes_through_every_output(tmp_path):
+    result = _b2_result()
+    assert result.pool["stock_id"].tolist() == ["1101", "2330"]
+    row = result.pool.iloc[0]
+    assert (row["b2"], row["pullback_pct"], row["volume_ratio"], row["swing_low"], row["low_after"]) == \
+        (True, pytest.approx(100 / 17), pytest.approx(55 / 82), 12.3, 15.9)
+
+    json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
+    document = json.loads(json_path.read_text(encoding="utf-8"))
+    # 剔除仍是 1102（成交金額）、1216（防呆）、2317（A 不成立），與原本的 fixture 相同
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 1}
+    assert [(item["stock_id"], item["b2"]) for item in document["pool"]] == [("1101", True), ("2330", False)]
+    table = pd.read_csv(csv_path, dtype={"stock_id": str})
+    assert table.loc[table["stock_id"] == "1101", ["status", "b2"]].values.tolist() == [["池中", True]]
+
+    lines = console.render_watch(result, SyncReport()).split("\n")
+    assert lines[:4] == ["=" * console.WIDTH, f"  {watch_pool.TITLE}", "=" * console.WIDTH, "  資料同步完成，沒有缺漏與錯誤"]
+    assert "  池子 2 檔｜新進 1 檔｜剔除 3 檔｜今日 B2 1 檔" in lines and "  今日 B2：1101" in lines
+    block = lines.index("  1101 台泥｜收 16.50｜乖離 +10.0%｜A 已上揚｜入池 2026-11-30（3+ 天）")
+    assert lines[block + 1] == "    B1：外資成立；融資資料不足（沒有融資資料）；大戶資料不足（沒有集保資料）"
+    # 參考日最高 17.0 不低於前 4 列最高 16.0 → 近期創一年新高；沒有大盤外資與融資資料 → 兩個逆勢標示資料不足
+    assert lines[block + 2] == "    B2｜近期創一年新高、外資逆勢資料不足、融資逆勢資料不足"
+    assert block < lines.index(next(line for line in lines if line.startswith("  2330 ")))
+
+    embed = discord.build_watch_payload(result)["embeds"][0]
+    assert embed["color"] == discord.COLOR_MATCH
+    assert "今日 B2 1 檔：1101" in embed["description"].split("\n")
+
+
+def test_render_watch_without_a_result_still_shows_the_title_and_sync_status():
+    text = console.render_watch(None, SyncReport(errors=["twse_margin 2026-12-02：連線逾時"]))
+    assert text.split("\n") == ["=" * console.WIDTH, f"  {watch_pool.TITLE}", "=" * console.WIDTH,
+                                "  ⚠️  同步錯誤 1 則：", "    - twse_margin 2026-12-02：連線逾時"]

@@ -34,7 +34,6 @@ def last_row(features, stock_id):
 
 
 RISING = [10, 11, 12, 13, 14, 15, 16, 17, 18]
-CHIP_COLUMNS = ["date", "stock_id", "market", "foreign_pct"]
 PARAMS_VALUE = {**PARAMS, "watch_min_avg_value": 2e7}
 
 

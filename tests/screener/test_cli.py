@@ -63,9 +63,11 @@ class FakeClient:
 class FakeSync:
     def __init__(self, report=None, on_call=None):
         self.calls, self.report, self.on_call = [], report or SyncReport(), on_call
+        self.options = []   # 每次呼叫的關鍵字參數（例如盤中回補上限 max_backfill_days）
 
-    def __call__(self, store, client, session_date, as_of):
+    def __call__(self, store, client, session_date, as_of, **options):
         self.calls.append((session_date, as_of))
+        self.options.append(options)
         if self.on_call is not None:
             self.on_call(store)
         return self.report
@@ -1002,3 +1004,35 @@ def test_market_env_failure_with_incomplete_sync_still_returns_5(tmp_path, sampl
     assert (folder / "screener_left_131000.csv").exists() and not (folder / "market_env.csv").exists()
     assert json.loads((folder / "market_env.json").read_text(encoding="utf-8"))["error"] == "KeyError: 'close'"
     assert _record(out, "20261202", "left", "131000")["exit_code"] == 5
+
+
+# ---- 同步在盤中不做大量回補（觀察池設計文件第 8 節） ----
+@pytest.mark.parametrize("as_of,session,expected", [
+    (datetime(2026, 12, 2, 8, 29), "2026-12-02", None),     # 08:30 之前不限制
+    (datetime(2026, 12, 2, 8, 30), "2026-12-02", 5),
+    (datetime(2026, 12, 2, 13, 10), "2026-12-02", 5),
+    (datetime(2026, 12, 2, 13, 59), "2026-12-02", 5),
+    (datetime(2026, 12, 2, 14, 0), "2026-12-02", None),     # 14:00（含）之後不限制
+    (datetime(2026, 12, 3, 10, 0), "2026-12-02", None),     # 報價不是今天：今天不是交易日
+])
+def test_backfill_limit_applies_only_on_a_trading_day_between_0830_and_1400(as_of, session, expected):
+    assert cli._backfill_limit(as_of, session) == expected
+
+
+def test_run_passes_the_backfill_limit_to_sync(tmp_path, small_db, fake_sync):
+    assert _run("left", small_db, tmp_path / "a", FakeClient(SMALL_QUOTES)) == 0                 # 12-02 13:10
+    assert _run("left", small_db, tmp_path / "b", FakeClient(SMALL_QUOTES), as_of=NEXT_DAY,
+                allow_stale_quotes=True) == 0                                                       # 報價是前一天
+    assert fake_sync.options == [{"max_backfill_days": 5}, {"max_backfill_days": None}]
+
+
+def test_market_command_passes_the_backfill_limit_to_sync(tmp_path, sample_db, sample_quotes, fake_sync):
+    assert _market(sample_db, tmp_path / "out", FakeClient(sample_quotes)) == 0
+    assert fake_sync.options == [{"max_backfill_days": 5}]
+
+
+def test_sync_command_is_never_limited(tmp_path, monkeypatch, capsys):
+    fake = FakeSync(report=SyncReport(trading_days=["2026-12-01"]))
+    monkeypatch.setattr(cli, "sync_store", fake)
+    assert cli.sync_command(as_of=datetime(2026, 12, 2, 10, 0), store_path=tmp_path / "m.db", client=None) == 0
+    assert fake.options == [{}]

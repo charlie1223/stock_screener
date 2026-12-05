@@ -177,3 +177,8 @@ SCREENING_PARAMS.update({
     "env_percentile_days": 250,              # 相對位置最多看過去幾個交易日
     "env_percentile_min_days": 60,           # 歷史少於這個天數不給相對位置
 })
+
+# ---- 同步在盤中不做大量回補（觀察池設計文件第 8 節）：交易日這段時間內，每個逐日資料集最多只補最近幾個交易日 ----
+SYNC_LIMITED_START = time(8, 30)
+SYNC_LIMITED_END = time(14, 0)
+SYNC_LIMITED_MAX_DAYS = 5

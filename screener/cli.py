@@ -160,11 +160,22 @@ def _prepare(store: Store, *, as_of: datetime, client, allow_stale_quotes: bool,
     # 交易日曆無法確認更新的一天（抓取失敗）時，改以那一天為參考交易日：日K、法人、融資與大盤資料都落後它，一律視為過期
     latest_trading_day = None
     if not skip_sync:
-        sync_report = sync_store(store, client, quotes.session_date, as_of)
+        sync_report = sync_store(store, client, quotes.session_date, as_of,
+                                 max_backfill_days=_backfill_limit(as_of, quotes.session_date))
         latest_trading_day = sync_report.latest_unresolved_day or (
             sync_report.trading_days[0] if sync_report.trading_days else None)
     return _Session(quotes=quotes, stale_quotes=stale_quotes, coverage=coverage,
                     market_time=market_time, sync_report=sync_report, latest_trading_day=latest_trading_day)
+
+
+def _backfill_limit(as_of: datetime, session_date: str) -> int | None:
+    """交易日 08:30–14:00 執行時，同步的每個逐日資料集最多只補最近幾個交易日（觀察池設計文件第 8 節）；
+    其他時候不限制。報價日期等於執行日才算交易日（非交易日拿到的即時報價是前一交易日的）。"""
+    if session_date != as_of.date().isoformat():
+        return None
+    if settings.SYNC_LIMITED_START <= as_of.time() < settings.SYNC_LIMITED_END:
+        return settings.SYNC_LIMITED_MAX_DAYS
+    return None
 
 
 def _market_env(ctx: MarketContext, *, intraday: bool) -> tuple[dict, pd.DataFrame]:

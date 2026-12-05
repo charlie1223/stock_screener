@@ -42,6 +42,8 @@ class SyncReport:
     missing_latest: list[str] = field(default_factory=list)  # 缺最近一個交易日（或最新一份）的資料集
     # 交易日曆在找到第一個交易日之前，抓取失敗的最新平日（無法確認它是不是交易日）；沒有時為 None
     latest_unresolved_day: str | None = None
+    # 盤中限制回補時，各資料集延後到下一次非盤中執行才補的交易日數（沒有延後的資料集不列）
+    deferred: dict[str, int] = field(default_factory=dict)
 
 
 BAR_HISTORY_DAYS = 500      # 240 日線要先有 240 列，再加約一年才有相對位置（大盤環境設計文件 5.2）
@@ -129,15 +131,37 @@ class _ErrorStreak:
         return True
 
 
-def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: int, report, as_of) -> list[str]:
+def _defer(report: SyncReport, dataset: Dataset, days: int, limit: int, unit: str = "個交易日") -> None:
+    """記下延後的天數，並寫一則訊息進同步錯誤（讓終端機、通知、執行紀錄都看得到，結束碼因此為 5）。"""
+    if days <= 0:
+        return
+    report.deferred[dataset.name] = days
+    message = (f"{dataset.name}：盤中只補最近 {limit} 個交易日，"
+               f"另有 {days} {unit}延後到非交易時段的下一次執行（設計文件第 8 節）")
+    report.errors.append(message)
+    logger.warning(message)
+
+
+def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: int, report, as_of,
+                   limit: int | None = None) -> list[str]:
+    """limit 不是 None 時（盤中）：已找到 limit 個交易日之後，不再抓還不知道是不是交易日的平日，
+    只記為延後；已經確認過的交易日照常列入。"""
     status = store.sync_status(calendar.name)
     streak = _ErrorStreak(calendar, report)
     trading_days: list[str] = []
+    deferred = 0
     latest_failed = False   # 第一個成功的交易日之前，是否有抓取失敗的日期（假日不算）
     for position, day in enumerate(_weekdays_before(session_date, need * 2 + 40)):
         state = status.get(day)
         recheck = state == "no_data" and position < RECHECK_CALENDAR_WEEKDAYS
         if state is None or state == "error" or recheck:
+            if limit is not None and len(trading_days) >= limit:
+                if state == "no_data":
+                    continue
+                deferred += 1
+                if len(trading_days) + deferred >= need:
+                    break
+                continue
             state = _fetch_one(store, client, calendar, day, report, as_of)
             if state == "error" and not trading_days:
                 latest_failed = True
@@ -151,27 +175,35 @@ def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: in
                 break
     if latest_failed or not trading_days:
         report.missing_latest.append(CALENDAR_DATASET)
-    if len(trading_days) < need:
+    if deferred:
+        _defer(report, calendar, deferred, limit, unit="個平日（還不知道是不是交易日）")
+    elif len(trading_days) < need:
         message = f"{calendar.name}：只找到 {len(trading_days)} 個交易日，少於需要的 {need} 個"
         report.errors.append(message)
         logger.warning(message)
     return trading_days
 
 
-def _sync_daily(store, client, dataset: Dataset, days: list[str], report, as_of) -> None:
+def _sync_daily(store, client, dataset: Dataset, days: list[str], report, as_of, limit: int | None = None) -> None:
+    """days 由近到遠。limit 不是 None 時（盤中）只抓 days 的前 limit 個，其餘缺的日子記為延後。"""
     status = store.sync_status(dataset.name)
     streak = _ErrorStreak(dataset, report)
+    deferred = 0
     for position, day in enumerate(days):
         state = status.get(day)
         if state == "ok":
             continue
         if state == "no_data" and position >= RECHECK_DATASET_DAYS:
             continue
+        if limit is not None and position >= limit:
+            deferred += 1
+            continue
         status[day] = _fetch_one(store, client, dataset, day, report, as_of)
         if streak.record(status[day]):
             break
     if days and status.get(days[0]) != "ok":
         report.missing_latest.append(dataset.name)
+    _defer(report, dataset, deferred, limit)
 
 
 def _sync_latest(store, client, dataset: Dataset, session_date: str, report, as_of) -> None:
@@ -182,17 +214,23 @@ def _sync_latest(store, client, dataset: Dataset, session_date: str, report, as_
         report.missing_latest.append(dataset.name)
 
 
-def sync(store: Store, client, session_date: str, as_of: datetime, datasets: list[Dataset] = DATASETS) -> SyncReport:
-    """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓。"""
+def sync(store: Store, client, session_date: str, as_of: datetime, datasets: list[Dataset] = DATASETS, *,
+         max_backfill_days: int | None = None) -> SyncReport:
+    """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓。
+
+    max_backfill_days 不是 None 時（盤中執行，由 cli 決定），每個逐日資料集只補最近這麼多個交易日，
+    其餘缺的日子記在 report.deferred，並寫一則訊息進 report.errors（設計文件第 8 節）。"""
     report = SyncReport()
     calendar = next(d for d in datasets if d.name == CALENDAR_DATASET)
     need = max(d.history_days for d in datasets if d.kind == "daily")
-    report.trading_days = _sync_calendar(store, client, calendar, session_date, need, report, as_of)
+    report.trading_days = _sync_calendar(store, client, calendar, session_date, need, report, as_of,
+                                         max_backfill_days)
     for dataset in datasets:
         if dataset.name == CALENDAR_DATASET:
             continue
         if dataset.kind == "daily":
-            _sync_daily(store, client, dataset, report.trading_days[: dataset.history_days], report, as_of)
+            _sync_daily(store, client, dataset, report.trading_days[: dataset.history_days], report, as_of,
+                        max_backfill_days)
         else:
             _sync_latest(store, client, dataset, session_date, report, as_of)
     return report

@@ -422,3 +422,45 @@ def test_futures_dataset_does_not_overwrite_foreign_spot_column(store):
                                        Dataset("taifex_futures_oi", "market_daily", futures, history_days=1)])
     row = store.read("market_daily").iloc[0]
     assert row["futures_foreign_oi_net"] == -32000.0 and row["foreign_spot_net"] == 7.0
+
+
+# ---- 盤中限制回補（觀察池設計文件第 8 節） ----
+EIGHT_DAYS = ["2026-12-02", "2026-12-01", "2026-11-30", "2026-11-27", "2026-11-26", "2026-11-25", "2026-11-24",
+              "2026-11-23"]   # 2026-12-03（四）往回 8 個平日，這個測試裡都是交易日
+
+
+def test_limited_sync_on_an_empty_store_fetches_only_the_most_recent_days(store):
+    bars, inst = Recorder("daily_bars"), Recorder("institutional")
+    report = sync(store, None, SESSION, AS_OF, _datasets(bars, inst, bars_days=8, inst_days=8), max_backfill_days=3)
+    assert bars.calls == EIGHT_DAYS[:3]                       # 找到 3 個交易日之後不再查更早的平日
+    assert report.trading_days == EIGHT_DAYS[:3]
+    assert inst.calls == EIGHT_DAYS[:3]
+    assert report.deferred == {CALENDAR_DATASET: 5}           # 還需要 8 − 3 = 5 天：數的是沒抓的平日
+    assert any(message.startswith(f"{CALENDAR_DATASET}：盤中只補最近 3 個交易日，另有 5 個平日（還不知道是不是交易日）延後")
+               for message in report.errors)
+    assert not any("少於需要的" in message for message in report.errors)
+
+
+def test_limited_sync_defers_older_missing_days_of_a_daily_dataset_until_an_unlimited_run(store):
+    bars = Recorder("daily_bars")
+    sync(store, None, SESSION, AS_OF, [Dataset(CALENDAR_DATASET, "daily_bars", bars, history_days=8)])
+    inst = Recorder("institutional")
+    limited = sync(store, None, SESSION, AS_OF, _datasets(bars, inst, bars_days=8, inst_days=8), max_backfill_days=3)
+    assert limited.trading_days == EIGHT_DAYS                 # 已確認的交易日照常列入
+    assert inst.calls == EIGHT_DAYS[:3]
+    assert limited.deferred == {"twse_institutional": 5}
+    assert [m for m in limited.errors if "盤中" in m] == [
+        "twse_institutional：盤中只補最近 3 個交易日，另有 5 個交易日延後到非交易時段的下一次執行（設計文件第 8 節）"]
+    assert limited.missing_latest == []
+    inst.calls.clear()
+    unlimited = sync(store, None, SESSION, AS_OF, _datasets(bars, inst, bars_days=8, inst_days=8))
+    assert inst.calls == EIGHT_DAYS[3:]
+    assert unlimited.deferred == {} and unlimited.errors == []
+
+
+def test_limited_sync_with_an_up_to_date_store_defers_nothing(store):
+    bars, inst = Recorder("daily_bars"), Recorder("institutional")
+    datasets = _datasets(bars, inst, bars_days=8, inst_days=8)
+    sync(store, None, SESSION, AS_OF, datasets)
+    report = sync(store, None, SESSION, AS_OF, datasets, max_backfill_days=3)
+    assert report.deferred == {} and report.errors == [] and report.trading_days == EIGHT_DAYS

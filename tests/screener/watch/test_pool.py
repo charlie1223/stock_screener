@@ -156,3 +156,51 @@ def test_compute_marks_stale_chip_data_as_no_data_with_the_latest_date():
     reasons = stale.excluded.set_index("stock_id").loc["1101", "reasons"]
     assert reasons == ["B1 資料不足（外資資料不足：外資持股比例過期（最新 2026-12-01）；融資資料不足：沒有融資資料；"
                        "大戶資料不足：沒有集保資料）"]
+
+
+# ---- 審查修正：B2 均量用自己的視窗、今天的係數只取當天的事件、逆勢標示經 compute 串接 ----
+def test_b2_volume_average_uses_its_own_window_longer_than_the_high_window():
+    params = {**PARAMS, "watch_b2_volume_avg_days": 7}
+    out = pool.b2_item(HISTORY, QUOTE, params)
+    # 歷史 7 列加今天共 8 列；均量取最後 7 列：(100 + 100 + 100 + 120 + 80 + 80 + 30) / 7 = 610 / 7 = 87.142857
+    # 近 2 列均量 (80 + 30) / 2 = 55；55 / (610 / 7) = 385 / 610 = 0.631148（若被 5 日高點視窗截斷會是 55 / 82 = 0.6707）
+    assert out["volume_ratio"] == pytest.approx(385 / 610) and out["volume_status"] == pool.PASS
+    # 高點視窗仍是 5 列：回檔 5.3846%
+    assert out["pullback_pct"] == pytest.approx(5.384615, abs=1e-5)
+
+
+def test_b2_history_shorter_than_the_volume_average_window_is_no_data():
+    params = {**PARAMS, "watch_b2_volume_avg_days": 7}
+    out = pool.b2_item(HISTORY.tail(5), QUOTE, params)          # 5 列加今天共 6 列 < 7
+    assert (out["b2_reason"], out["volume_status"], out["pullback_status"], out["b2"]) == \
+        ("日K不足 7 筆", pool.NO_DATA, pool.NO_DATA, False)
+
+
+def test_today_factors_ignore_events_between_the_reference_day_and_the_session():
+    events = pd.DataFrame({"date": ["2026-12-02", "2026-12-03"], "stock_id": ["1101", "2330"], "market": "TWSE",
+                           "kind": "exright", "prev_close": [20.0, 100.0], "ref_price": [18.0, 50.0]})
+    today = pd.DataFrame({"prev_close": [20.0, 100.0]}, index=pd.Index(["1101", "2330"], name="stock_id"))
+    last_close = pd.Series({"1101": 20.0, "2330": 100.0})
+    factors = pool.today_factors(events, last_close, today, "2026-12-01", "2026-12-03")
+    # 1101 的 12-02 事件在參考日之後、今天之前：adjusted_bars() 已經套用（套到今天前一天為止），這裡不能再乘一次；
+    # 昨收等於最後收盤 → 不列出。2330 的事件在今天 12-03：100 → 50，係數 0.5
+    assert factors.to_dict() == {"2330": 0.5}
+
+
+def test_compute_contrarian_labels_reach_the_pool():
+    from tests.screener.watch.helpers import DAYS
+    market_daily = pd.DataFrame({"date": DAYS, "foreign_spot_net": [-1e9] * len(DAYS)})
+    market_margin = pd.DataFrame({"date": DAYS, "market": "TWSE",
+                                  "margin_amount": [2e11 - i * 1e9 for i in range(len(DAYS))]})
+    margin = pd.concat([pd.DataFrame({"date": DAYS, "stock_id": stock, "market": "TWSE",
+                                      "margin_balance": [100.0 + 10 * i for i in range(len(DAYS))]})
+                        for stock in ("1101", "2330")], ignore_index=True)
+    result = pool.compute(**compute_inputs(market_daily=market_daily, market_margin=market_margin, margin=margin))
+    rows = result.pool.set_index("stock_id")
+    # 融資也成立後 2330 從 11-30 起就在池子裡，不再是新進；這裡只看兩檔都在池子裡
+    assert sorted(rows.index) == ["1101", "2330"]
+    # watch_contrarian_days = 2：端點是 11-30 與參考日 12-02
+    # 外資：最後 2 天大盤外資現貨合計 −2e9 < 0（賣超）；1101 外資持股 16 → 18、2330 11.5 → 13 都增加 → True
+    # 融資：上市融資金額 2e11 − 6e9 → 2e11 − 8e9 減少；兩檔融資餘額 160 → 180 增加 → True
+    assert rows.loc["1101", ["foreign_contrarian", "margin_contrarian"]].tolist() == [True, True]
+    assert rows.loc["2330", ["foreign_contrarian", "margin_contrarian"]].tolist() == [True, True]

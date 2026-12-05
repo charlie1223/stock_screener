@@ -347,9 +347,11 @@ def today_rows(quotes: pd.DataFrame, elapsed_fraction: float) -> pd.DataFrame:
 def today_factors(events: pd.DataFrame, last_close: pd.Series, today: pd.DataFrame, reference_day: str,
                   session_date: str) -> pd.Series:
     """把歷史換算到今天價格基準的係數（股票 → 係數，沒有列出的是 1）。
-    參考日之後、今天（含）的事件優先；今天的事件表還沒有這筆時，用報價的昨收 ÷ 資料庫最後一個收盤（兩者不同時）。"""
+    只取日期正好是今天（session_date）的事件：今天以前的事件 adjusted_bars() 已經套用，再乘一次會重複。
+    事件表還沒有今天這筆時，用報價的昨收 ÷ 資料庫最後一個收盤（兩者不同時）。
+    reference_day 保留在簽名中，目前不使用。"""
     factors = {}
-    upcoming = events[(events["date"] > reference_day) & (events["date"] <= session_date)]
+    upcoming = events[events["date"] == session_date]
     if not upcoming.empty:
         factors.update(event_factors(upcoming).groupby("stock_id")["factor"].prod().to_dict())
     for stock, row in today.iterrows():
@@ -372,8 +374,9 @@ def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
     today = pd.DataFrame([{"high": quote["high"], "low": quote["low"], "close": quote["close"], "volume": quote["volume"]}])
     rows = pd.concat([history[["high", "low", "close", "volume"]], today], ignore_index=True)
     span = params["watch_b2_high_days"]
-    if len(rows) < span:
-        out["b2_reason"] = f"日K不足 {span} 筆"
+    needed = max(span, params["watch_b2_volume_avg_days"], params["watch_b2_volume_days"])
+    if len(rows) < needed:
+        out["b2_reason"] = f"日K不足 {needed} 筆"
         return out
     recent = rows.iloc[-span:]
     peak = float(recent["high"].max())
@@ -382,7 +385,7 @@ def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
     out["pullback_pct"] = pullback
     out["pullback_status"] = PASS if (params["watch_b2_pullback_min"] - EPSILON <= pullback
                                       <= params["watch_b2_pullback_max"] + EPSILON) else FAIL
-    average = float(recent["volume"].tail(params["watch_b2_volume_avg_days"]).mean())
+    average = float(rows["volume"].tail(params["watch_b2_volume_avg_days"]).mean())
     if average > 0:
         ratio = float(rows["volume"].tail(params["watch_b2_volume_days"]).mean()) / average
         out["volume_ratio"] = ratio

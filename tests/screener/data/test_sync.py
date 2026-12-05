@@ -511,11 +511,37 @@ def test_range_dataset_failure_is_reported_and_retried_from_the_start(store):
 
 
 def test_range_dataset_without_events_counts_as_done(store):
+    events = RangeRecorder()
+    sync(store, None, SESSION, AS_OF, _with_events(events))           # 先有一次成功
+    events.no_data = True
+    report = sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 15), _with_events(events))
+    assert report.errors == [] and report.missing_latest == []
+    sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 20), _with_events(events))
+    assert len(events.calls) == 2
+
+
+def test_range_dataset_first_fetch_without_events_is_an_anomaly_and_is_fetched_in_full_again(store):
     events = RangeRecorder(no_data=True)
     report = sync(store, None, SESSION, AS_OF, _with_events(events))
-    assert report.errors == [] and report.missing_latest == []
-    sync(store, None, SESSION, AS_OF, _with_events(events))
-    assert len(events.calls) == 1
+    assert report.errors == ["twse_exright_events 2024-11-03 至 2026-12-03：首次抓取整段期間沒有資料，"
+                             "視為來源異常，下次會再抓整段"]
+    assert report.missing_latest == ["twse_exright_events"]
+    sync(store, None, SESSION, datetime(2026, 12, 3, 13, 20), _with_events(events))
+    assert len(events.calls) == 1                                  # 同一個交易日仍只請求一次
+    sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 15), _with_events(events))
+    assert events.calls[-1] == ("2024-11-04", "2026-12-04")        # 從來沒有成功過：仍抓整段 760 天
+
+
+def test_range_dataset_overlap_starts_from_the_last_ok_not_from_a_later_no_data(store):
+    events = RangeRecorder()
+    sync(store, None, SESSION, AS_OF, _with_events(events))           # 12-03 成功
+    events.no_data = True
+    sync(store, None, "2026-12-04", datetime(2026, 12, 4, 13, 15), _with_events(events))   # 12-04 沒有事件
+    events.no_data = False
+    report = sync(store, None, "2026-12-07", datetime(2026, 12, 7, 13, 15), _with_events(events))
+    # 最後一次成功是 12-03 → 往回 30 天是 11-03（若從 no_data 的 12-04 算會是 11-04）
+    assert events.calls == [("2024-11-03", "2026-12-03"), ("2026-11-03", "2026-12-04"), ("2026-11-03", "2026-12-07")]
+    assert report.errors == []
 
 
 def test_range_dataset_is_not_limited_by_the_intraday_backfill_limit(store):

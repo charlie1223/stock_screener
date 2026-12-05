@@ -295,7 +295,8 @@ EXRIGHT_FIELDS = ["除權息日期", "代號", "除權息前收盤價", "除權�
 def parse_exright_events(payload, start: str, end: str) -> pd.DataFrame:
     """只留 4 碼代號；價格缺漏或 <= 0 的列略過。區間內沒有任何事件丟 NoDataError；
     只有非 4 碼代號的事件時回空表（短區間沒有個股事件是正常的）。
-    回應頂層 date 是「起日~迄日」（西元 8 碼），與請求不符時丟 FormatError。"""
+    回應頂層 date 是「起日~迄日」（西元 8 碼），與請求不符時丟 FormatError；先核對期間再判空表，
+    期間不符的空回應不會被當成沒有資料。"""
     source = "TPEx exDailyQ"
     tables = payload.get("tables") if isinstance(payload, dict) else None
     if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
@@ -303,12 +304,12 @@ def parse_exright_events(payload, start: str, end: str) -> pd.DataFrame:
     table = tables[0]
     if "data" not in table or "fields" not in table:
         raise FormatError(f"{source} tables[0] 缺少 fields 或 data")
-    if not table["data"]:
-        raise NoDataError(f"{source}：{start} 至 {end} 沒有除權息資料")
     expected = f"{iso_to_compact(start)}~{iso_to_compact(end)}"
     actual = str(payload.get("date", "")).strip()
     if actual != expected:
         raise FormatError(f"{source} 回應的期間 {actual!r} 與請求的 {expected!r} 不符")
+    if not table["data"]:
+        raise NoDataError(f"{source}：{start} 至 {end} 沒有除權息資料")
     index = _field_index(table, EXRIGHT_FIELDS, source)
     records = []
     for item in _rows(table, len(_fields(table)), source):

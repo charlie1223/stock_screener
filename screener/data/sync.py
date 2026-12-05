@@ -31,7 +31,7 @@ MAX_CONSECUTIVE_ERRORS = 5      # 單一資料集單次執行連續失敗幾次�
 class Dataset:
     name: str
     table: str
-    fetch: Callable[[object, str], pd.DataFrame]
+    fetch: Callable[[object, str], pd.DataFrame] | Callable[[object, str, str], pd.DataFrame]
     history_days: int = 60
     # daily：每個交易日一份；latest：來源只給最新一份；
     # range：一次請求抓一段日期區間（fetch 的簽章是 (client, start, end)），用於價格事件
@@ -142,7 +142,7 @@ class _ErrorStreak:
         return True
 
 
-def _defer(report: SyncReport, dataset: Dataset, days: int, limit: int, unit: str = "個交易日") -> None:
+def _defer(report: SyncReport, dataset: Dataset, days: int, limit: int | None, unit: str = "個交易日") -> None:
     """記下延後的天數，並寫一則訊息進同步錯誤（讓終端機、通知、執行紀錄都看得到，結束碼因此為 5）。"""
     if days <= 0:
         return
@@ -156,7 +156,8 @@ def _defer(report: SyncReport, dataset: Dataset, days: int, limit: int, unit: st
 def _sync_calendar(store, client, calendar: Dataset, session_date: str, need: int, report, as_of,
                    limit: int | None = None) -> list[str]:
     """limit 不是 None 時（盤中）：已找到 limit 個交易日之後，不再抓還不知道是不是交易日的平日，
-    只記為延後；已經確認過的交易日照常列入。"""
+    只記為延後；已經確認過的交易日照常列入。延後時回傳的交易日中間可能有尚未確認的空洞
+    （夾在已確認的交易日之間、這次沒抓的平日）。"""
     status = store.sync_status(calendar.name)
     streak = _ErrorStreak(calendar, report)
     trading_days: list[str] = []
@@ -226,23 +227,35 @@ def _sync_latest(store, client, dataset: Dataset, session_date: str, report, as_
 
 
 def _sync_range(store, client, dataset: Dataset, session_date: str, report, as_of) -> None:
-    """抓 [起日, session_date] 一段期間，成功（含期間內沒有資料）時以 session_date 記入 sync_log。
-    起日：第一次是 session_date 往回 EVENT_HISTORY_DAYS 個日曆天；之後是上次記錄的迄日往回 EVENT_OVERLAP_DAYS 個日曆天。
-    已經抓到 session_date 的不再抓（同一個交易日只請求一次）。只有一個請求，所以不受盤中回補上限影響。"""
+    """抓 [起日, session_date] 一段期間，結果以 session_date 記入 sync_log。
+    起日：有過成功（ok）時，是最後一次成功的迄日往回 EVENT_OVERLAP_DAYS 個日曆天；從來沒有成功過時，
+    是 session_date 往回 EVENT_HISTORY_DAYS 個日曆天（整段）。
+    已經請求過 session_date 的（ok 或 no_data）不再抓（同一個交易日只請求一次）。只有一個請求，所以不受盤中回補上限影響。
+    整段期間（約兩年）在真實資料上一定有事件，所以從來沒有成功過、這次又回沒有資料時視為來源異常：
+    寫一則錯誤並列入 missing_latest，下次照樣抓整段；有過成功之後的沒有資料（最近一段真的沒有事件）算完成。"""
     status = store.sync_status(dataset.name)
-    done = sorted(day for day, state in status.items() if state in ("ok", "no_data"))
-    if done and done[-1] >= session_date:
+    requested = sorted(day for day, state in status.items() if state in ("ok", "no_data"))
+    if requested and requested[-1] >= session_date:
         return
-    since, back = (done[-1], EVENT_OVERLAP_DAYS) if done else (session_date, EVENT_HISTORY_DAYS)
+    succeeded = sorted(day for day, state in status.items() if state == "ok")
+    since, back = (succeeded[-1], EVENT_OVERLAP_DAYS) if succeeded else (session_date, EVENT_HISTORY_DAYS)
     start = (date.fromisoformat(since) - timedelta(days=back)).isoformat()
     ranged = replace(dataset, fetch=lambda client_, end: dataset.fetch(client_, start, end))
-    if _fetch_one(store, client, ranged, session_date, report, as_of) == "error":
+    state = _fetch_one(store, client, ranged, session_date, report, as_of)
+    anomaly = state == "no_data" and not succeeded
+    if anomaly:
+        message = (f"{dataset.name} {start} 至 {session_date}：首次抓取整段期間沒有資料，"
+                   f"視為來源異常，下次會再抓整段")
+        report.errors.append(message)
+        logger.warning(message)
+    if state == "error" or anomaly:
         report.missing_latest.append(dataset.name)
 
 
 def sync(store: Store, client, session_date: str, as_of: datetime, datasets: list[Dataset] = DATASETS, *,
          max_backfill_days: int | None = None) -> SyncReport:
-    """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓。
+    """補齊 session_date 之前的資料。session_date 當天由即時報價提供，不在這裡抓；
+    例外是 range 資料集（價格事件），它的迄日是 session_date（當天生效的事件要先知道）。
 
     max_backfill_days 不是 None 時（盤中執行，由 cli 決定），每個逐日資料集只補最近這麼多個交易日，
     其餘缺的日子記在 report.deferred，並寫一則訊息進 report.errors（設計文件第 8 節）。"""

@@ -474,6 +474,13 @@ def test_exright_events_without_rows_raise_no_data(load):
         tpex.parse_exright_events(payload, "2026-06-01", "2026-08-31")
 
 
+def test_exright_events_empty_reply_for_another_period_is_a_period_mismatch_not_no_data(load):
+    payload = load("exright")
+    payload["tables"][0]["data"] = []
+    with pytest.raises(FormatError, match="期間"):
+        tpex.parse_exright_events(payload, "2026-06-01", "2026-09-30")
+
+
 def test_fetch_exright_events_sends_roc_dates(load):
     client = FakeClient(load("exright"))
     assert len(tpex.fetch_exright_events(client, "2026-06-01", "2026-08-31")) == 3

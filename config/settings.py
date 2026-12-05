@@ -182,3 +182,45 @@ SCREENING_PARAMS.update({
 SYNC_LIMITED_START = time(8, 30)
 SYNC_LIMITED_END = time(14, 0)
 SYNC_LIMITED_MAX_DAYS = 5
+
+# ---- 觀察池（子專案 3）：初值，由專案擁有者看過校準表後定案。定義見 docs/superpowers/specs/2026-12-05-watch-pool-design.md 第 4 節 ----
+SCREENING_PARAMS.update({
+    # 4.1 共用
+    "watch_avg_value_days": 20,              # 計入的股票：參考日（含）往前 20 個交易日的平均成交金額
+    "watch_min_avg_value": 20_000_000,       # ……不低於 2,000 萬元
+    "watch_history_days": 60,                # 每次重算最近 60 個交易日的池子（入池日、新進、剔除）
+    # 4.2 A：長期趨勢
+    "watch_ma_days": 240,                    # 240 日簡單均線
+    "watch_ma_rise_days": 10,                # 條件二：今天的均線高於 10 個交易日前
+    "watch_turn_days": 10,                   # 條件三：收盤高於接下來 10 個交易日的每一個扣抵價
+    "watch_min_bars": 250,                   # 還原日K不足 250 筆是資料不足
+    "watch_new_high_days": 250,              # 一年新高：不低於那一天之前 250 個交易日的最高價
+    "watch_new_high_recent_days": 20,        # ……近 20 個交易日內有任何一天
+    # 4.3 B1：長期籌碼
+    "watch_chip_window": 120,                # 視窗 W
+    "watch_week_step": 5,                    # 多數週在增加：每 5 個交易日取一個值
+    "watch_week_up_ratio": 0.6,              # ……後一個比前一個大的次數不少於六成
+    "watch_min_coverage": 0.9,               # 視窗內有資料的天數不到九成是資料不足
+    "watch_recent_days": 20,                 # 外資：參考日不低於 20 個交易日前
+    "watch_foreign_min_rise": 2.0,           # 外資：比 W 日前高 2.0 個百分點以上
+    "watch_margin_min_base": 100,            # 融資：W 日前的餘額不少於 100 張
+    "watch_margin_min_rise_pct": 30.0,       # 融資：參考日比 W 日前多 30% 以上
+    "watch_margin_near_high": 0.95,          # 融資：不低於視窗內最高值的 95%
+    "watch_holders_levels": [12, 13, 14, 15],  # 大戶：集保第 12 到 15 級（400,001 股以上）占比相加
+    "watch_holders_weeks": 5,                # 大戶：最近 5 份週資料
+    "watch_holders_rises": 4,                # 大戶：連續 4 次比前一週高
+    "watch_holders_max_gap_days": 10,        # 大戶：相鄰兩份相隔超過 10 天是資料不足
+    "watch_contrarian_days": 20,             # 逆勢標示：近 20 日累計、比 20 個交易日前
+    # 4.4 B2：賣壓消失
+    "watch_b2_high_days": 20,                # 近 20 個交易日的最高價（含今天）
+    "watch_b2_pullback_min": 3.0,            # 回檔：比高點低 3% 到 20%
+    "watch_b2_pullback_max": 20.0,
+    "watch_b2_volume_days": 3,               # 量縮：最近 3 個交易日（含今天）的平均量
+    "watch_b2_volume_avg_days": 20,          # ……對 20 日均量（含今天）
+    "watch_b2_volume_ratio": 0.7,            # ……不高於 0.7 倍
+    "watch_b2_swing_window": 5,              # 不破前低：波段低點判定前後各 5 根（同左側的底底高）
+    "watch_b2_swing_lookback": 60,           # ……在高點之前最多往回找 60 根
+    # 4.5 還原價的防呆
+    "watch_max_daily_move": 11.0,            # 還原後單日收盤漲跌超過 11% 視為有沒抓到的事件
+    "watch_guard_days": 270,                 # ……檢查最近 270 個交易列（A 與一年新高用到的範圍）
+})

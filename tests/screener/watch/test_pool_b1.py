@@ -177,3 +177,35 @@ def test_contrarian_flags_without_market_data_are_unknown():
                                   pd.DataFrame(columns=["date", "market", "margin_amount"]), CALENDAR,
                                   pd.Series({"A": "TWSE"}), PARAMS)
     assert flags.loc["A"].tolist() == [None, None]
+
+
+def test_foreign_contrarian_is_unknown_when_a_market_day_in_the_window_is_missing():
+    foreign = _table({"A": [10] * 6 + [10.5, 11], "B": [10] * 8})
+    no_margin = pd.DataFrame(columns=["date", "market", "margin_amount"])
+    markets = pd.Series({"A": "TWSE", "B": "TWSE"})
+    # 近 2 日只有參考日有外資買賣超（倒數第 2 天缺）→ 無法算近 2 日累計 → 留空
+    partial = pd.DataFrame({"date": CALENDAR[-1:], "foreign_spot_net": [-1e9]})
+    flags = pool.contrarian_flags(foreign, foreign, partial, no_margin, CALENDAR, markets, PARAMS)
+    assert flags["foreign_contrarian"].to_dict() == {"A": None, "B": None}
+    # 兩天都有：−30 億 + 10 億 = −20 億 → 賣超；A 比 2 日前高 → 逆勢，B 持平 → 不是
+    full = pd.DataFrame({"date": CALENDAR[-2:], "foreign_spot_net": [-3e9, 1e9]})
+    flags = pool.contrarian_flags(foreign, foreign, full, no_margin, CALENDAR, markets, PARAMS)
+    assert flags["foreign_contrarian"].to_dict() == {"A": True, "B": False}
+
+
+def test_foreign_contrarian_is_unknown_when_the_stock_has_no_value_on_the_reference_day():
+    foreign = _table({"A": [10] * 6 + [10.5, None], "B": [10] * 6 + [10.5, 11]})   # A 參考日沒有資料，不得沿用前一天
+    market_daily = pd.DataFrame({"date": CALENDAR[-2:], "foreign_spot_net": [-3e9, 1e9]})
+    flags = pool.contrarian_flags(foreign, foreign, market_daily, pd.DataFrame(columns=["date", "market", "margin_amount"]),
+                                  CALENDAR, pd.Series({"A": "TWSE", "B": "TWSE"}), PARAMS)
+    assert flags["foreign_contrarian"].to_dict() == {"A": None, "B": True}
+
+
+def test_margin_contrarian_is_unknown_when_the_stock_has_no_value_on_the_earlier_day():
+    # 2 日前是 CALENDAR[5]；A 那天沒有融資資料，不得往前沿用 100
+    margin = _table({"A": [100] * 5 + [None, 110, 120], "B": [100] * 5 + [100, 110, 120]})
+    market_margin = pd.DataFrame({"date": [CALENDAR[-3], CALENDAR[-1]], "market": ["TWSE", "TWSE"],
+                                  "margin_amount": [5e11, 4.9e11]})                               # 上市減
+    flags = pool.contrarian_flags(margin, margin, pd.DataFrame(columns=["date", "foreign_spot_net"]), market_margin,
+                                  CALENDAR, pd.Series({"A": "TWSE", "B": "TWSE"}), PARAMS)
+    assert flags["margin_contrarian"].to_dict() == {"A": None, "B": True}

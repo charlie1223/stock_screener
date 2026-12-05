@@ -288,24 +288,33 @@ def _b1_status(row) -> str:
 def contrarian_flags(foreign: pd.DataFrame, margin: pd.DataFrame, market_daily: pd.DataFrame,
                      market_margin: pd.DataFrame, calendar: list[str], markets: pd.Series, params: dict) -> pd.DataFrame:
     """foreign：外資持股比例寬表；margin：融資餘額寬表（都以 calendar 為列）；markets：股票 → 市場。
-    回傳 foreign_contrarian、margin_contrarian（True／False／None），只看 calendar 最後一天。"""
+    回傳 foreign_contrarian、margin_contrarian（True／False／None），只看 calendar 最後一天。
+    資料不完整時留空（None），不給確定的結果：
+    - 外資逆勢：calendar 最後 watch_contrarian_days 天每一天都要有大盤外資現貨買賣超，缺任何一天全部留空。
+    - 兩個標示的個股端：參考日與 watch_contrarian_days 個交易日前兩個端點都要有原始值（不補值），缺一個該股留空。
+    - 融資逆勢的大盤端：該市場在兩個端點都要有融資餘額。"""
     days = params["watch_contrarian_days"]
     out = pd.DataFrame({"foreign_contrarian": [None] * len(markets), "margin_contrarian": [None] * len(markets)},
                        index=markets.index, dtype=object)
     if len(calendar) <= days:
         return out
     last, earlier = calendar[-1], calendar[-1 - days]
+
+    def endpoint_change(table: pd.DataFrame) -> pd.Series:
+        """個股在兩個端點的原始值相減；任一端點沒有值就是空值。"""
+        ends = table.reindex(index=[earlier, last], columns=markets.index)
+        return ends.loc[last] - ends.loc[earlier]
+
     spot = market_daily.dropna(subset=["foreign_spot_net"]).set_index("date")["foreign_spot_net"] \
         if not market_daily.empty else pd.Series(dtype=float)
-    if last in spot.index:
-        selling = float(spot.reindex(calendar[-days:]).sum()) < 0
-        change = foreign.reindex(columns=markets.index).ffill().iloc[-1] - \
-            foreign.reindex(columns=markets.index).ffill().iloc[-1 - days]
+    window_spot = spot.reindex(calendar[-days:])
+    if window_spot.notna().all():
+        selling = float(window_spot.sum()) < 0
+        change = endpoint_change(foreign)
         out["foreign_contrarian"] = [None if pd.isna(c) else bool(selling and c > EPSILON) for c in change]
     if not market_margin.empty:
         totals = market_margin.pivot_table(index="date", columns="market", values="margin_amount", aggfunc="last")
-        filled = margin.reindex(columns=markets.index).ffill()
-        stock_change = filled.iloc[-1] - filled.iloc[-1 - days]
+        stock_change = endpoint_change(margin)
         flags = []
         for stock, market in markets.items():
             if market not in totals.columns or pd.isna(stock_change[stock]):

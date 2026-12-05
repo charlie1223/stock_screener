@@ -97,3 +97,224 @@ def price_features(bars: pd.DataFrame, params: dict) -> pd.DataFrame:
     rows["_new_high"] = (rows["high"] >= prior_max - EPSILON).astype(float).where(prior_max.notna() & rows["high"].notna())
     rows["new_high_recent"] = rolling("_new_high", params["watch_new_high_recent_days"], "max", min_periods=1)
     return rows.drop(columns=["_turn_window", "_jump", "_prior_high", "_new_high"])
+
+
+# ---- B1：以交易日曆為列、股票為欄的寬表，逐日判斷 ----
+def wide(frame: pd.DataFrame, column: str, calendar: list[str]) -> pd.DataFrame:
+    """長表轉成「交易日 × 股票」的寬表；日曆上沒有資料的格子是空值。"""
+    if frame.empty:
+        return pd.DataFrame(index=pd.Index(calendar, name="date"), dtype=float)
+    table = frame.pivot_table(index="date", columns="stock_id", values=column, aggfunc="last")
+    return table.reindex(calendar).astype(float)
+
+
+def _weeks_up(filled: pd.DataFrame, params: dict) -> tuple[pd.Series, int, int]:
+    """從視窗最後一天往回每 watch_week_step 個交易日取一個值，回傳（後一個比前一個大的次數, 比較次數, 需要的次數）。"""
+    window = len(filled) - 1
+    picks = list(range(window, -1, -params["watch_week_step"]))[::-1]
+    samples = filled.iloc[picks]
+    ups = (samples.diff().iloc[1:] > EPSILON).sum()
+    weeks = len(picks) - 1
+    return ups, weeks, math.ceil(params["watch_week_up_ratio"] * weeks - 1e-9)
+
+
+def _window(table: pd.DataFrame, position: int, params: dict):
+    """回傳（視窗原始值, 視窗補值後, 有資料天數比例）。視窗是 position 往回 W 個交易日（含兩端，共 W+1 天）；
+    補值先往後補、再往前補，只在視窗內。position 不足 W 時回 None。"""
+    span = params["watch_chip_window"]
+    if position < span:
+        return None
+    raw = table.iloc[position - span: position + 1]
+    return raw, raw.ffill().bfill(), raw.notna().sum() / (span + 1)
+
+
+def _stale(frame: pd.DataFrame, day: str, label: str) -> dict[str, str]:
+    """各市場在 day 之前（含）最新一筆早於 day 時的原因文字（設計文件第 9 節）。"""
+    reasons = {}
+    for market in MARKETS:
+        dates = frame.loc[(frame["market"] == market) & (frame["date"] <= day), "date"] if not frame.empty else []
+        if len(dates) == 0:
+            reasons[market] = f"沒有{label}資料"
+        elif dates.max() < day:
+            reasons[market] = f"{label}過期（最新 {dates.max()}）"
+    return reasons
+
+
+def _item_frame(stocks: pd.Index, prefix: str, columns: list[str]) -> pd.DataFrame:
+    frame = pd.DataFrame(index=stocks, columns=[f"{prefix}_status", f"{prefix}_reason", *columns], dtype=object)
+    frame[f"{prefix}_status"] = NO_DATA
+    return frame
+
+
+def foreign_item(table: pd.DataFrame, position: int, stocks: pd.Index, params: dict) -> pd.DataFrame:
+    """外資持股比例（百分點）。欄位 foreign_status、foreign_reason、foreign_change（比 W 日前）、
+    foreign_recent_change（比 watch_recent_days 日前）、foreign_up_weeks。"""
+    out = _item_frame(stocks, "foreign", ["foreign_change", "foreign_recent_change", "foreign_up_weeks"])
+    span, recent = params["watch_chip_window"], params["watch_recent_days"]
+    view = _window(table.reindex(columns=stocks), position, params)
+    if view is None:
+        out["foreign_reason"] = f"交易日不足 {span} 天"
+        return out
+    raw, filled, coverage = view
+    now = raw.iloc[-1]
+    change, recent_change = now - filled.iloc[0], now - filled.iloc[-1 - recent]
+    ups, weeks, need = _weeks_up(filled, params)
+    rise_ok = change >= params["watch_foreign_min_rise"] - EPSILON
+    hold_ok = recent_change >= -EPSILON
+    weeks_ok = ups >= need
+    out["foreign_change"], out["foreign_recent_change"], out["foreign_up_weeks"] = change, recent_change, ups
+    out["foreign_status"] = np.where(rise_ok & hold_ok & weeks_ok, PASS, FAIL)
+    reasons = []
+    for stock in stocks:
+        parts = []
+        if not rise_ok[stock]:
+            parts.append(f"{span} 日只增 {change[stock]:.2f} 個百分點")
+        if not hold_ok[stock]:
+            parts.append(f"比 {recent} 日前低 {-recent_change[stock]:.2f} 個百分點")
+        if not weeks_ok[stock]:
+            parts.append(f"{weeks} 次中只有 {int(ups[stock])} 次增加")
+        reasons.append("、".join(parts) if parts else None)
+    out["foreign_reason"] = reasons
+    missing_now, thin = now.isna(), coverage < params["watch_min_coverage"] - EPSILON
+    out.loc[thin, "foreign_reason"] = [f"視窗內只有 {int(round(c * (span + 1)))}/{span + 1} 天有資料" for c in coverage[thin]]
+    out.loc[missing_now, "foreign_reason"] = "這一天沒有資料"
+    out.loc[thin | missing_now, ["foreign_status"]] = NO_DATA
+    return out
+
+
+def margin_item(table: pd.DataFrame, closes: pd.DataFrame, position: int, stocks: pd.Index, params: dict) -> pd.DataFrame:
+    """融資餘額（張）。closes 是還原收盤的寬表（已往後補值）。欄位 margin_status、margin_reason、margin_base（W 日前）、
+    margin_balance（這一天）、margin_change_pct、margin_up_weeks。"""
+    out = _item_frame(stocks, "margin", ["margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks"])
+    span = params["watch_chip_window"]
+    view = _window(table.reindex(columns=stocks), position, params)
+    if view is None:
+        out["margin_reason"] = f"交易日不足 {span} 天"
+        return out
+    raw, filled, coverage = view
+    now, base, peak = raw.iloc[-1], filled.iloc[0], raw.max()
+    change_pct = (now / base - 1) * 100
+    ups, weeks, need = _weeks_up(filled, params)
+    price = closes.reindex(columns=stocks)
+    price_now, price_base = price.iloc[position], price.iloc[position - span]
+    base_ok = base >= params["watch_margin_min_base"] - EPSILON
+    rise_ok = base_ok & (change_pct >= params["watch_margin_min_rise_pct"] - EPSILON)
+    high_ok = now >= peak * params["watch_margin_near_high"] - EPSILON
+    weeks_ok = ups >= need
+    profit_ok = price_now > price_base + EPSILON
+    out["margin_base"], out["margin_balance"], out["margin_change_pct"], out["margin_up_weeks"] = base, now, change_pct, ups
+    out["margin_status"] = np.where(rise_ok & high_ok & weeks_ok & profit_ok, PASS, FAIL)
+    reasons = []
+    for stock in stocks:
+        parts = []
+        if not base_ok[stock]:
+            parts.append(f"{span} 日前只有 {base[stock]:,.0f} 張")
+        elif not rise_ok[stock]:
+            parts.append(f"{span} 日只增 {change_pct[stock]:.1f}%")
+        if not high_ok[stock]:
+            parts.append(f"已從高點 {peak[stock]:,.0f} 張退到 {now[stock]:,.0f} 張")
+        if not weeks_ok[stock]:
+            parts.append(f"{weeks} 次中只有 {int(ups[stock])} 次增加")
+        if not profit_ok[stock]:
+            parts.append(f"還原收盤沒有高於 {span} 日前")
+        reasons.append("、".join(parts) if parts else None)
+    out["margin_reason"] = reasons
+    no_rows, missing_now = raw.notna().sum() == 0, now.isna()
+    thin = coverage < params["watch_min_coverage"] - EPSILON
+    no_price = price_now.isna() | price_base.isna()
+    out.loc[no_price, "margin_reason"] = f"{span} 日前或這一天沒有日K"
+    out.loc[thin, "margin_reason"] = [f"視窗內只有 {int(round(c * (span + 1)))}/{span + 1} 天有資料" for c in coverage[thin]]
+    out.loc[missing_now, "margin_reason"] = "這一天沒有資料"
+    out.loc[no_rows, "margin_reason"] = "沒有融資資料（可能沒有信用交易資格）"
+    out.loc[no_rows | missing_now | thin | no_price, ["margin_status"]] = NO_DATA
+    return out
+
+
+def holders_series(holders: pd.DataFrame, params: dict) -> pd.DataFrame:
+    """大戶占比：每股每週一列（stock_id、date、pct），pct 是 watch_holders_levels 各級占比相加。"""
+    rows = holders[holders["level"].isin(params["watch_holders_levels"])]
+    if rows.empty:
+        return pd.DataFrame({"stock_id": pd.Series(dtype=object), "date": pd.Series(dtype=object),
+                             "pct": pd.Series(dtype=float)})
+    series = rows.groupby(["stock_id", "date"], as_index=False)["pct"].sum(min_count=1)
+    return series.sort_values(["stock_id", "date"], kind="stable").reset_index(drop=True)
+
+
+def holders_item(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict) -> pd.DataFrame:
+    """最近 watch_holders_weeks 份週資料中，最後 watch_holders_rises 次都比前一週高。
+    欄位 holders_status、holders_reason、holders_pct（最新一週）、holders_rises（最後連續增加的次數）。"""
+    out = _item_frame(stocks, "holders", ["holders_pct", "holders_rises"])
+    out["holders_reason"] = "沒有集保資料"
+    weeks, rises = params["watch_holders_weeks"], params["watch_holders_rises"]
+    known = series[series["date"] <= day]
+    today = date.fromisoformat(day)
+    for stock, group in known.groupby("stock_id", sort=False):
+        if stock not in out.index:
+            continue
+        recent = group.tail(weeks)
+        values, dates = recent["pct"].to_numpy(dtype=float), [date.fromisoformat(d) for d in recent["date"]]
+        streak = 0
+        for earlier, later in zip(values[::-1][1:], values[::-1]):
+            if not later > earlier + EPSILON:
+                break
+            streak += 1
+        out.loc[stock, ["holders_pct", "holders_rises"]] = [values[-1], streak]
+        gaps = [(b - a).days for a, b in zip(dates, dates[1:])]
+        if len(values) < weeks:
+            reason = f"週資料只有 {len(values)} 份"
+        elif any(gap > params["watch_holders_max_gap_days"] for gap in gaps):
+            reason = f"相鄰兩週相隔超過 {params['watch_holders_max_gap_days']} 天"
+        elif (today - dates[-1]).days > params["holders_max_age_days"]:
+            reason = f"最新一週 {recent['date'].iloc[-1]} 已過期"
+        elif np.isnan(values).any():
+            reason = "週資料有缺值"
+        else:
+            passed = streak >= rises
+            out.loc[stock, "holders_status"] = PASS if passed else FAIL
+            out.loc[stock, "holders_reason"] = None if passed else f"最後 {rises} 週中只連續增加 {streak} 次"
+            continue
+        out.loc[stock, "holders_reason"] = reason
+    return out
+
+
+def _b1_status(row) -> str:
+    statuses = [row[f"{item}_status"] for item in B1_ITEMS]
+    if PASS in statuses:
+        return PASS
+    return FAIL if FAIL in statuses else NO_DATA
+
+
+# ---- 逆勢標示（只看參考日，不影響入池） ----
+def contrarian_flags(foreign: pd.DataFrame, margin: pd.DataFrame, market_daily: pd.DataFrame,
+                     market_margin: pd.DataFrame, calendar: list[str], markets: pd.Series, params: dict) -> pd.DataFrame:
+    """foreign：外資持股比例寬表；margin：融資餘額寬表（都以 calendar 為列）；markets：股票 → 市場。
+    回傳 foreign_contrarian、margin_contrarian（True／False／None），只看 calendar 最後一天。"""
+    days = params["watch_contrarian_days"]
+    out = pd.DataFrame({"foreign_contrarian": [None] * len(markets), "margin_contrarian": [None] * len(markets)},
+                       index=markets.index, dtype=object)
+    if len(calendar) <= days:
+        return out
+    last, earlier = calendar[-1], calendar[-1 - days]
+    spot = market_daily.dropna(subset=["foreign_spot_net"]).set_index("date")["foreign_spot_net"] \
+        if not market_daily.empty else pd.Series(dtype=float)
+    if last in spot.index:
+        selling = float(spot.reindex(calendar[-days:]).sum()) < 0
+        change = foreign.reindex(columns=markets.index).ffill().iloc[-1] - \
+            foreign.reindex(columns=markets.index).ffill().iloc[-1 - days]
+        out["foreign_contrarian"] = [None if pd.isna(c) else bool(selling and c > EPSILON) for c in change]
+    if not market_margin.empty:
+        totals = market_margin.pivot_table(index="date", columns="market", values="margin_amount", aggfunc="last")
+        filled = margin.reindex(columns=markets.index).ffill()
+        stock_change = filled.iloc[-1] - filled.iloc[-1 - days]
+        flags = []
+        for stock, market in markets.items():
+            if market not in totals.columns or pd.isna(stock_change[stock]):
+                flags.append(None)
+                continue
+            now, then = totals[market].get(last), totals[market].get(earlier)
+            if now is None or then is None or pd.isna(now) or pd.isna(then):
+                flags.append(None)
+            else:
+                flags.append(bool(now < then - EPSILON and stock_change[stock] > EPSILON))
+        out["margin_contrarian"] = flags
+    return out

@@ -1,6 +1,7 @@
 """觀察池輸出（終端機、CSV、JSON）與 Discord 摘要的測試。池子用 helpers.compute_inputs 算出來：
 池子 2330（新進）、1101；剔除 1102、1216、2317；沒有報價，所以沒有 B2。"""
 import json
+from dataclasses import replace
 from datetime import datetime
 
 import pandas as pd
@@ -73,3 +74,34 @@ def test_notify_watch_sends_once_and_needs_a_webhook():
     assert discord.notify_watch(_result(), "https://example.invalid/hook",
                                 post=lambda url, payload: sent.append(payload) or 204) is True
     assert len(sent) == 1
+
+
+def _with_pool(result, **columns):
+    """result 的池子換成改過欄位的複本；columns 的值是一列一個的清單（2330、1101 的順序）。"""
+    frame = result.pool.copy().astype({key: object for key in columns})
+    for key, values in columns.items():
+        frame[key] = values
+    return replace(result, pool=frame)
+
+
+def _stock_block(lines, stock_id):
+    return next(line for line in lines if line.startswith(f"  {stock_id} "))
+
+
+def test_render_lines_gives_the_b2_reason_when_only_some_items_lack_data():
+    result = _with_pool(_result(), pullback_status=["pass", "pass"], volume_status=["no_data", "pass"],
+                        low_status=["no_data", "pass"],
+                        b2_reason=["均量為 0；找不到高點之前的波段低點", None])
+    lines = watch_pool.render_lines(result)
+    assert "    回檔成立、量縮資料不足、不破前低資料不足（均量為 0；找不到高點之前的波段低點）" in _stock_block(lines, "2330")
+    assert "    回檔成立、量縮成立、不破前低成立" in _stock_block(lines, "1101")
+
+
+def test_render_lines_marks_labels_without_data():
+    result = _with_pool(_result(), new_high_recent=[None, False], foreign_contrarian=[None, True],
+                        margin_contrarian=[float("nan"), False])
+    lines = watch_pool.render_lines(result)
+    unknown, known = _stock_block(lines, "2330"), _stock_block(lines, "1101")
+    assert "｜新進、近期創一年新高資料不足、外資逆勢資料不足、融資逆勢資料不足" in unknown
+    assert "資料不足" not in known.split("\n")[-1].split("｜", 1)[-1]
+    assert known.endswith("｜外資逆勢")

@@ -36,16 +36,27 @@ def _b2_text(row) -> str:
         return "B2"
     if not _missing(row["b2_reason"]) and row["pullback_status"] == NO_DATA:
         return f"B2 資料不足（{row['b2_reason']}）"
-    parts = [f"{label}{STATUS_TEXT[row[key]]}" for key, label in
-             (("pullback_status", "回檔"), ("volume_status", "量縮"), ("low_status", "不破前低"))]
-    return "、".join(parts)
+    keys = (("pullback_status", "回檔"), ("volume_status", "量縮"), ("low_status", "不破前低"))
+    text = "、".join(f"{label}{STATUS_TEXT[row[key]]}" for key, label in keys)
+    if not _missing(row["b2_reason"]) and any(row[key] == NO_DATA for key, _ in keys):
+        return f"{text}（{row['b2_reason']}）"   # 設計文件第 9 節：資料不足要寫出原因
+    return text
+
+
+def _flag_text(flag: str, on) -> str | None:
+    """標示成立時顯示標示名稱，資料不足（None 或 NaN）時顯示「…資料不足」，不成立時不顯示。"""
+    if _missing(on):
+        return f"{flag}資料不足"
+    return flag if on is True or on == 1 else None
 
 
 def _stock_line(row) -> str:
     name = "" if _missing(row["name"]) else f" {row['name']}"
-    flags = [flag for flag, on in (("新進", row["is_new"]), ("近期創一年新高", row["new_high_recent"]),
-                                   ("外資逆勢", row["foreign_contrarian"]), ("融資逆勢", row["margin_contrarian"]))
-             if on is True or on == 1]
+    flags = ["新進"] if row["is_new"] is True or row["is_new"] == 1 else []
+    flags += [text for text in (_flag_text(flag, row[key]) for flag, key in
+                                (("近期創一年新高", "new_high_recent"), ("外資逆勢", "foreign_contrarian"),
+                                 ("融資逆勢", "margin_contrarian")))
+              if text is not None]
     days = f"{row['pool_days']}{'+' if bool(row['pool_days_capped']) else ''} 天"
     head = (f"  {row['stock_id']}{name}｜收 {row['close']:.2f}｜乖離 {row['ma_gap_pct']:+.1f}%｜A {row['a_reason']}"
             f"｜入池 {row['entry_date']}（{days}）")

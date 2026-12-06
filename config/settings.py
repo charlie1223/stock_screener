@@ -189,6 +189,10 @@ SCREENING_PARAMS.update({
     "watch_avg_value_days": 20,              # 計入的股票：參考日（含）往前 20 個交易日的平均成交金額
     "watch_min_avg_value": 20_000_000,       # ……不低於 2,000 萬元
     "watch_history_days": 60,                # 每次重算最近 60 個交易日的池子（入池日、新進、剔除）
+    # 4.6 入池與出池的連續確認（2026-12-06 修訂）
+    "watch_enter_days": 3,                   # 連續 3 個交易日當天條件成立才入池
+    "watch_exit_days": 3,                    # 入池後連續 3 個交易日當天條件不成立才出池
+    "watch_confirm_warmup_days": 20,         # 在 60 天歷史之前多算 20 個交易日，決定歷史第一天的狀態
     # 4.2 A：長期趨勢
     "watch_ma_days": 240,                    # 240 日簡單均線
     "watch_ma_rise_days": 10,                # 條件二：今天的均線高於 10 個交易日前

@@ -17,10 +17,11 @@ WATCH_JSON = "watch_pool.json"
 WATCH_CSV = "watch_pool.csv"
 TITLE = "觀察池（A＋B1 入池，B2 標示，不影響選股）"
 STATUS_TEXT = {PASS: "成立", "fail": "不成立", NO_DATA: "資料不足"}
-CSV_COLUMNS = ["status", *POOL_COLUMNS, "reasons"]
+CSV_COLUMNS = ["status", *POOL_COLUMNS, "pass_days", "reasons"]
 # 整數欄：有缺值（資料不足、剔除列）時 pandas 會變成浮點，輸出前轉回可為空的整數，CSV 不寫成 3.0、JSON 不寫成 3.0
-INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks", "holders_rises"]
-IN_POOL, EXITED = "池中", "剔除"
+INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks", "holders_rises", "fail_days",
+                   "pass_days"]
+IN_POOL, EXITED, CANDIDATE = "池中", "剔除", "候選"
 
 
 def _missing(value) -> bool:
@@ -64,11 +65,16 @@ def _stock_line(row) -> str:
             f"｜入池 {row['entry_date']}（{days}）")
     items = "；".join(_item_text(row, item) for item in B1_LABELS)
     tail = f"｜{'、'.join(flags)}" if flags else ""
-    return f"{head}\n    B1：{items}\n    {_b2_text(row)}{tail}"
+    text = f"{head}\n    B1：{items}\n    {_b2_text(row)}{tail}"
+    if not _missing(row.get("today_ok")) and not bool(row["today_ok"]):
+        # 在池中但參考日當天條件不成立（還沒連續 watch_exit_days 天，所以沒有出池）
+        text += f"\n    今天不成立（第 {int(row['fail_days'])} 天）：{'；'.join(row['today_reasons'] or [])}"
+    return text
 
 
 def render_lines(result: WatchResult) -> list[str]:
-    """終端機區塊：池子檔數、新進、剔除、B2，再逐檔列出池子（compute 已排好順序：B2、新進、籌碼項數）。"""
+    """終端機區塊：池子檔數、新進、剔除、B2、候選，再逐檔列出池子（compute 已排好順序：B2、新進、籌碼項數）。
+    參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
     pool, excluded = result.pool, result.excluded
     timing = "盤中" if result.intraday else "整日"
     lines = [f"  參考日 {result.reference_day or '無'}｜今天 {result.session_date}（{timing}）"]
@@ -83,6 +89,10 @@ def render_lines(result: WatchResult) -> list[str]:
     for _, row in excluded.iterrows():
         name = "" if _missing(row["name"]) else f" {row['name']}"
         lines.append(f"  剔除 {row['stock_id']}{name}：{'；'.join(row['reasons'])}")
+    candidates = result.candidates
+    if not candidates.empty:
+        listed = "、".join(f"{row['stock_id']}（連續 {int(row['pass_days'])} 天成立）" for _, row in candidates.iterrows())
+        lines.append(f"  候選 {len(candidates)} 檔（當天成立、還沒入池）：{listed}")
     if pool.empty:
         lines.append("  今天池子是空的")
     lines += [_stock_line(row) for _, row in pool.iterrows()]
@@ -107,14 +117,20 @@ def to_document(result: WatchResult, params: dict) -> dict:
         "pool": _with_integers(result.pool).astype(object).where(result.pool.notna(), None).to_dict("records"),
         "excluded": result.excluded.astype(object).where(result.excluded.notna(), None).to_dict("records"),
         "history": result.history.to_dict("records"),
+        "candidates": _with_integers(result.candidates).astype(object).where(result.candidates.notna(), None)
+        .to_dict("records"),
     })
 
 
 def csv_frame(result: WatchResult) -> pd.DataFrame:
-    """一檔一列：池子裡的股票（status＝池中）接著剔除的股票（status＝剔除，只有代號、名稱、市場、產業、原因與防呆）。"""
-    pool = result.pool.assign(status=IN_POOL, reasons=None)
+    """一檔一列：池子裡的股票（status＝池中）、候選（status＝候選，只有代號、名稱、市場、產業與 pass_days），
+    接著剔除的股票（status＝剔除，只有代號、名稱、市場、產業、原因與防呆）。原因清單以「；」串起來。"""
+    pool = result.pool.assign(status=IN_POOL, reasons=None,
+                              today_reasons=result.pool["today_reasons"].map(
+                                  lambda reasons: "；".join(reasons) if isinstance(reasons, list) else None))
+    candidates = result.candidates.assign(status=CANDIDATE)
     excluded = result.excluded.assign(status=EXITED, reasons=result.excluded["reasons"].map("；".join))
-    frames = [frame for frame in (pool, excluded) if not frame.empty]
+    frames = [frame for frame in (pool, candidates, excluded) if not frame.empty]
     if not frames:
         return pd.DataFrame(columns=CSV_COLUMNS)
     return _with_integers(pd.concat(frames, ignore_index=True).reindex(columns=CSV_COLUMNS))

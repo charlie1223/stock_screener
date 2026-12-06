@@ -6,6 +6,8 @@
 - 每一項的結果是 PASS／FAIL／NO_DATA 之一；資料不足不算成立，也不算不成立的理由。
 - 「N 日」是該股最近 N 個有日K的交易列（同大盤環境）；B1 與逆勢標示的視窗以交易日曆（日K出現過的日期）計。
 - A 與 B1 只用參考日（含）以前的資料；B2 另外把今天的報價接在後面。
+- 「當天條件」＝A 成立、B1 成立、成交金額達標、沒有被防呆擋下。入池與出池要連續 watch_enter_days／watch_exit_days 天
+  確認（設計文件 4.6），狀態從資料重放得出，不另存。
 """
 from __future__ import annotations
 
@@ -36,17 +38,19 @@ POOL_COLUMNS = [
     "margin_status", "margin_reason", "margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks",
     "holders_status", "holders_reason", "holders_pct", "holders_rises",
     "b1_passed", "foreign_contrarian", "margin_contrarian",
-    "entry_date", "pool_days", "pool_days_capped", "is_new",
+    "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days", "today_reasons",
     "pullback_status", "pullback_pct", "volume_status", "volume_ratio", "low_status", "swing_low", "low_after",
     "b2_reason", "b2", "price_suspect",
 ]
 EXCLUDED_COLUMNS = ["stock_id", "name", "market", "industry", "reasons", "price_suspect"]
+CANDIDATE_COLUMNS = ["stock_id", "name", "market", "industry", "pass_days"]
 
 
 @dataclass
 class WatchResult:
-    """compute() 的結果。pool 的欄位是 POOL_COLUMNS，excluded 是 EXCLUDED_COLUMNS（reasons 是 list[str]），
-    history 是最近 watch_history_days 個交易日每天在池子裡的股票（欄位 date、stock_id）。"""
+    """compute() 的結果。pool 的欄位是 POOL_COLUMNS（today_reasons 是 list[str]，當天成立時為 None），
+    excluded 是 EXCLUDED_COLUMNS（reasons 是 list[str]），history 是最近 watch_history_days 個交易日每天在池子裡的股票
+    （欄位 date、stock_id），candidates 是 CANDIDATE_COLUMNS：參考日當天條件成立、但還沒入池的股票。"""
     session_date: str
     reference_day: str | None
     intraday: bool
@@ -55,6 +59,7 @@ class WatchResult:
     history: pd.DataFrame
     stale_markets: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    candidates: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=CANDIDATE_COLUMNS))
 
 
 # ---- A、成交金額、防呆、一年新高：每股每個交易列一列 ----
@@ -455,11 +460,11 @@ def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
 
 # ---- 每一天的池子 ----
 def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, stale: dict, params: dict) -> pd.DataFrame:
-    """某個交易日每檔計入股票的 A、B1、成交金額、防呆與是否在池子裡（in_pool）。
+    """某個交易日每檔計入股票的 A、B1、成交金額、防呆與當天條件是否成立（today_ok）。
     features_by_day 不含日K過期市場的股票（compute 建表前已濾掉），所以這裡不再用 stale 篩；stale 保留在簽名中。"""
     today = features_by_day.get(day)
     if today is None or today.empty:
-        return pd.DataFrame(columns=["market", "in_pool"])
+        return pd.DataFrame(columns=["market", "today_ok"])
     stocks = today.index
     frame = today[["market", "close", "ma", "a_status", "a_reason", "avg_value", "liquid", "suspect",
                    "new_high_recent"]].copy()
@@ -477,9 +482,31 @@ def _evaluate_day(position: int, day: str, features_by_day: dict, tables: dict, 
             _clear_numbers(frame, item, in_market)
     frame["b1_status"] = frame.apply(_b1_status, axis=1)
     frame["b1_passed"] = sum((frame[f"{item}_status"] == PASS).astype(int) for item in B1_ITEMS)
-    frame["in_pool"] = ((frame["a_status"] == PASS) & (frame["b1_status"] == PASS) & frame["liquid"].astype(bool)
-                        & ~frame["suspect"].astype(bool))
+    frame["today_ok"] = ((frame["a_status"] == PASS) & (frame["b1_status"] == PASS) & frame["liquid"].astype(bool)
+                         & ~frame["suspect"].astype(bool))
     return frame
+
+
+def confirm_states(ok: pd.DataFrame, enter_days: int, exit_days: int) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """由「交易日 × 股票」的當天條件（True／False，由舊到新）重放每天是否在池子裡（設計文件 4.6）。
+    起始狀態一律不在池中；不在池中而到這一天為止已連續 enter_days 天成立 → 這一天入池；在池中而已連續 exit_days 天
+    不成立 → 這一天出池（這一天不算在池中）；其他情況維持前一天。回傳（是否在池、已連續成立天數、已連續不成立天數），
+    索引與欄位同 ok。enter_days＝exit_days＝1 時，是否在池就等於當天條件。"""
+    flags = ok.fillna(False).astype(bool).to_numpy()
+    states = np.zeros(flags.shape, dtype=bool)
+    passes = np.zeros(flags.shape, dtype=int)
+    fails = np.zeros(flags.shape, dtype=int)
+    state = np.zeros(flags.shape[1], dtype=bool)
+    pass_run = np.zeros(flags.shape[1], dtype=int)
+    fail_run = np.zeros(flags.shape[1], dtype=int)
+    for k, today in enumerate(flags):
+        pass_run = np.where(today, pass_run + 1, 0)
+        fail_run = np.where(today, 0, fail_run + 1)
+        state = (state | (pass_run >= enter_days)) & (fail_run < exit_days)
+        states[k], passes[k], fails[k] = state, pass_run, fail_run
+    return (pd.DataFrame(states, index=ok.index, columns=ok.columns),
+            pd.DataFrame(passes, index=ok.index, columns=ok.columns),
+            pd.DataFrame(fails, index=ok.index, columns=ok.columns))
 
 
 def _reasons(row, params: dict) -> list[str]:
@@ -528,22 +555,34 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     if not calendar or calendar[-1] != reference_day:
         empty.notes.append(f"參考日 {reference_day} 沒有任何計入股票的日K")
         return empty
-    days = calendar[-params["watch_history_days"]:]
-    features_by_day = {day: group.set_index("stock_id") for day, group in features[features["date"].isin(days)]
+    history_days = params["watch_history_days"]
+    days = calendar[-history_days:]
+    # 狀態從歷史第一天再往前 watch_confirm_warmup_days 天開始重放（不足時從日曆第一天）
+    replay_days = calendar[-(history_days + params["watch_confirm_warmup_days"]):]
+    features_by_day = {day: group.set_index("stock_id") for day, group in features[features["date"].isin(replay_days)]
                        .groupby("date", sort=False)}
     tables = {"foreign": wide(foreign, "foreign_pct", calendar), "margin": wide(margin, "margin_balance", calendar),
               "closes": wide(features, "close", calendar).ffill(), "holders": holders_series(holders, params),
               "foreign_long": foreign, "margin_long": margin,
               "foreign_dates": _market_dates(foreign), "margin_dates": _market_dates(margin)}
     evaluations = {day: _evaluate_day(calendar.index(day), day, features_by_day, tables, set(stale), params)
-                   for day in days}
-    membership = pd.DataFrame({day: frame["in_pool"] for day, frame in evaluations.items()}).T.reindex(days)
-    membership = membership.eq(True).rename_axis(index="date", columns="stock_id")   # 那天沒有算到的股票是空值 → False
+                   for day in replay_days}
+    ok = pd.DataFrame({day: frame["today_ok"] for day, frame in evaluations.items()}).T.reindex(replay_days)
+    ok = ok.eq(True).rename_axis(index="date", columns="stock_id")   # 那天沒有算到的股票是空值 → 不成立
+    states, passes, fails = confirm_states(ok, params["watch_enter_days"], params["watch_exit_days"])
+    current = evaluations[reference_day]
+    # 例外（4.6）：參考日被防呆擋下的股票不論狀態都不在參考日的池子裡；參考日沒有日K的股票也是（沒有資料可列）。
+    # 歷史的日子不套用這個例外，照當天條件不成立處理。
+    present = states.columns.intersection(current.index)
+    blocked = pd.Series(True, index=states.columns)
+    blocked[present] = current.loc[present, "suspect"].astype(bool)
+    states.loc[reference_day] = states.loc[reference_day] & ~blocked
+    membership = states.loc[days]
     history = membership.stack()
     history = history[history].reset_index()[["date", "stock_id"]]
-    current = evaluations[reference_day]
     previous = membership.iloc[-2] if len(days) >= 2 else pd.Series(False, index=membership.columns)
-    in_pool = current.index[current["in_pool"]]
+    in_pool = membership.columns[membership.iloc[-1].to_numpy()]
+    fail_days, pass_days = fails.loc[reference_day], passes.loc[reference_day]
     info = _info(stock_info)
     flags = contrarian_flags(tables["foreign"], tables["margin"], market_daily, market_margin, calendar,
                              current["market"], params)
@@ -554,6 +593,7 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     bars_by_stock = features.groupby("stock_id", sort=False)
     for stock in in_pool:
         row = current.loc[stock]
+        today_ok = bool(row["today_ok"])
         streak = 0
         for flag in membership[stock].to_numpy()[::-1]:
             if not flag:
@@ -575,23 +615,36 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
             "foreign_contrarian": flags.loc[stock, "foreign_contrarian"],
             "margin_contrarian": flags.loc[stock, "margin_contrarian"],
             "entry_date": days[-streak], "pool_days": streak, "pool_days_capped": streak == len(days),
-            "is_new": not bool(previous.get(stock, False)), **b2, "price_suspect": False,
+            "is_new": not bool(previous.get(stock, False)),
+            "today_ok": today_ok, "fail_days": int(fail_days[stock]),
+            "today_reasons": None if today_ok else _reasons(row, params), **b2, "price_suspect": False,
         })
     pool = pd.DataFrame(rows, columns=POOL_COLUMNS)
     if not pool.empty:
         pool = pool.sort_values(["b2", "is_new", "b1_passed", "stock_id"], ascending=[False, False, False, True],
                                 kind="stable").reset_index(drop=True)
     excluded = []
-    exited = [stock for stock in membership.columns if previous.get(stock, False) and stock not in set(in_pool)]
+    exited = {stock for stock in membership.columns if previous.get(stock, False) and stock not in set(in_pool)}
     suspects = current.index[(current["a_status"] == PASS) & (current["b1_status"] == PASS)
                              & current["liquid"].astype(bool) & current["suspect"].astype(bool)]
-    for stock in sorted(set(exited) | set(suspects)):
+    exit_days = params["watch_exit_days"]
+    for stock in sorted(exited | set(suspects)):
         row = current.loc[stock] if stock in current.index else None
+        reasons = _reasons(row, params)
+        if exit_days > 1 and stock in exited and fail_days[stock] >= exit_days:
+            reasons = [f"連續 {exit_days} 天不成立", *reasons]     # 因連續不成立而出池；1 天出池時文字與舊版相同
         excluded.append({"stock_id": stock, "name": info["name"].get(stock),
                          "market": row["market"] if row is not None else None, "industry": info["industry"].get(stock),
-                         "reasons": _reasons(row, params), "price_suspect": bool(row is not None and row["suspect"])})
+                         "reasons": reasons, "price_suspect": bool(row is not None and row["suspect"])})
+    waiting = current.index[current["today_ok"].astype(bool)].difference(in_pool)
+    candidates = pd.DataFrame([{"stock_id": stock, "name": info["name"].get(stock), "market": current.at[stock, "market"],
+                                "industry": info["industry"].get(stock), "pass_days": int(pass_days[stock])}
+                               for stock in waiting], columns=CANDIDATE_COLUMNS)
+    if not candidates.empty:
+        candidates = candidates.sort_values(["pass_days", "stock_id"], ascending=[False, True],
+                                            kind="stable").reset_index(drop=True)
     return WatchResult(session_date, reference_day, intraday, pool, pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS),
-                       history, stale, notes)
+                       history, stale, notes, candidates)
 
 
 def analyze(ctx, *, intraday: bool) -> WatchResult:

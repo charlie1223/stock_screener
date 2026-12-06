@@ -15,6 +15,8 @@ PARAMS = {
     "watch_b2_volume_days": 2, "watch_b2_volume_avg_days": 5, "watch_b2_volume_ratio": 0.7,
     "watch_b2_swing_window": 1, "watch_b2_swing_lookback": 10,
     "watch_max_daily_move": 11.0, "watch_guard_days": 8,
+    # 連續確認：既有測試鎖定「當天成立就進、不成立就出」的行為，所以兩個天數都是 1
+    "watch_enter_days": 1, "watch_exit_days": 1, "watch_confirm_warmup_days": 3,
 }
 DAYS = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30",
         "2026-12-01", "2026-12-02"]     # 9 個交易日；最後一天是參考日

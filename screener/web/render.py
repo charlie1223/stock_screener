@@ -15,11 +15,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from markupsafe import Markup
 
-from screener.reports.market_env import MARKET_LABELS
+from screener.reports.market_env import FIXED_LABELS, MARKET_LABELS, TIMING_LABELS
 from screener.reports.watch_pool import STATUS_TEXT
 from screener.watch.pool import (ABOVE_60, B1_ITEMS, B1_LABELS, BELOW_240, BETWEEN_120_240, BETWEEN_60_120, NEAR_60,
                                  SHORT_MA_DAYS, SUSPECT_REASON)
+from screener.web import charts
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 DASH = "—"
@@ -354,3 +356,130 @@ def render_watch(day: dict, *, nav: dict, site: Site) -> str:
                  cards=[pool_card(row) for row in watch["pool"]] if ok else [],
                  failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
                  stale=[MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if ok else [])
+
+
+# ---- 大盤頁（設計文件 6.5）。只呈現數字：不加燈號、顏色判定或結論文字 ----
+
+HISTORY_POINTS = 250
+# 每一組：標題、這一組的指標、趨勢線（圖例名稱, market_env.csv 的欄位）、圖的數字格式（CHART_FORMATS 的鍵）
+GROUPS = (
+    ("站上均線的比例", ("breadth_20", "breadth_60", "breadth_240"),
+     (("20 日線", "breadth_20"), ("60 日線", "breadth_60"), ("240 日線", "breadth_240")), "ratio"),
+    ("上漲率", ("advance",), (("上漲率", "advance_ratio"),), "ratio"),
+    ("新高與新低", ("new_high", "new_low"), (("一年新高", "new_high"), ("一年新低", "new_low")), "count"),
+    ("成交量能", ("turnover",), (("成交量能", "turnover_ratio"),), "times"),
+    ("融資", ("margin",), (("融資餘額", "margin_balance"),), "yi"),
+    ("外資累計（只有上市）", ("foreign_5", "foreign_20"),
+     (("近 5 日", "foreign_sum_5"), ("近 20 日", "foreign_sum_20")), "signed_yi"),
+)
+CHART_FORMATS = {
+    "ratio": lambda value: percent(value), "count": lambda value: number(value),
+    "times": lambda value: f"{number(value, 2)} 倍", "yi": lambda value: yi(value, 0),
+    "signed_yi": lambda value: yi(value, 0, sign=True),
+}
+NO_HISTORY = Markup('<p class="chart-empty">沒有趨勢資料</p>')
+
+
+def item_label(key: str) -> str:
+    if key.startswith("breadth_"):
+        return f"站上 {key.split('_')[1]} 日線"
+    if key.startswith("foreign_"):
+        return f"外資近 {key.split('_')[1]} 日累計"
+    return FIXED_LABELS.get(key, key)
+
+
+def value_text(item: dict) -> str:
+    """現值與分子分母等細節，文字同終端機（screener/reports/market_env.py 的 _value_text）。"""
+    key, value, detail = item["key"], item["value"], item["detail"]
+    if key.startswith("breadth_"):
+        return (f"{percent(value)}（{number(detail['above'])}/{number(detail['eligible'])} 檔，"
+                f"另 {number(detail['excluded'])} 檔歷史不足未計）")
+    if key == "advance":
+        return f"{percent(value)}（漲 {number(detail['up'])}／跌 {number(detail['down'])}／平 {number(detail['flat'])}）"
+    if key in ("new_high", "new_low"):
+        return f"{number(value)} 檔（可比較 {number(detail['eligible'])} 檔）"
+    if key == "turnover":
+        return (f"{number(value, 2)} 倍（當日估 {yi(detail['amount'], 0)}／"
+                f"前 {number(detail['days'])} 日均 {yi(detail['average'], 0)}）")
+    if key == "margin":
+        return (f"{yi(value)}（單日 {yi(detail['change_1d'], sign=True)} {percent(detail['change_1d_pct'], 2, sign=True)}；"
+                f"{number(detail['days'])} 日 {yi(detail['change_nd'], sign=True)} "
+                f"{percent(detail['change_nd_pct'], 2, sign=True)}）")
+    return f"{yi(value, sign=True)}（{number(detail['days'])}/{number(detail['of'])} 日有資料）"
+
+
+def position_text(item: dict) -> str:
+    """相對位置，文字同終端機的 _position_text；融資的百分位是 N 日增減幅的位置。"""
+    if item["percentile"] is not None:
+        position = f"近 {number(item['history_days'])} 日第 {number(item['percentile'])} 百分位"
+        return f"{number(item['detail']['days'])} 日增減幅{position}" if item["key"] == "margin" else position
+    days, of = to_number(item["detail"]["days"]), to_number(item["detail"]["of"])
+    if item["key"].startswith("foreign_") and days is not None and of is not None and days < of:
+        return "未滿日數，不比較"
+    return f"歷史不足（{number(item['history_days'])} 日），不比較"
+
+
+def timing_text(item: dict, intraday: bool) -> str:
+    """資料時點，文字同終端機的 _timing_text：整日與前一交易日標出日期，非盤中的估算寫「整日估算 日期」。"""
+    timing, data_date = item["timing"], item["data_date"] or DASH
+    if timing == "estimate":
+        return TIMING_LABELS[timing] if intraday else f"整日估算 {data_date}"
+    if timing in ("full_day", "prev_day"):
+        return f"{TIMING_LABELS[timing]} {data_date}"
+    return TIMING_LABELS.get(timing, DASH)
+
+
+def metric(item: dict, intraday: bool) -> dict:
+    label = item_label(item["key"])
+    if item["status"] != "ok":
+        latest = item["detail"]["latest_date"]
+        suffix = f"，最新 {latest}" if latest else ""
+        return {"label": label, "ok": False, "reason": f"無資料（{item['reason'] or DASH}{suffix}）"}
+    return {"label": label, "ok": True, "value": value_text(item), "position": position_text(item),
+            "timing": timing_text(item, intraday)}
+
+
+def history_series(rows: list[dict], market: str, until: str) -> list[dict]:
+    """market_env.csv 中這個市場、日期不晚於 until（YYYYMMDD）的列，依日期排序，只留最近 HISTORY_POINTS 列。
+    趨勢資料來自最新資料夾的那一份，舊日期的頁面靠這裡截掉那一天之後的列。"""
+    cutoff = f"{until[:4]}-{until[4:6]}-{until[6:]}"
+    picked = sorted((row for row in rows if row["market"] == market and row["date"] and row["date"] <= cutoff),
+                    key=lambda row: row["date"])
+    return picked[-HISTORY_POINTS:]
+
+
+def _group_chart(rows: list[dict], lines, chart_format: str, title: str) -> Markup:
+    dates = [row["date"] for row in rows]
+    series = [(name, [to_number(row.get(column)) for row in rows]) for name, column in lines]
+    return Markup(charts.line_chart(dates, series, CHART_FORMATS[chart_format], title=title))   # charts 已自行跳脫
+
+
+def market_tabs(env: dict, history: dict, until: str) -> list[dict]:
+    """上市、上櫃、合計三個分頁；每頁依 GROUPS 分組，每組是指標文字加一張趨勢圖。合計沒有任何 ok 的項目時不出現。"""
+    tabs = []
+    for market in ("TWSE", "TPEX", "ALL"):
+        found = {item["key"]: item for item in env["items"] if item["market"] == market}
+        if not found or (market == "ALL" and not any(item["status"] == "ok" for item in found.values())):
+            continue
+        rows = history_series(history["rows"], market, until) if history["status"] == "ok" else None
+        groups = []
+        for title, keys, lines, chart_format in GROUPS:
+            present = [found[key] for key in keys if key in found]
+            if not present:
+                continue
+            chart = NO_HISTORY if rows is None else _group_chart(rows, lines, chart_format,
+                                                                  f"{MARKET_LABELS[market]} {title}")
+            groups.append({"title": title, "metrics": [metric(item, env["intraday"]) for item in present],
+                           "chart": chart})
+        tabs.append({"id": f"m-{market}", "label": MARKET_LABELS[market], "groups": groups})
+    return tabs
+
+
+def render_market(day: dict, history: dict, *, nav: dict, site: Site) -> str:
+    """大盤頁（設計文件 6.5）：三個市場分頁、每項指標的數字與趨勢圖、外資氛圍（顯示最後一列）。"""
+    market, foreign = day["market_env"], day["foreign"]
+    ready = market["status"] == "ok" and not market["failed"]
+    return _page("market.html", title=f"{date_label(day['date'])} 大盤", root=DAY_ROOT, site=site, day=day, nav=nav,
+                 current="market", market=market, tabs=market_tabs(market, history, day["date"]) if ready else [],
+                 foreign=foreign,
+                 latest_foreign=foreign["rows"][-1] if foreign["status"] == "ok" and foreign["rows"] else None)

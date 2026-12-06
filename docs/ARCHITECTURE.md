@@ -132,7 +132,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/reports/discord.py` | Discord 通知；同步有問題時訊息第一行是「⚠️ 資料警示」。觀察池的摘要是 `build_watch_payload()`／`notify_watch()` | 無 |
 | `screener/reports/run_record.py` | 執行紀錄 `run_{mode}_HHMMSS.json` 的寫檔（內容由 `cli.py` 組成） | 無 |
 | `screener/reports/market_env.py` | 大盤環境的終端機文字（`render_lines`）與 `market_env.json`、`market_env.csv` 的寫檔（`write_market_env`） | `run_record.py` |
-| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 33 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS` | 無 |
+| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS` | 無 |
 | `scripts/replay_run.py` | 以存檔的全市場報價、在資料庫複本上重跑左右兩側，並比較兩次的名單（見第 8 節「重跑比對」） | `cli.py` |
 
 ## 4. 四條設計規則與理由
@@ -322,7 +322,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
 左右側策略回答「今天哪幾檔符合條件」。觀察池是另一種用法：先圈出**長期趨勢向上（A）**而且**長期籌碼持續進來（B1）**的一批股票放著觀察，每天看得到誰進來、誰出去；池子裡的股票出現**賣壓消失（B2）**時再標出來。它是獨立的 `watch` 指令，不是左右側的一個步驟，也不在 `run` 裡執行；左右側與大盤環境都不讀還原價。設計文件是 `docs/superpowers/specs/2026-12-05-watch-pool-design.md`（第 4 節規則、第 12 節已知限制）；2026-12-05 的驗證結果在 `docs/superpowers/reports/2026-12-05-watch-pool-verification.md`。
 
-用語：**參考日**是最近一個已收盤、資料已入庫的交易日（盤中執行時是昨天）；**當天**是報價所屬的交易日。A 與 B1 只用參考日（含）以前的資料，所以池子在盤中不會跳動；B2 另外加上當天的報價。所有門檻都在 `config/settings.py` 的 `SCREENING_PARAMS` 中 `watch_` 開頭的 33 個鍵，寫的是初值，要等專案擁有者看過校準表才定案。
+用語：**參考日**是最近一個已收盤、資料已入庫的交易日（盤中執行時是昨天）；**當天**是報價所屬的交易日。A 與 B1 只用參考日（含）以前的資料，所以池子在盤中不會跳動；B2 另外加上當天的報價。所有門檻都在 `config/settings.py` 的 `SCREENING_PARAMS` 中 `watch_` 開頭的 36 個鍵，寫的是初值，要等專案擁有者看過校準表才定案。
 
 #### 計入的股票
 
@@ -363,20 +363,24 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
 #### 入池、剔除與入池天數
 
-入池＝參考日 A 成立、B1 成立、成交金額達標、沒有被防呆擋下。每次執行都從資料重算最近 60 個交易日（`watch_history_days`）每一天的池子，不另存狀態：入池日＝目前這一段連續在池子裡的第一天；連續在池滿 60 天時輸出 `pool_days_capped` 為 true，終端機顯示「60+ 天」；新進＝參考日在、前一個交易日不在；剔除＝前一個交易日在、參考日不在（寫明原因），再加上只因防呆不入池的股票。池子的排序是 B2 在前，其次新進，再依成立的籌碼項數，最後依代號。
+**當天條件**＝那一天 A 成立、B1 成立、成交金額達標、沒有被防呆擋下（`_evaluate_day()` 的 `today_ok`）。入池與出池要連續確認（設計文件 4.6，2026-12-06 修訂）：連續 3 天（`watch_enter_days`）當天條件成立才入池，入池後連續 3 天（`watch_exit_days`）不成立才出池，出池那天不算在池中；中間成立一天，不成立的天數就歸零。
+
+狀態不另存，每次執行都從資料重放（`confirm_states()`）：從最近 60 個交易日（`watch_history_days`）再往前 20 個交易日（`watch_confirm_warmup_days`）開始，起始一律不在池中，逐日往後算；輸出只用最後 60 天。兩個天數都是 1 時，結果與修訂前（當天成立就進、不成立就出）完全相同。例外：參考日被防呆擋下、或參考日沒有日K的股票，不論狀態都不在參考日的池子裡（歷史的日子不套用這個例外）。
+
+入池日＝目前這一段連續在池子裡的第一天（確認完成那天）；這一段早於 60 天時寫 60 天的第一天，輸出 `pool_days_capped` 為 true，終端機顯示「60+ 天」。新進＝參考日在、前一個交易日不在；剔除＝前一個交易日在、參考日不在（寫明原因；因為連續不成立而出池的，原因前面加「連續 3 天不成立」，出池天數是 1 時不加），再加上只因防呆不入池的股票。池中每一檔另有 `today_ok`（參考日當天條件是否成立）、`fail_days`（已連續幾天不成立，成立時為 0）與 `today_reasons`（不成立時當天的原因）。**候選**（`WatchResult.candidates`）是參考日當天條件成立、但還沒入池的股票，附 `pass_days`（已連續幾天成立），依 `pass_days` 由多到少、再依代號排；候選不算池子，不做 B2。池子的排序是 B2 在前，其次新進，再依成立的籌碼項數，最後依代號。
 
 #### 程式結構
 
 - `screener/watch/pool.py` 只做計算：輸入是資料表與參數，不讀資料庫、時鐘、網路。`compute(...)` 回傳 `WatchResult`（`pool`、`excluded`、`history`、`stale_markets`、`notes` 與參考日、當天、是否盤中）。`analyze(ctx, *, intraday)` 是唯一讀資料的入口：它取 `ctx.adjusted_bars()`、`ctx.price_events()`、`ctx.foreign_holding_history()`、`ctx.margin_history()`、`ctx.holders_history()`、`ctx.market_margin()`、`ctx.market_daily_history()`、`ctx.all_stock_info()`、`ctx.quotes`、各市場的 `ctx.bars_stale()` 與 `ctx.params` 後呼叫 `compute`。結構比照 `screener/market/environment.py`。
 - 新增的六個 `MarketContext` 讀取方法（`screener/context.py:219-247`）都回傳 session 之前的整張表、不做過期過濾（過期由 `pool.py` 自己判斷）；只有 `price_events()` 含 session 當天。
-- 每一天的判斷在 `_evaluate_day()`。B1 先把外資、融資、還原收盤轉成「交易日 × 股票」的寬表（`wide()`），逐日取視窗。
+- 每一天的判斷在 `_evaluate_day()`。B1 先把外資、融資、還原收盤轉成「交易日 × 股票」的寬表（`wide()`），逐日取視窗。暖身期加歷史共 80 天的當天條件算完後，由 `confirm_states()` 重放出每天是否在池子裡。
 - 輸出的排版與寫檔在 `screener/reports/watch_pool.py`；終端機區塊由 `console.render_watch()` 組（同步狀況在最前面）；Discord 摘要在 `discord.build_watch_payload()`。
 
 #### 輸出
 
 輸出資料夾是 `data/output_v2/<執行日 YYYYMMDD>/`，兩個檔每次覆寫。兩個檔的內容先在記憶體組好、寫到同目錄的暫存檔，兩個都寫好才一起改名；中途失敗會刪掉暫存檔，同一天之前寫好的檔案保持原樣（`write_watch_pool()`）。
 
-- **`watch_pool.csv`**（UTF-8 with BOM）：一檔一列，池子裡的股票（`status`＝「池中」）接著剔除的股票（`status`＝「剔除」，只有代號、名稱、市場、產業、`reasons` 與 `price_suspect`）。欄位依序是 `CSV_COLUMNS`＝`status`、`POOL_COLUMNS` 的 41 欄、`reasons`（`screener/reports/watch_pool.py:20`、`screener/watch/pool.py:33-42`）：
+- **`watch_pool.csv`**（UTF-8 with BOM）：一檔一列，依序是池子裡的股票（`status`＝「池中」）、候選（`status`＝「候選」，只有代號、名稱、市場、產業與 `pass_days`）、剔除的股票（`status`＝「剔除」，只有代號、名稱、市場、產業、`reasons` 與 `price_suspect`）。欄位依序是 `CSV_COLUMNS`＝`status`、`POOL_COLUMNS` 的 44 欄、`pass_days`、`reasons`（`screener/reports/watch_pool.py:20`、`screener/watch/pool.py:35-44`）：
 
   | 欄位 | 內容 |
   |---|---|
@@ -389,13 +393,15 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
   | `b1_passed` | B1 三項中成立的項數 |
   | `foreign_contrarian`、`margin_contrarian` | 兩個逆勢標示（true／false／空） |
   | `entry_date`、`pool_days`、`pool_days_capped`、`is_new` | 入池日、入池天數、是否已達 60 天上限、是否新進 |
+  | `today_ok`、`fail_days`、`today_reasons` | 參考日當天條件是否成立、已連續幾天不成立（成立時 0）、不成立時當天的原因（多個原因以「；」串起來） |
   | `pullback_status`、`pullback_pct`、`volume_status`、`volume_ratio`、`low_status`、`swing_low`、`low_after`、`b2_reason`、`b2` | B2 三項的結果與數字（回檔 %、量比倍數、波段低點與高點後最低價，價格是換算到今天基準的還原價）、資料不足的原因、是否 B2 |
   | `price_suspect` | 是否標「價格可能未還原」 |
+  | `pass_days` | 只有候選列有值：已連續幾天當天條件成立 |
 
-  各項結果的值是英文代碼 `pass`／`fail`／`no_data`（終端機顯示中文）。`pool_days`、`b1_passed`、`foreign_up_weeks`、`margin_up_weeks`、`holders_rises` 寫成整數，缺值留空（`INTEGER_COLUMNS`）。資料不足的項目不留數字。
+  各項結果的值是英文代碼 `pass`／`fail`／`no_data`（終端機顯示中文）。`pool_days`、`b1_passed`、`foreign_up_weeks`、`margin_up_weeks`、`holders_rises`、`fail_days`、`pass_days` 寫成整數，缺值留空（`INTEGER_COLUMNS`）。資料不足的項目不留數字。
 
-- **`watch_pool.json`**（`to_document()`，`screener/reports/watch_pool.py:96-110`）：`schema_version`（目前 1）、`session_date`、`reference_day`、`intraday`、`stale_markets`、`notes`、`params`（全部 `watch_` 鍵與借用的 `holders_max_age_days`）、`counts`（`pool`、`new`、`excluded`、`b2`）、`pool`（每檔一個物件，鍵同 `POOL_COLUMNS`）、`excluded`（`EXCLUDED_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`reasons`（字串陣列）、`price_suspect`）、`history`（最近 60 個交易日每天在池子裡的股票，每筆 `{"date", "stock_id"}`）。缺值寫成 `null`，不會出現 `NaN`。子專案 4 的網頁會讀這個檔。
-- **終端機**：池子檔數、新進、剔除（含原因）、今日 B2，再逐檔三行（收盤、乖離、A、入池日；B1 三項；B2 三項與標示）。
+- **`watch_pool.json`**（`to_document()`，`screener/reports/watch_pool.py:106-122`）：`schema_version`（目前 1）、`session_date`、`reference_day`、`intraday`、`stale_markets`、`notes`、`params`（全部 `watch_` 鍵與借用的 `holders_max_age_days`）、`counts`（`pool`、`new`、`excluded`、`b2`）、`pool`（每檔一個物件，鍵同 `POOL_COLUMNS`）、`excluded`（`EXCLUDED_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`reasons`（字串陣列）、`price_suspect`）、`history`（最近 60 個交易日每天在池子裡的股票，每筆 `{"date", "stock_id"}`）、`candidates`（`CANDIDATE_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`pass_days`）。池子物件裡的 `today_reasons` 是字串陣列（當天成立時是 `null`）。缺值寫成 `null`，不會出現 `NaN`。子專案 4 的網頁會讀這個檔。
+- **終端機**：池子檔數、新進、剔除（含原因）、今日 B2、候選（有候選時一行，每檔附「連續 k 天成立」），再逐檔三行（收盤、乖離、A、入池日；B1 三項；B2 三項與標示）；參考日當天條件不成立的股票多一行「今天不成立（第 k 天）：原因」。
 - **Discord**（只有加 `--notify` 才發）：一則摘要，池子檔數、今日 B2、新進、剔除各列最多 15 個代號；有 B2 時用綠色。同步有問題時第一行是「⚠️ 資料警示」。
 
 #### `watch` 指令
@@ -421,7 +427,7 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 2. 大戶這一項要累積 5 份週資料才有結果；2026-12-05 時本機只有 2026-11-27 一週，所以全部是資料不足，B1 實際上只看外資與融資。
 3. 融資增加也可能是散戶追高；「同期股價上漲、沒有退」只能排除一部分。
 4. 面額變更、櫃買減資等沒有來源的事件不會被還原，只能靠防呆把這些股票擋在池子外。
-5. 入池日每次重算，調整門檻或補進新的事件後會變。
+5. 入池日每次重算，調整門檻或補進新的事件後會變。連續確認也是重算的：暖身只有 20 個交易日，暖身第一天之前的狀態一律當成不在池中，所以極少數股票歷史第一天的狀態可能與「從更早開始重放」不同。
 6. B2 在盤中用估算的成交量，早盤執行時誤差大；排程時間（若之後加上）建議與左右側相同，在 13:15 之後。
 7. 上櫃股票的「外資逆勢」用的是上市的外資金額。
 8. 新上市股票掛牌前 5 個交易日沒有漲跌幅限制，掛牌未滿 270 個交易列、頭幾天漲跌超過 11% 的股票會被「價格可能未還原」誤擋（這些股票多半也因還原日K不足 250 列而 A 資料不足）。例：參考日 2026-12-04 的 7717 萊德光電-KY（日K 從 2025-11-17 起、共 255 列，掛牌第 2 個交易日 2025-11-18 漲 19.72%），因此被擋在池外（`verify/suspects3.out`）。
@@ -432,7 +438,8 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 13. 30 天重抓視窗內被交易所撤回或更正代號的事件不會被刪除（寫入只增改）。
 14. 事件資料集第一次抓取就回「沒有資料」時視為異常，但同一個交易日只報一次：13:15 左側報過之後，13:20 右側不會再請求、也不會再報。
 15. 非交易日 mis 回的是「當天盤前形狀」的回應（沒有開盤、最高、最低、成交量欄位）時，`run`、`market`、`watch` 加了 `--allow-stale-quotes` 也會以結束碼 4 中止（`screener/cli.py:126-134` 的 `_prepare()`，子專案 1 的既有行為；2026-12-05（週六）14:54 實測；其他非交易日沒有測過）。
-16. **池子每天進出頻繁**：2026-12-03 那次實跑的 60 天歷史中，連續在池的一段長度中位數只有 2 天（驗證報告第 7 節）。⚠️ 推測的原因（依據是 2026-12-03 到 12-04 出池的 25 檔的原因文字，沒有對 60 天做統計）：「多數週在增加」每 5 日取樣的起點每天往後移一天，以及各條點對點的邊界條件，讓門檻附近的股票天天翻面。這是設計文件 4.3 定義的行為，不是程式錯。
+16. **池子每天進出頻繁（2026-12-06 已改規則）**：2026-12-03 那次實跑的 60 天歷史中，連續在池的一段長度中位數只有 2 天（驗證報告第 7 節）。⚠️ 推測的原因（依據是 2026-12-03 到 12-04 出池的 25 檔的原因文字，沒有對 60 天做統計）：「多數週在增加」每 5 日取樣的起點每天往後移一天，以及各條點對點的邊界條件，讓門檻附近的股票天天翻面。當天條件本身的定義沒有改；改的是入池與出池要連續 3 天確認（設計文件 4.6 與第 13 節），用驗證資料庫（`verify/work-calib.db` 的複本，參考日 2026-12-04）實跑，60 天裡連續在池天數的中位數從 2 天變成 12 天，每天新進與剔除的中位數從 24、25 檔變成各 3 檔（`verify/confirm-check.out`）。代價是池子慢半拍：最快第 3 天才入池，條件轉壞後最慢第 3 天才出池。
+19. 在池中的股票如果參考日沒有日K（例如暫停交易），會在參考日被移出池子、列入剔除（原因「參考日沒有日K」），但歷史的日子仍照重放結果算在池中。所以恢復交易後的下一次執行，停牌那天會算在池中，這檔若還沒出池就直接回到池子、不算新進，與前一次執行把它列為剔除不一致。設計文件只寫了「價格可能未還原」的例外，這種情況是實作時選的做法。
 17. 備援係數（報價昨收 ÷ 資料庫最後收盤）在參考日落後 session 超過一個交易日時（例如 `--skip-sync`、資料庫舊了幾天），會把一般漲跌當成還原係數，扭曲 B2。
 18. B2「不破前低」的波段低點只在高點之前的 K 棒裡找（確認用的前後 5 根也要在高點之前），高點前 5 根內的低點找不到，會退回更早、通常更低的低點，所以這一項偏寬鬆。
 

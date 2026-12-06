@@ -158,3 +158,38 @@ def test_reference_day_failure_in_the_pool_counts_days(monkeypatch):
     row = pool.compute(**compute_inputs(params=_params(3, 3))).pool.set_index("stock_id").loc["1101"]
     assert row[["today_ok", "fail_days", "is_new"]].tolist() == [False, 2, False]
     assert row["today_reasons"] == ["A 不成立（測試）"]
+
+
+# ---- 參考日沒有日K＝當天條件不成立，照狀態機走（不另設例外） ----
+def _without_reference_bar(stock="1101", **overrides):
+    inputs = compute_inputs(**overrides)
+    bars = inputs["bars"]
+    return {**inputs, "bars": bars[~((bars["stock_id"] == stock) & (bars["date"] == DAYS[-1]))]}
+
+
+def test_missing_reference_bar_stays_in_the_pool_until_n_failing_days(monkeypatch):
+    _script(monkeypatch, {"1101": dict(zip(REPLAY[:-1], [True] * 5))})     # 11-25～12-01 成立；12-02 沒有日K
+    result = pool.compute(**_without_reference_bar(params=_params(3, 3)))
+    row = result.pool.set_index("stock_id").loc["1101"]
+    # 11-27 入池；參考日沒有日K → 不成立第 1 天，還在池子裡
+    assert row[["today_ok", "fail_days", "is_new", "market", "name"]].tolist() == [False, 1, False, "TWSE", "台泥"]
+    assert row["today_reasons"] == ["參考日沒有日K"]
+    assert all(pd.isna(row[column]) for column in ("close", "ma", "ma_gap_pct"))
+    assert (row["b2"], row["pullback_status"], row["b2_reason"]) == (False, pool.NO_DATA, "參考日沒有日K")
+    assert "1101" in _history(result)["2026-12-02"] and "1101" not in set(result.excluded["stock_id"])
+
+
+def test_missing_reference_bar_with_one_day_exit_matches_the_old_text():
+    result = pool.compute(**_without_reference_bar(params=_params(1, 1)))
+    # 1／1：12-01 在池、12-02 沒有日K → 出池，原因文字與舊版相同（不加前綴，市場留空）
+    assert "1101" not in set(result.pool["stock_id"])
+    excluded = result.excluded.set_index("stock_id")
+    assert excluded.loc["1101", ["reasons", "market", "price_suspect"]].tolist() == [["參考日沒有日K"], None, False]
+
+
+def test_missing_reference_bar_exits_after_n_days_with_the_prefix(monkeypatch):
+    _script(monkeypatch, {"1101": dict(zip(REPLAY[:-1], [True, True, True, False, False]))})
+    result = pool.compute(**_without_reference_bar(params=_params(3, 3)))
+    # 11-27 入池；11-30、12-01 不成立，12-02 沒有日K是第 3 天 → 出池
+    assert "1101" not in set(result.pool["stock_id"])
+    assert result.excluded.set_index("stock_id").loc["1101", "reasons"] == ["連續 3 天不成立", "參考日沒有日K"]

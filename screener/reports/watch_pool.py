@@ -61,8 +61,10 @@ def _stock_line(row) -> str:
                                  ("融資逆勢", "margin_contrarian")))
               if text is not None]
     days = f"{row['pool_days']}{'+' if bool(row['pool_days_capped']) else ''} 天"
-    head = (f"  {row['stock_id']}{name}｜收 {row['close']:.2f}｜乖離 {row['ma_gap_pct']:+.1f}%｜A {row['a_reason']}"
-            f"｜入池 {row['entry_date']}（{days}）")
+    close = "-" if _missing(row["close"]) else f"{row['close']:.2f}"            # 參考日沒有日K時留空
+    gap = "-" if _missing(row["ma_gap_pct"]) else f"{row['ma_gap_pct']:+.1f}%"
+    reason = "-" if _missing(row["a_reason"]) else row["a_reason"]
+    head = f"  {row['stock_id']}{name}｜收 {close}｜乖離 {gap}｜A {reason}｜入池 {row['entry_date']}（{days}）"
     items = "；".join(_item_text(row, item) for item in B1_LABELS)
     tail = f"｜{'、'.join(flags)}" if flags else ""
     text = f"{head}\n    B1：{items}\n    {_b2_text(row)}{tail}"

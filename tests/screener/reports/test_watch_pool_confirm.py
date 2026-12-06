@@ -84,3 +84,26 @@ def test_json_has_failing_days_and_candidates(tmp_path):
         {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1}]
     assert (document["params"]["watch_enter_days"], document["params"]["watch_exit_days"],
             document["params"]["watch_confirm_warmup_days"]) == (2, 3, 3)
+
+
+def test_outputs_with_a_pool_stock_missing_the_reference_bar(tmp_path, monkeypatch):
+    original = pool._evaluate_day
+
+    def scripted(position, day, features_by_day, tables, stale, params):
+        frame = original(position, day, features_by_day, tables, stale, params)
+        if day in DAYS[3:-1] and "1101" in frame.index:                    # 11-25～12-01 成立
+            frame.loc["1101", "today_ok"] = True
+        return frame
+    monkeypatch.setattr(pool, "_evaluate_day", scripted)
+    inputs = compute_inputs(params={**PARAMS, "watch_enter_days": 3, "watch_exit_days": 3})
+    bars = inputs["bars"]
+    result = pool.compute(**{**inputs, "bars": bars[~((bars["stock_id"] == "1101") & (bars["date"] == DAYS[-1]))]})
+    lines = watch_pool.render_lines(result)
+    block = _block(lines, "1101")
+    assert block[0].startswith("  1101 台泥｜收 -｜乖離 -｜") and block[-1] == "    今天不成立（第 1 天）：參考日沒有日K"
+    assert "nan" not in "\n".join(lines)
+    json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS, tmp_path)
+    row = next(item for item in json.loads(json_path.read_text(encoding="utf-8"))["pool"] if item["stock_id"] == "1101")
+    assert (row["today_ok"], row["fail_days"], row["close"], row["b2"]) == (False, 1, None, False)
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    assert table.loc["1101", ["status", "today_reasons", "close"]].tolist() == ["池中", "參考日沒有日K", ""]

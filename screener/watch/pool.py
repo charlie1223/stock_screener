@@ -531,6 +531,20 @@ def _reasons(row, params: dict) -> list[str]:
     return reasons
 
 
+def _missing_bar_row(stock: str, market, info: pd.DataFrame, timing: dict) -> dict:
+    """在池中、但參考日沒有日K的股票（例如暫停交易）：當天條件不成立，價格類數字與逆勢標示留空，
+    B1 三項與 B2 都是資料不足（原因「參考日沒有日K」）。timing 是入池日、入池天數、新進與 fail_days。"""
+    reason = _reasons(None, {})[0]
+    row = {column: None for column in POOL_COLUMNS}
+    row.update({"stock_id": stock, "name": info["name"].get(stock), "market": market,
+                "industry": info["industry"].get(stock), "b1_passed": 0, **timing,
+                "today_ok": False, "today_reasons": [reason], "b2": False, "b2_reason": reason, "price_suspect": False})
+    for item in B1_ITEMS:
+        row.update({f"{item}_status": NO_DATA, f"{item}_reason": reason})
+    row.update({"pullback_status": NO_DATA, "volume_status": NO_DATA, "low_status": NO_DATA})
+    return row
+
+
 def _info(stock_info: pd.DataFrame) -> pd.DataFrame:
     if stock_info.empty:
         return pd.DataFrame(columns=["name", "industry"])
@@ -571,12 +585,10 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     ok = ok.eq(True).rename_axis(index="date", columns="stock_id")   # 那天沒有算到的股票是空值 → 不成立
     states, passes, fails = confirm_states(ok, params["watch_enter_days"], params["watch_exit_days"])
     current = evaluations[reference_day]
-    # 例外（4.6）：參考日被防呆擋下的股票不論狀態都不在參考日的池子裡；參考日沒有日K的股票也是（沒有資料可列）。
-    # 歷史的日子不套用這個例外，照當天條件不成立處理。
-    present = states.columns.intersection(current.index)
-    blocked = pd.Series(True, index=states.columns)
-    blocked[present] = current.loc[present, "suspect"].astype(bool)
-    states.loc[reference_day] = states.loc[reference_day] & ~blocked
+    # 例外（4.6）：參考日被防呆擋下的股票不論狀態都不在參考日的池子裡；歷史的日子不套用，照當天條件不成立處理。
+    # 參考日沒有日K的股票不是例外：當天條件不成立，照狀態走（池中的列由 _missing_bar_row 補）。
+    suspect_today = current.index[current["suspect"].astype(bool)].intersection(states.columns)
+    states.loc[reference_day, suspect_today] = False
     membership = states.loc[days]
     history = membership.stack()
     history = history[history].reset_index()[["date", "stock_id"]]
@@ -591,14 +603,20 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     factors = today_factors(events, last_close, today, reference_day, session_date)
     rows = []
     bars_by_stock = features.groupby("stock_id", sort=False)
+    markets = features.groupby("stock_id")["market"].last()
     for stock in in_pool:
-        row = current.loc[stock]
-        today_ok = bool(row["today_ok"])
         streak = 0
         for flag in membership[stock].to_numpy()[::-1]:
             if not flag:
                 break
             streak += 1
+        timing = {"entry_date": days[-streak], "pool_days": streak, "pool_days_capped": streak == len(days),
+                  "is_new": not bool(previous.get(stock, False)), "fail_days": int(fail_days[stock])}
+        if stock not in current.index:
+            rows.append(_missing_bar_row(stock, markets.get(stock), info, timing))
+            continue
+        row = current.loc[stock]
+        today_ok = bool(row["today_ok"])
         history_rows = bars_by_stock.get_group(stock)
         scale = float(factors.get(stock, 1.0))
         scaled = history_rows[["high", "low", "close"]] * scale
@@ -614,9 +632,7 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
             "b1_passed": int(row["b1_passed"]),
             "foreign_contrarian": flags.loc[stock, "foreign_contrarian"],
             "margin_contrarian": flags.loc[stock, "margin_contrarian"],
-            "entry_date": days[-streak], "pool_days": streak, "pool_days_capped": streak == len(days),
-            "is_new": not bool(previous.get(stock, False)),
-            "today_ok": today_ok, "fail_days": int(fail_days[stock]),
+            **timing, "today_ok": today_ok,
             "today_reasons": None if today_ok else _reasons(row, params), **b2, "price_suspect": False,
         })
     pool = pd.DataFrame(rows, columns=POOL_COLUMNS)

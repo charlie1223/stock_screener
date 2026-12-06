@@ -365,7 +365,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
 **當天條件**＝那一天 A 成立、B1 成立、成交金額達標、沒有被防呆擋下（`_evaluate_day()` 的 `today_ok`）。入池與出池要連續確認（設計文件 4.6，2026-12-06 修訂）：連續 3 天（`watch_enter_days`）當天條件成立才入池，入池後連續 3 天（`watch_exit_days`）不成立才出池，出池那天不算在池中；中間成立一天，不成立的天數就歸零。
 
-狀態不另存，每次執行都從資料重放（`confirm_states()`）：從最近 60 個交易日（`watch_history_days`）再往前 20 個交易日（`watch_confirm_warmup_days`）開始，起始一律不在池中，逐日往後算；輸出只用最後 60 天。兩個天數都是 1 時，結果與修訂前（當天成立就進、不成立就出）完全相同。例外：參考日被防呆擋下、或參考日沒有日K的股票，不論狀態都不在參考日的池子裡（歷史的日子不套用這個例外）。
+狀態不另存，每次執行都從資料重放（`confirm_states()`）：從最近 60 個交易日（`watch_history_days`）再往前 20 個交易日（`watch_confirm_warmup_days`）開始，起始一律不在池中，逐日往後算；輸出只用最後 60 天。兩個天數都是 1 時，結果與修訂前（當天成立就進、不成立就出）完全相同。例外只有一個：參考日被防呆擋下的股票，不論狀態都不在參考日的池子裡（歷史的日子不套用這個例外）。參考日沒有日K（例如暫停交易）只算當天條件不成立，照狀態走：還在池中的，列出的收盤、240 日線、乖離留空，B1 三項與 B2 是資料不足，原因寫「參考日沒有日K」（`_missing_bar_row()`）。
 
 入池日＝目前這一段連續在池子裡的第一天（確認完成那天）；這一段早於 60 天時寫 60 天的第一天，輸出 `pool_days_capped` 為 true，終端機顯示「60+ 天」。新進＝參考日在、前一個交易日不在；剔除＝前一個交易日在、參考日不在（寫明原因；因為連續不成立而出池的，原因前面加「連續 3 天不成立」，出池天數是 1 時不加），再加上只因防呆不入池的股票。池中每一檔另有 `today_ok`（參考日當天條件是否成立）、`fail_days`（已連續幾天不成立，成立時為 0）與 `today_reasons`（不成立時當天的原因）。**候選**（`WatchResult.candidates`）是參考日當天條件成立、但還沒入池的股票，附 `pass_days`（已連續幾天成立），依 `pass_days` 由多到少、再依代號排；候選不算池子，不做 B2。池子的排序是 B2 在前，其次新進，再依成立的籌碼項數，最後依代號。
 
@@ -400,7 +400,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
   各項結果的值是英文代碼 `pass`／`fail`／`no_data`（終端機顯示中文）。`pool_days`、`b1_passed`、`foreign_up_weeks`、`margin_up_weeks`、`holders_rises`、`fail_days`、`pass_days` 寫成整數，缺值留空（`INTEGER_COLUMNS`）。資料不足的項目不留數字。
 
-- **`watch_pool.json`**（`to_document()`，`screener/reports/watch_pool.py:106-123`）：`schema_version`（目前 2；2026-12-06 加入連續確認時從 1 改為 2，新增池中的 `today_ok`、`fail_days`、`today_reasons`，以及 `candidates` 與 `counts.candidates`）、`session_date`、`reference_day`、`intraday`、`stale_markets`、`notes`、`params`（全部 `watch_` 鍵與借用的 `holders_max_age_days`）、`counts`（`pool`、`new`、`excluded`、`b2`、`candidates`）、`pool`（每檔一個物件，鍵同 `POOL_COLUMNS`）、`excluded`（`EXCLUDED_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`reasons`（字串陣列）、`price_suspect`）、`history`（最近 60 個交易日每天在池子裡的股票，每筆 `{"date", "stock_id"}`）、`candidates`（`CANDIDATE_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`pass_days`）。池子物件裡的 `today_reasons` 是字串陣列（當天成立時是 `null`）。缺值寫成 `null`，不會出現 `NaN`。子專案 4 的網頁會讀這個檔。
+- **`watch_pool.json`**（`to_document()`，`screener/reports/watch_pool.py:108-125`）：`schema_version`（目前 2；2026-12-06 加入連續確認時從 1 改為 2，新增池中的 `today_ok`、`fail_days`、`today_reasons`，以及 `candidates` 與 `counts.candidates`）、`session_date`、`reference_day`、`intraday`、`stale_markets`、`notes`、`params`（全部 `watch_` 鍵與借用的 `holders_max_age_days`）、`counts`（`pool`、`new`、`excluded`、`b2`、`candidates`）、`pool`（每檔一個物件，鍵同 `POOL_COLUMNS`）、`excluded`（`EXCLUDED_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`reasons`（字串陣列）、`price_suspect`）、`history`（最近 60 個交易日每天在池子裡的股票，每筆 `{"date", "stock_id"}`）、`candidates`（`CANDIDATE_COLUMNS`：`stock_id`、`name`、`market`、`industry`、`pass_days`）。池子物件裡的 `today_reasons` 是字串陣列（當天成立時是 `null`）。缺值寫成 `null`，不會出現 `NaN`。子專案 4 的網頁會讀這個檔。
 - **終端機**：池子檔數、新進、剔除（含原因）、今日 B2、候選（有候選時一行，每檔附「連續 k 天成立」），再逐檔三行（收盤、乖離、A、入池日；B1 三項；B2 三項與標示）；參考日當天條件不成立的股票多一行「今天不成立（第 k 天）：原因」。
 - **Discord**（只有加 `--notify` 才發）：一則摘要，池子檔數、今日 B2、新進、剔除各列最多 15 個代號；有 B2 時用綠色。同步有問題時第一行是「⚠️ 資料警示」。
 
@@ -439,7 +439,6 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 14. 事件資料集第一次抓取就回「沒有資料」時視為異常，但同一個交易日只報一次：13:15 左側報過之後，13:20 右側不會再請求、也不會再報。
 15. 非交易日 mis 回的是「當天盤前形狀」的回應（沒有開盤、最高、最低、成交量欄位）時，`run`、`market`、`watch` 加了 `--allow-stale-quotes` 也會以結束碼 4 中止（`screener/cli.py:126-134` 的 `_prepare()`，子專案 1 的既有行為；2026-12-05（週六）14:54 實測；其他非交易日沒有測過）。
 16. **池子每天進出頻繁（2026-12-06 已改規則）**：2026-12-03 那次實跑的 60 天歷史中，連續在池的一段長度中位數只有 2 天（驗證報告第 7 節）。⚠️ 推測的原因（依據是 2026-12-03 到 12-04 出池的 25 檔的原因文字，沒有對 60 天做統計）：「多數週在增加」每 5 日取樣的起點每天往後移一天，以及各條點對點的邊界條件，讓門檻附近的股票天天翻面。當天條件本身的定義沒有改；改的是入池與出池要連續 3 天確認（設計文件 4.6 與第 13 節），用驗證資料庫（`verify/work-calib.db` 的複本，參考日 2026-12-04）實跑，60 天裡連續在池天數的中位數從 2 天變成 12 天，每天新進與剔除的中位數從 24、25 檔變成各 3 檔（`verify/confirm-check.out`）。代價是池子慢半拍：最快第 3 天才入池，條件轉壞後最慢第 3 天才出池。
-19. 在池中的股票如果參考日沒有日K（例如暫停交易），會在參考日被移出池子、列入剔除（原因「參考日沒有日K」），但歷史的日子仍照重放結果算在池中。所以恢復交易後的下一次執行，停牌那天會算在池中，這檔若還沒出池就直接回到池子、不算新進，與前一次執行把它列為剔除不一致。設計文件只寫了「價格可能未還原」的例外，這種情況是實作時選的做法。
 17. 備援係數（報價昨收 ÷ 資料庫最後收盤）在參考日落後 session 超過一個交易日時（例如 `--skip-sync`、資料庫舊了幾天），會把一般漲跌當成還原係數，扭曲 B2。
 18. B2「不破前低」的波段低點只在高點之前的 K 棒裡找（確認用的前後 5 根也要在高點之前），高點前 5 根內的低點找不到，會退回更早、通常更低的低點，所以這一項偏寬鬆。
 

@@ -40,9 +40,9 @@ def test_render_lines_for_an_empty_pool():
 def test_write_watch_pool_json_and_csv(tmp_path):
     json_path, csv_path = watch_pool.write_watch_pool(_result(), PARAMS_VALUE, tmp_path / "20261203")
     document = json.loads(json_path.read_text(encoding="utf-8"))
-    assert document["schema_version"] == 1
+    assert document["schema_version"] == 2
     assert (document["session_date"], document["reference_day"], document["intraday"]) == ("2026-12-03", "2026-12-02", False)
-    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 0}
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 0, "candidates": 0}
     assert document["params"]["watch_min_avg_value"] == 2e7 and document["params"]["holders_max_age_days"] == 21
     assert [row["stock_id"] for row in document["pool"]] == ["2330", "1101"]
     assert document["pool"][1]["margin_change_pct"] is None                    # NaN 寫成 null
@@ -208,7 +208,7 @@ def test_a_pool_with_b2_goes_through_every_output(tmp_path):
     json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
     document = json.loads(json_path.read_text(encoding="utf-8"))
     # 剔除仍是 1102（成交金額）、1216（防呆）、2317（A 不成立），與原本的 fixture 相同
-    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 1}
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 1, "candidates": 0}
     assert [(item["stock_id"], item["b2"]) for item in document["pool"]] == [("1101", True), ("2330", False)]
     table = pd.read_csv(csv_path, dtype={"stock_id": str})
     assert table.loc[table["stock_id"] == "1101", ["status", "b2"]].values.tolist() == [["池中", True]]

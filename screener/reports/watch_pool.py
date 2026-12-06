@@ -12,7 +12,7 @@ import pandas as pd
 from screener.reports.run_record import to_jsonable
 from screener.watch.pool import B1_LABELS, NO_DATA, PASS, POOL_COLUMNS, WatchResult
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2                 # 2026-12-06：加入連續確認（池中三欄、candidates、counts.candidates）
 WATCH_JSON = "watch_pool.json"
 WATCH_CSV = "watch_pool.csv"
 TITLE = "觀察池（A＋B1 入池，B2 標示，不影響選股）"
@@ -113,7 +113,8 @@ def to_document(result: WatchResult, params: dict) -> dict:
                    if key.startswith("watch_") or key == "holders_max_age_days"},
         "counts": {"pool": len(result.pool), "new": int(result.pool["is_new"].astype(bool).sum()) if len(result.pool) else 0,
                    "excluded": len(result.excluded),
-                   "b2": int(result.pool["b2"].astype(bool).sum()) if len(result.pool) else 0},
+                   "b2": int(result.pool["b2"].astype(bool).sum()) if len(result.pool) else 0,
+                   "candidates": len(result.candidates)},
         "pool": _with_integers(result.pool).astype(object).where(result.pool.notna(), None).to_dict("records"),
         "excluded": result.excluded.astype(object).where(result.excluded.notna(), None).to_dict("records"),
         "history": result.history.to_dict("records"),

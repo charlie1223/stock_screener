@@ -36,6 +36,7 @@ from screener.reports import watch_pool as watch_report
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
 from screener.watch import pool as watch_pool
+from screener.web import build as web_build, publish as web_publish, serve as web_serve
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +407,20 @@ def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
     return EXIT_SYNC_ERRORS if report.errors else EXIT_OK
 
 
+def web_command(action: str, *, generated_at: datetime, port: int = 8000, output_root: Path | None = None,
+                site_dir: Path | None = None, env=None) -> int:
+    """網頁版（網頁設計文件第 9 節）：build 讀 output_root 寫出網站；serve 在 127.0.0.1 預覽；publish 上傳。
+    不同步、不讀資料庫、不建立 HttpClient；只有 publish 會連網（由 publish.py 以子程序執行 wrangler）。"""
+    params = settings.WEB_PARAMS
+    site_dir = Path(site_dir or params["web_site_dir"])
+    if action == "build":
+        return web_build.build_site(output_root or settings.DATA_OUTPUT_V2_DIR, site_dir,
+                                    generated_at=f"{generated_at:%Y-%m-%d %H:%M}", params=params)
+    if action == "serve":
+        return web_serve.serve(site_dir, port=port)
+    return web_publish.publish(site_dir, params, os.environ if env is None else env)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m screener.cli", description="台股選股（新核心）")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -429,6 +444,21 @@ def _parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 摘要（網址取自環境變數 {WEBHOOK_ENV}）")
     sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"
     commands.add_parser("sync", help=sync_help, description=sync_help)
+    web_help = "網頁版：把 data/output_v2/ 已經寫好的輸出做成靜態網站（不重算、不讀資料庫）"
+    web_parser = commands.add_parser("web", help=web_help, description=web_help)
+    web_actions = web_parser.add_subparsers(dest="web_action", required=True)
+    build_help = "讀 data/output_v2/，寫出 data/site/"
+    web_actions.add_parser("build", help=build_help,
+                           description=f"{build_help}。結束碼：0 完成；1 沒有資料、建置失敗或檢查到不該公開的字串"
+                                       "（data/site/ 保持原樣）")
+    serve_help = "在本機 127.0.0.1 開靜態檔案伺服器預覽 data/site/"
+    serve_parser = web_actions.add_parser("serve", help=serve_help,
+                                          description=f"{serve_help}。結束碼：0 正常結束；1 無法開啟連接埠；2 還沒建置")
+    serve_parser.add_argument("--port", type=int, default=8000, help="連接埠（預設 8000）")
+    publish_help = "上傳 data/site/ 到 Cloudflare Pages"
+    web_actions.add_parser("publish", help=publish_help,
+                           description=f"{publish_help}。結束碼：0 完成；1 上傳工具失敗；2 還沒建置；"
+                                       "3 缺 Cloudflare 的環境變數或找不到 npx")
     return parser
 
 
@@ -437,6 +467,8 @@ def main(argv=None) -> int:
     load_dotenv(ENV_FILE)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s", datefmt="%H:%M:%S")
     as_of = datetime.now()
+    if args.command == "web":
+        return web_command(args.web_action, generated_at=as_of, port=getattr(args, "port", 8000))
     client = HttpClient()
     if args.command == "sync":
         return sync_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, client=client)

@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block main %}
+<h1>日期列表</h1>
+{% if days %}
+<table>
+<thead><tr><th>日期</th><th class="num">左側</th><th class="num">右側</th><th class="num">池子</th></tr></thead>
+<tbody>
+{% for d in days %}
+<tr><td><a href="{{ root }}d/{{ d.date }}/index.html">{{ d.label }}</a></td><td class="num">{{ d.left | number }}</td><td class="num">{{ d.right | number }}</td><td class="num">{{ d.pool | number }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p class="empty">還沒有任何日期</p>
+{% endif %}
+{% endblock %}

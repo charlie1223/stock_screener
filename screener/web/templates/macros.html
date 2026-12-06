@@ -1,0 +1,13 @@
+{% macro stock(stock_id, site) -%}
+<a href="{{ site.stock_url | stock_href(stock_id) }}" target="_blank" rel="noopener noreferrer">{{ stock_id }}</a>
+{%- endmacro %}
+
+{% macro unavailable(block, what) -%}
+{% if block.status == "missing" %}
+<p class="empty">這一天沒有{{ what }}</p>
+{% elif block.status == "unsupported" %}
+<p class="empty">{{ what }}：格式版本不支援（{{ block.version if block.version is not none else "無" }}）</p>
+{% else %}
+<p class="empty">{{ what }}的檔案無法讀取</p>
+{% endif %}
+{%- endmacro %}

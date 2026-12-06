@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{{ title }}｜台股選股紀錄</title>
+<link rel="stylesheet" href="{{ root }}static/site.css">
+</head>
+<body>
+<header class="top">
+<a class="site-name" href="{{ root }}index.html">台股選股紀錄</a>
+{% if header %}
+<span class="day">{{ header.label }}{% if header.data_time %} <span class="muted">資料時間 {{ header.data_time }}</span>{% endif %}</span>
+{% endif %}
+</header>
+{% if header %}
+{% if header.stale %}
+<p class="notice">這一天沿用前一個交易日的報價</p>
+{% endif %}
+{% if header.incomplete %}
+<p class="notice">資料可能不完整</p>
+{% endif %}
+{% if header.intraday %}
+<p class="notice">觀察池是盤中算的</p>
+{% endif %}
+<nav class="pages">
+{% for name, label in pages %}
+<a href="{{ root }}d/{{ header.date }}/{{ name }}.html"{% if name == current %} aria-current="page"{% endif %}>{{ label }}</a>
+{% endfor %}
+</nav>
+<nav class="days">
+{% if nav.prev %}<a href="{{ root }}d/{{ nav.prev }}/{{ current }}.html">← 前一天</a>{% else %}<span class="muted">← 前一天</span>{% endif %}
+<a href="{{ root }}days.html">選日期</a>
+{% if nav.next %}<a href="{{ root }}d/{{ nav.next }}/{{ current }}.html">後一天 →</a>{% else %}<span class="muted">後一天 →</span>{% endif %}
+</nav>
+{% else %}
+<nav class="pages"><a href="{{ root }}index.html">回最新一天</a></nav>
+{% endif %}
+<main>
+{% block main %}{% endblock %}
+</main>
+<footer>
+<p>個人研究紀錄，不是投資建議</p>
+<p class="muted">網頁產生時間 {{ site.generated_at }}</p>
+</footer>
+<script src="{{ root }}static/site.js"></script>
+</body>
+</html>

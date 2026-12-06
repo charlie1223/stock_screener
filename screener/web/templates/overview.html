@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<section class="card">
+<h2><a href="{{ root }}d/{{ header.date }}/market.html">大盤環境</a></h2>
+{% if market.status != "ok" %}
+{{ m.unavailable(market, "大盤環境") }}
+{% elif market.failed %}
+<p class="empty">這一天的大盤環境計算失敗</p>
+{% else %}
+{% for row in summary.rows %}
+<p><strong>{{ row.label }}</strong></p>
+<ul class="metrics">
+{% for cell in row.cells %}
+<li>{{ cell.label }} {{ cell.value }}{% if cell.position %} <span class="muted">{{ cell.position }}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% endfor %}
+<ul class="metrics">
+{% for cell in summary.extras %}
+<li>{{ cell.label }} {{ cell.value }}{% if cell.position %} <span class="muted">{{ cell.position }}</span>{% endif %}</li>
+{% endfor %}
+</ul>
+{% endif %}
+</section>
+{% for card in sides %}
+<section class="card">
+<h2><a href="{{ root }}d/{{ header.date }}/{{ card.mode }}.html">{{ card.label }}</a></h2>
+{% if card.run.status != "ok" %}
+{{ m.unavailable(card.run, "執行紀錄") }}
+{% else %}
+<p>選出 {{ card.run.count | number }} 檔<span class="muted">（候選 {{ card.run.candidates | number }} 檔進來）</span></p>
+{% if card.top %}
+<table>
+<tbody>
+{% for row in card.top %}
+<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name }}</td><td class="num {{ row.change | updown }}">{{ row.change | signed }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% if card.ids_only %}
+<p class="muted">這一天沒有名單 CSV，只列代號</p>
+{% endif %}
+{% else %}
+<p class="empty">這一天沒有選出股票</p>
+{% endif %}
+{% endif %}
+</section>
+{% endfor %}
+<section class="card">
+<h2><a href="{{ root }}d/{{ header.date }}/watch.html">觀察池</a> <span class="tag">門檻尚未定案</span></h2>
+{% if watch.block.status != "ok" %}
+{{ m.unavailable(watch.block, "觀察池") }}
+{% else %}
+<p>池子 {{ watch.counts.pool | number }} 檔｜新進 {{ watch.counts.new | number }}｜剔除 {{ watch.counts.excluded | number }}｜候選 {{ watch.counts.candidates | number }}｜今天不成立 {{ watch.failing }}</p>
+{% if watch.new_ids %}
+<p>新進：{% for stock_id in watch.new_ids %}{{ m.stock(stock_id, site) }}{% if not loop.last %}、{% endif %}{% endfor %}</p>
+{% endif %}
+{% endif %}
+</section>
+{% endblock %}

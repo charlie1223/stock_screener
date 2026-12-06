@@ -17,6 +17,9 @@ from urllib.parse import quote
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from screener.reports.market_env import MARKET_LABELS
+from screener.reports.watch_pool import STATUS_TEXT
+from screener.watch.pool import (ABOVE_60, B1_ITEMS, B1_LABELS, BELOW_240, BETWEEN_120_240, BETWEEN_60_120, NEAR_60,
+                                 SHORT_MA_DAYS, SUSPECT_REASON)
 
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 DASH = "—"
@@ -274,3 +277,80 @@ def render_side(day: dict, mode: str, *, nav: dict, site: Site) -> str:
     return _page("side.html", title=f"{date_label(day['date'])} {SIDE_LABELS[mode]}", root=DAY_ROOT, site=site,
                  day=day, nav=nav, current=mode, side_label=SIDE_LABELS[mode], run=run,
                  table=side_table(day, mode) if run["status"] == "ok" else None)
+
+
+# ---- 觀察池頁（設計文件 6.4） ----
+
+POSITIONS = (ABOVE_60, NEAR_60, BETWEEN_60_120, BETWEEN_120_240, BELOW_240)
+SHORT_MA_TEXT = "、".join(str(days) for days in SHORT_MA_DAYS)
+POOL_SORTS = (("i:1", "預設（新進、籌碼項數、代號）"), ("days:-1", "入池天數（多到少）"), ("offhigh:-1", "離高點（遠到近）"),
+              ("depth:-1", "回檔深度（深到淺）"), ("shrink:1", "量縮比（小到大）"), ("b1:-1", "籌碼成立項數（多到少）"))
+CONTRARIAN_FLAGS = (("foreign_contrarian", "外資逆勢"), ("margin_contrarian", "融資逆勢"))
+
+
+def _flag(value) -> str:
+    """真假值給 JavaScript 篩選用：成立 "1"、不成立 "0"、資料不足空字串。"""
+    return "" if value is None else "1" if value else "0"
+
+
+def sort_value(value) -> str:
+    """數字給 JavaScript 排序用；缺值是空字串。"""
+    parsed = to_number(value)
+    return "" if parsed is None else str(parsed)
+
+
+def pullback_tags(row: dict) -> list[str]:
+    """回檔狀況拆成小標籤，內容同終端機那一行（screener/reports/watch_pool.py 的 _pullback_text）。
+    資料不足時只有一個標籤寫出原因；仍在高點附近時只寫高點與短均線。"""
+    if row["pullback_reason"] or not row["high_date"]:
+        return [f"回檔資料不足（{row['pullback_reason'] or DASH}）"]
+    high = f"高點 {mmdd(row['high_date'])}"
+    if row["above_short_ma"] is None:
+        short = f"{SHORT_MA_TEXT} 日線資料不足"
+    else:
+        short = f"站上 {SHORT_MA_TEXT} 日線中的 {number(row['above_short_ma'])} 條"
+    if row["near_high"] is True:
+        return [f"仍在高點附近（{high}，離高點 {number(row['off_high_pct'], 1)}%）", short]
+    if row["high_burst"] is None:
+        burst = "高點爆量資料不足"
+    else:
+        burst = f"高點{'有' if row['high_burst'] else '沒有'}爆量 {number(row['peak_volume_ratio'], 1)} 倍"
+    position = row["low_position"]
+    where = "均線資料不足" if not position else position if position == NEAR_60 else f"在 {position}"
+    shrink = ("量縮資料不足" if to_number(row["shrink_ratio"]) is None
+              else f"量縮到高峰的 {percent(row['shrink_ratio'], 0)}")
+    return [f"離高點 {number(row['off_high_pct'], 1)}%（{high}）", burst, f"低點 {mmdd(row['low_date'])} {where}",
+            f"已過 {number(row['days_since_low'])} 天", f"離低點 {signed(row['off_low_pct'], 1)}", shrink, short]
+
+
+def pool_card(row: dict) -> dict:
+    """池子一檔的卡片：B1 三項的結果（不含原因文字）、兩個逆勢標示、回檔標籤、給 JavaScript 的 data-* 值。"""
+    flags = []
+    for key, label in CONTRARIAN_FLAGS:
+        if row[key] is None:
+            flags.append(f"{label}資料不足")
+        elif row[key]:
+            flags.append(label)
+    return {
+        "row": row,
+        "market": MARKET_LABELS.get(row["market"], row["market"] or DASH),
+        "b1": "；".join(f"{B1_LABELS[item]}{STATUS_TEXT.get(row[f'{item}_status'], DASH)}" for item in B1_ITEMS),
+        "flags": flags,
+        "tags": pullback_tags(row),
+        "data": {"new": _flag(row["is_new"]), "ok": _flag(row["today_ok"]), "near": _flag(row["near_high"]),
+                 "pos": row["low_position"] or "", "burst": _flag(row["high_burst"]), "market": row["market"] or "",
+                 "days": sort_value(row["pool_days"]), "offhigh": sort_value(row["off_high_pct"]),
+                 "depth": sort_value(row["depth_pct"]), "shrink": sort_value(row["shrink_ratio"]),
+                 "b1": sort_value(row["b1_passed"])},
+    }
+
+
+def render_watch(day: dict, *, nav: dict, site: Site) -> str:
+    """觀察池頁（設計文件 6.4）：摘要、池子（卡片＋篩選排序）、候選、剔除。"""
+    watch = day["watch"]
+    ok = watch["status"] == "ok"
+    return _page("watch.html", title=f"{date_label(day['date'])} 觀察池", root=DAY_ROOT, site=site, day=day, nav=nav,
+                 current="watch", watch=watch, positions=POSITIONS, sorts=POOL_SORTS, suspect=SUSPECT_REASON,
+                 cards=[pool_card(row) for row in watch["pool"]] if ok else [],
+                 failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
+                 stale=[MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if ok else [])

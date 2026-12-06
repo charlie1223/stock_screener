@@ -50,3 +50,35 @@ document.querySelectorAll("table[data-sortable]").forEach((table) => {
     });
   });
 });
+
+
+// 觀察池：篩選與排序都在瀏覽器裡做，不重新載入。值來自每張卡片的 data-*（1 成立、0 不成立、空字串資料不足）
+const poolForm = document.getElementById("pool-controls");
+const poolList = document.getElementById("pool-list");
+if (poolForm && poolList) {
+  const cards = Array.from(poolList.querySelectorAll("article[data-i]"));
+  const poolCount = document.getElementById("pool-count");
+  const field = (name) => poolForm.elements.namedItem(name);
+  const numberOf = (card, key) => (card.dataset[key] === "" ? null : Number(card.dataset[key]));
+  const applyPool = () => {
+    const wanted = ["near", "pos", "burst", "market"].map((key) => [key, field(key).value]);
+    let shown = 0;
+    cards.forEach((card) => {
+      const visible = (!field("onlynew").checked || card.dataset.new === "1")
+        && (!field("onlyok").checked || card.dataset.ok === "1")
+        && wanted.every(([key, value]) => value === "" || card.dataset[key] === value);
+      card.hidden = !visible;
+      if (visible) shown += 1;
+    });
+    const [key, direction] = field("sort").value.split(":");
+    cards
+      .slice()
+      .sort((a, b) => compareValues(numberOf(a, key), numberOf(b, key), Number(direction))
+        || numberOf(a, "i") - numberOf(b, "i"))
+      .forEach((card) => poolList.appendChild(card));
+    if (poolCount) poolCount.textContent = `顯示 ${shown}／${cards.length} 檔`;
+  };
+  poolForm.addEventListener("change", applyPool);
+  poolForm.addEventListener("submit", (submitted) => submitted.preventDefault());
+  applyPool();
+}

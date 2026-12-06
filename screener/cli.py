@@ -36,7 +36,7 @@ from screener.reports import watch_pool as watch_report
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
 from screener.watch import pool as watch_pool
-from screener.web import build as web_build, publish as web_publish, serve as web_serve
+from screener.web import publish as web_publish, serve as web_serve     # build 會載入 jinja2，等 web build 時才 import
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +414,11 @@ def web_command(action: str, *, generated_at: datetime, port: int = 8000, output
     params = settings.WEB_PARAMS
     site_dir = Path(site_dir or params["web_site_dir"])
     if action == "build":
+        try:
+            from screener.web import build as web_build
+        except ImportError as exc:
+            print(f"網頁版無法載入（{exc}）：可能沒有安裝 Jinja2，請執行 pip install -r requirements.txt")
+            return 1
         return web_build.build_site(output_root or settings.DATA_OUTPUT_V2_DIR, site_dir,
                                     generated_at=f"{generated_at:%Y-%m-%d %H:%M}", params=params)
     if action == "serve":

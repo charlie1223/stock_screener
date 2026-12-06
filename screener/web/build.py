@@ -82,6 +82,7 @@ def _replace(new: Path, site_dir: Path) -> None:
     """用 new 整個換掉 site_dir：舊的先改名到旁邊，新的改名過去成功後才刪舊的；改名失敗時把舊的放回去。"""
     old = site_dir.with_name(f".site-old-{uuid.uuid4().hex}")
     had_old = site_dir.exists()
+    old_is_file = had_old and not site_dir.is_dir()
     if had_old:
         site_dir.rename(old)
     try:
@@ -90,7 +91,9 @@ def _replace(new: Path, site_dir: Path) -> None:
         if had_old:
             old.rename(site_dir)
         raise
-    if had_old:
+    if old_is_file:
+        old.unlink(missing_ok=True)
+    elif had_old:
         shutil.rmtree(old, ignore_errors=True)
 
 
@@ -103,8 +106,12 @@ def build_site(output_root: Path, site_dir: Path, *, generated_at: str, params: 
         echo("沒有任何日期資料夾（data/output_v2/ 不存在或是空的），不建置；data/site/ 保持原樣")
         return 1
     site = render.Site(generated_at=generated_at, stock_url=params["web_stock_url"], top_n=params["web_top_n"])
-    site_dir.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=".site-build-", dir=site_dir.parent))
+    try:
+        site_dir.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=".site-build-", dir=site_dir.parent))
+    except OSError as exc:
+        echo(f"建置失敗：無法在輸出位置建立暫存資料夾（{type(exc).__name__}: {exc}）；data/site/ 保持原樣")
+        return 1
     try:
         pages = _render_all(output_root, days, site, echo)
         _write(temporary, pages)

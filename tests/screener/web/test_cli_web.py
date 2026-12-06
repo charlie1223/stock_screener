@@ -22,7 +22,7 @@ def offline(monkeypatch):
 
 def test_web_build_passes_paths_params_and_time(monkeypatch):
     calls = []
-    monkeypatch.setattr(cli.web_build, "build_site",
+    monkeypatch.setattr("screener.web.build.build_site",
                         lambda output_root, site_dir, **kwargs: calls.append((output_root, site_dir, kwargs)) or 0)
     assert cli.main(["web", "build"]) == 0
     ((output_root, site_dir, kwargs),) = calls
@@ -80,3 +80,43 @@ def test_publish_without_variables_returns_3(tmp_path):
 
 def test_serve_without_a_site_returns_2(tmp_path):
     assert cli.web_command("serve", generated_at=AT, site_dir=tmp_path / "none") == 2
+
+
+def _run_child(code):
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[3]
+    return subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+
+
+def test_cli_imports_without_jinja2():
+    code = ("import sys; sys.modules['jinja2'] = None\n"
+            "import screener.cli as cli\n"
+            "args = cli._parser().parse_args(['run', '--mode', 'left'])\n"
+            "assert args.mode == 'left'\n")
+    result = _run_child(code)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_import_does_not_load_jinja2():
+    result = _run_child("import sys\nimport screener.cli\nassert 'jinja2' not in sys.modules\n")
+    assert result.returncode == 0, result.stderr
+
+
+def test_web_build_without_jinja2_prints_one_line(monkeypatch, capsys):
+    import builtins
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "screener.web.build" or (name == "screener.web" and args and args[2] and "build" in args[2]):
+            raise ImportError("No module named 'jinja2'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.delitem(__import__("sys").modules, "screener.web.build", raising=False)
+    assert cli.web_command("build", generated_at=AT) == 1
+    out = capsys.readouterr()
+    text = out.out + out.err
+    assert "Jinja2" in text and "requirements.txt" in text and "Traceback" not in text
+    assert len((out.out + out.err).strip().splitlines()) == 1

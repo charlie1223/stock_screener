@@ -183,3 +183,43 @@ def test_generated_at_static_files_and_summary_message(tmp_path):
     assert "網頁產生時間 2026-12-04 13:35" in (site / "index.html").read_text(encoding="utf-8")
     assert (site / "static" / "site.css").read_bytes() == (STATIC / "site.css").read_bytes()
     assert messages[-1] == "網站已建置：2 天、12 頁"
+
+
+def test_unwritable_parent_returns_1_without_traceback(tmp_path, monkeypatch):
+    import tempfile
+    output = _two_days(tmp_path)
+    site = _old_site(tmp_path)
+
+    def deny(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(tempfile, "mkdtemp", deny)
+    messages = []
+    assert _build(output, site, messages) == 1
+    assert len(messages) == 1 and "Traceback" not in messages[0]
+    assert (site / "index.html").read_text(encoding="utf-8") == "舊的網站"
+    assert _leftovers(tmp_path) == []
+
+
+def test_unwritable_parent_mkdir_returns_1(tmp_path, monkeypatch):
+    output = _two_days(tmp_path)
+    original = type(tmp_path).mkdir
+
+    def deny(self, *args, **kwargs):
+        if self.name == "parent":
+            raise PermissionError(13, "Permission denied")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "mkdir", deny)
+    messages = []
+    assert _build(output, tmp_path / "parent" / "site", messages) == 1
+    assert len(messages) == 1
+
+
+def test_destination_is_a_plain_file(tmp_path):
+    output = _two_days(tmp_path)
+    site = tmp_path / "site"
+    site.write_text("我是檔案", encoding="utf-8")
+    assert _build(output, site) == 0
+    assert site.is_dir() and (site / "index.html").is_file()
+    assert _leftovers(tmp_path) == []

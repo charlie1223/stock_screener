@@ -237,3 +237,16 @@ SCREENING_PARAMS.update({
     "watch_max_daily_move": 11.0,            # 還原後單日收盤漲跌超過 11% 視為有沒抓到的事件
     "watch_guard_days": 270,                 # ……檢查最近 270 個交易列（A 與一年新高用到的範圍）
 })
+
+
+# ---- 網頁版（子專案 4）：只讀 data/output_v2/ 的輸出做成靜態網站。定義見 docs/superpowers/specs/2026-12-07-web-design.md 第 9 節 ----
+# 不放進 SCREENING_PARAMS：這些不是選股參數，選股、大盤環境、觀察池都不讀它們
+WEB_PARAMS = {
+    "web_history_days": 60,                  # 保留最近 60 個有資料夾的日期，更早的不產生頁面
+    "web_stock_url": "https://tw.stock.yahoo.com/quote/{stock_id}",   # 個股連結，{stock_id} 換成代號
+    "web_pages_project": "stock-screener",   # Cloudflare Pages 的專案名稱（建立專案時名稱被用掉就改這裡）
+    "web_wrangler_version": "4.20.0",        # 以 npx --yes wrangler@<版本> 執行；第一次上傳前由專案擁有者確認版本
+    "web_npx_path": "npx",                   # npx 的路徑；預設走 PATH，排程環境若找不到再改成完整路徑
+    "web_site_dir": PROJECT_ROOT / "data" / "site",   # 產生的網站（不進版本庫）
+    "web_top_n": 5,                          # 總覽每側列幾檔
+}

@@ -215,7 +215,16 @@ SCREENING_PARAMS.update({
     "watch_holders_rises": 4,                # 大戶：連續 4 次比前一週高
     "watch_holders_max_gap_days": 10,        # 大戶：相鄰兩份相隔超過 10 天是資料不足
     "watch_contrarian_days": 20,             # 逆勢標示：近 20 日累計、比 20 個交易日前
-    # 4.4 B2：賣壓消失
+    # 4.4 回檔狀況（2026-12-06 修訂（二）：B2 改成只描述的欄位）
+    "watch_pullback_high_days": 120,         # 找高點的視窗（含當天）；日K不足這麼多筆時回檔狀況全部留空
+    "watch_pullback_peak_before": 10,        # 高峰量：高點那天往前 10 根……
+    "watch_pullback_peak_after": 3,          # ……到往後 3 根之間的最大日量
+    "watch_pullback_burst_avg_days": 60,     # 高點有爆量：高峰量不低於高點當天 60 日均量的……
+    "watch_pullback_burst_ratio": 2.0,       # ……2.0 倍
+    "watch_pullback_near_high_days": 5,      # 高點距今不到 5 根，視為仍在高點附近
+    "watch_pullback_near_ma_pct": 3.0,       # 低點離 60 日線 ±3% 以內算「貼 60 日線」
+    "watch_pullback_shrink_days": 20,        # 量縮比看最近 20 個交易日（含今天的這 20 天裡，不用今天的量）
+    # 舊的 4.4 B2（賣壓消失）：不再使用（2026-12-06 改成上面的回檔狀況），只保留不刪
     "watch_b2_high_days": 20,                # 近 20 個交易日的最高價（含今天）
     "watch_b2_pullback_min": 3.0,            # 回檔：比高點低 3% 到 20%
     "watch_b2_pullback_max": 20.0,

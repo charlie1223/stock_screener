@@ -1,71 +1,165 @@
-"""B2、今天的還原係數，以及 compute() 整體（入池、新進、剔除、入池日、過期市場、防呆）的測試。參數見 helpers.PARAMS。"""
+"""回檔狀況、今天的還原係數，以及 compute() 整體（入池、新進、剔除、入池日、過期市場、防呆）的測試。參數見 helpers.PARAMS。"""
 import pandas as pd
 import pytest
 
 from screener.watch import pool
 from tests.screener.watch.helpers import PARAMS, compute_inputs
 
-# ---- B2 ----
-# 近 5 列的最高價、近 2 列對 5 列的均量、高點前最多 10 列中前後各 1 根的波段低點
-HISTORY = pd.DataFrame({
-    "high":   [10.5, 10.0, 9.6, 10.5, 12.0, 13.0, 12.4],
-    "low":    [10.0, 9.5, 9.0, 9.8, 11.0, 12.0, 12.2],
-    "close":  [10.2, 9.7, 9.3, 10.2, 11.8, 12.5, 12.3],
-    "volume": [100.0, 100.0, 100.0, 100.0, 120.0, 80.0, 80.0],
-})
-QUOTE = {"high": 12.5, "low": 12.0, "close": 12.3, "volume": 30.0}
+# ---- 回檔狀況（設計文件 4.4，2026-12-06 修訂（二）） ----
+# 小參數：高點看最近 10 列（含今天）；高峰量取高點前 2 根到後 1 根；爆量比高點當天 3 日均量；
+# 距高點不到 2 根算仍在高點附近；量縮比看最近 4 列。60／120／240 日線與 5／10／20 日線是固定的。
+PB = {**PARAMS, "watch_pullback_high_days": 10, "watch_pullback_peak_before": 2, "watch_pullback_peak_after": 1,
+      "watch_pullback_burst_avg_days": 3, "watch_pullback_burst_ratio": 2.0, "watch_pullback_near_high_days": 2,
+      "watch_pullback_near_ma_pct": 3.0, "watch_pullback_shrink_days": 4}
+DATES = pd.bdate_range("2026-10-01", periods=30).strftime("%Y-%m-%d").tolist()   # 第 24 列 11-04、第 27 列 11-09
+SESSION = "2026-11-12"
+# 第 0～20 列平盤 10；第 21～24 列漲到 14（高點 14.2 在第 24 列，量 900）；之後回落，第 27 列最低 11.0
+ROWS = [(10.2, 9.8, 10.0, 100.0)] * 21 + [
+    (11.2, 10.8, 11.0, 100.0), (12.2, 11.8, 12.0, 100.0), (13.2, 12.8, 13.0, 300.0), (14.2, 13.8, 14.0, 900.0),
+    (13.2, 12.8, 13.0, 200.0), (12.2, 11.8, 12.0, 150.0), (11.7, 11.0, 11.5, 50.0), (12.2, 11.8, 12.0, 80.0),
+    (12.7, 12.3, 12.5, 120.0)]
+QUOTE = {"high": 13.0, "low": 12.6, "close": 12.8, "volume": 10.0}
 
 
-def test_b2_passes_after_a_quiet_pullback_above_the_swing_low():
-    out = pool.b2_item(HISTORY, QUOTE, PARAMS)
-    # 近 5 列（第 3～6 列與今天）最高 13.0；回檔 (1 − 12.3 / 13.0) × 100 = 5.3846%，在 3%～20%
-    assert out["pullback_status"] == pool.PASS and out["pullback_pct"] == pytest.approx(5.384615, abs=1e-5)
-    # 近 2 列均量 (80 + 30) / 2 = 55；5 列均量 (100 + 120 + 80 + 80 + 30) / 5 = 82；55 / 82 = 0.6707 ≤ 0.7
-    assert out["volume_status"] == pool.PASS and out["volume_ratio"] == pytest.approx(55 / 82)
-    # 高點在第 5 列；第 0～4 列的低點 10, 9.5, 9.0, 9.8, 11.0 中只有 9.0 是前後各 1 根的最低 → 波段低點 9.0
-    # 高點之後的最低：第 6 列 12.2、今天 12.0 → 12.0 ≥ 9.0
-    assert (out["low_status"], out["swing_low"], out["low_after"]) == (pool.PASS, 9.0, 12.0)
-    assert out["b2"] is True and out["b2_reason"] is None
+def _history(rows=ROWS, dates=None):
+    dates = dates or pd.bdate_range("2026-10-01", periods=len(rows)).strftime("%Y-%m-%d").tolist()
+    frame = pd.DataFrame(rows, columns=["high", "low", "close", "volume"])
+    frame.insert(0, "date", dates)
+    return frame
 
 
-def test_b2_fails_each_condition():
-    broken = pool.b2_item(HISTORY, {**QUOTE, "low": 8.9}, PARAMS)
-    assert (broken["low_status"], broken["low_after"], broken["b2"]) == (pool.FAIL, 8.9, False)   # 8.9 < 9.0
-    loud = pool.b2_item(HISTORY, {**QUOTE, "volume": 100.0}, PARAMS)
-    # (80 + 100) / 2 = 90；(100 + 120 + 80 + 80 + 100) / 5 = 96；90 / 96 = 0.9375 > 0.7
-    assert (loud["volume_status"], loud["volume_ratio"]) == (pool.FAIL, pytest.approx(0.9375))
-    deep = pool.b2_item(HISTORY, {**QUOTE, "close": 10.0, "low": 10.0}, PARAMS)
-    # (1 − 10 / 13) × 100 = 23.08% > 20%
-    assert deep["pullback_status"] == pool.FAIL and deep["pullback_pct"] == pytest.approx(23.076923, abs=1e-5)
+def _with(index, **values):
+    """ROWS 的複本，第 index 列換掉指定欄。"""
+    rows = [list(row) for row in ROWS]
+    for key, value in values.items():
+        rows[index][["high", "low", "close", "volume"].index(key)] = value
+    return _history([tuple(row) for row in rows])
 
 
-def test_b2_high_only_looks_at_the_last_n_rows_including_today():
-    history = HISTORY.copy()
-    history.loc[2, "high"] = 20.0          # 第 2 列在 5 列視窗（第 3～6 列與今天）之外，只差一列
-    out = pool.b2_item(history, QUOTE, PARAMS)
-    # 高點仍是 13.0，回檔 5.3846%；若多看一列，高點變 20，回檔 (1 − 12.3 / 20) × 100 = 38.5% → 不成立
-    assert out["pullback_status"] == pool.PASS and out["pullback_pct"] == pytest.approx(5.384615, abs=1e-5)
+def test_pullback_describes_the_high_the_low_and_the_volume():
+    out = pool.pullback_item(_history(), QUOTE, SESSION, PB)
+    assert set(out) == set(pool.PULLBACK_COLUMNS)
+    # 最近 10 列（第 21～29 列與今天）最高 14.2，在第 24 列（11-04），距今 30 − 24 = 6 列
+    assert (out["high_price"], out["high_date"], out["days_since_high"]) == (14.2, DATES[24], 6)
+    assert out["off_high_pct"] == pytest.approx((1 - 12.8 / 14.2) * 100)                  # 9.86%
+    # 高峰量：第 22～25 列的量 100、300、900、200 → 900；高點當天 3 日均量 (100 + 300 + 900) / 3
+    assert out["peak_volume_ratio"] == pytest.approx(900 / (1300 / 3)) and out["high_burst"] is True   # 2.08 倍
+    assert out["near_high"] is False
+    # 高點之後（第 25 列到今天）的最低 11.0 在第 27 列（11-09），距今 3 列
+    assert (out["low_price"], out["low_date"], out["days_since_low"]) == (11.0, DATES[27], 3)
+    assert out["depth_pct"] == pytest.approx((14.2 - 11.0) / 14.2 * 100)                  # 22.54%
+    assert out["off_low_pct"] == pytest.approx((12.8 / 11.0 - 1) * 100)                   # +16.36%
+    assert out["low_position"] is None                                    # 只有 31 列，算不出 60 日線
+    # 量縮：最近 4 列是第 27～29 列與今天；不含今天 → 50、80、120 的最小 50 ÷ 高峰 900（今天的 10 不算）
+    assert out["shrink_ratio"] == pytest.approx(50 / 900)
+    # 5 日線 (12 + 11.5 + 12 + 12.5 + 12.8) / 5 = 12.16、10 日線 12.38、20 日線 11.19，現價 12.8 都高於
+    assert out["above_short_ma"] == 3 and out["pullback_reason"] is None
 
 
-def test_b2_when_today_is_the_high():
-    out = pool.b2_item(HISTORY, {"high": 13.5, "low": 13.0, "close": 13.4, "volume": 30.0}, PARAMS)
-    # 高點是今天的 13.5：回檔 (1 − 13.4 / 13.5) × 100 = 0.74% → 不成立；高點之後沒有列，低點取現價 13.4
-    assert out["pullback_status"] == pool.FAIL and out["pullback_pct"] == pytest.approx(0.740741, abs=1e-5)
-    assert out["low_after"] == 13.4
+def test_pullback_short_averages_include_today_and_need_to_be_strictly_above():
+    out = pool.pullback_item(_history(), {**QUOTE, "close": 12.0, "low": 11.9}, SESSION, PB)
+    # 5 日線 (12 + 11.5 + 12 + 12.5 + 12) / 5 = 12.0（等於現價，不算高於）、10 日線 12.3、20 日線 11.15 → 1 條
+    assert out["above_short_ma"] == 1
 
 
-def test_b2_without_quote_or_with_short_history_is_no_data():
-    missing = pool.b2_item(HISTORY, None, PARAMS)
-    assert (missing["b2"], missing["b2_reason"], missing["pullback_status"]) == (False, "今天沒有可用的報價", pool.NO_DATA)
-    short = pool.b2_item(HISTORY.tail(3), QUOTE, PARAMS)
-    assert (short["b2_reason"], short["volume_status"]) == ("日K不足 5 筆", pool.NO_DATA)
+def test_pullback_high_ties_take_the_most_recent_day():
+    out = pool.pullback_item(_with(28, high=14.2), QUOTE, SESSION, PB)
+    # 第 24 列與第 28 列都是 14.2 → 取第 28 列（11-10），距今 2 列（不小於 2，不算仍在高點附近）
+    assert (out["high_date"], out["days_since_high"], out["near_high"]) == (DATES[28], 2, False)
+    # 低點只看高點之後：第 29 列 12.3、今天 12.6 → 12.3
+    assert (out["low_price"], out["low_date"], out["days_since_low"]) == (12.3, DATES[29], 1)
 
 
-def test_b2_without_a_swing_low_is_no_data():
-    rising = pd.DataFrame({"high": [1.5, 2.5, 3.5, 4.5, 5.5, 6.5], "low": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-                           "close": [1.2, 2.2, 3.2, 4.2, 5.2, 6.2], "volume": [10.0] * 6})
-    out = pool.b2_item(rising, {"high": 6.4, "low": 6.0, "close": 6.1, "volume": 5.0}, PARAMS)
-    assert (out["low_status"], out["b2_reason"], out["b2"]) == (pool.NO_DATA, "找不到高點之前的波段低點", False)
+def test_pullback_low_ties_take_the_most_recent_day():
+    out = pool.pullback_item(_with(29, low=11.0), QUOTE, SESSION, PB)
+    assert (out["low_price"], out["low_date"], out["days_since_low"]) == (11.0, DATES[29], 1)
+
+
+def test_pullback_near_the_high_leaves_the_low_fields_empty():
+    out = pool.pullback_item(_with(29, high=14.5), QUOTE, SESSION, PB)
+    # 高點在第 29 列，距今 1 列 < 2 → 仍在高點附近；第 5～7 項一律為空
+    assert (out["high_price"], out["days_since_high"], out["near_high"]) == (14.5, 1, True)
+    assert all(out[key] is None for key in ("low_price", "low_date", "days_since_low", "depth_pct", "off_low_pct",
+                                            "low_position", "shrink_ratio"))
+    # 高峰量：第 27～29 列與今天 50、80、120、10 → 120；高點當天 3 日均量 (50 + 80 + 120) / 3 → 1.44 倍，沒有爆量
+    assert out["peak_volume_ratio"] == pytest.approx(120 / (250 / 3)) and out["high_burst"] is False
+    assert out["above_short_ma"] == 3 and out["pullback_reason"] is None
+
+
+def test_pullback_when_today_is_the_high():
+    out = pool.pullback_item(_history(), {"high": 15.0, "low": 12.6, "close": 14.9, "volume": 10.0}, SESSION, PB)
+    assert (out["high_price"], out["high_date"], out["days_since_high"], out["near_high"]) == (15.0, SESSION, 0, True)
+    assert out["off_high_pct"] == pytest.approx((1 - 14.9 / 15.0) * 100)
+    assert out["low_price"] is None and out["shrink_ratio"] is None
+
+
+def test_pullback_burst_needs_the_average_and_the_ratio():
+    calm = pool.pullback_item(_with(24, volume=600.0), QUOTE, SESSION, PB)
+    # 高峰 600；均量 (100 + 300 + 600) / 3 = 333.3 → 1.8 倍 < 2.0
+    assert calm["peak_volume_ratio"] == pytest.approx(1.8) and calm["high_burst"] is False
+    # 高點在第 24 列，往前只有 25 列，算不出 26 日均量 → 兩者都空；其他欄照算
+    short = pool.pullback_item(_history(), QUOTE, SESSION, {**PB, "watch_pullback_burst_avg_days": 26})
+    assert (short["peak_volume_ratio"], short["high_burst"]) == (None, None)
+    assert short["shrink_ratio"] == pytest.approx(50 / 900)
+
+
+def test_pullback_shrink_only_looks_at_the_last_n_days_without_today():
+    out = pool.pullback_item(_history(), QUOTE, SESSION, {**PB, "watch_pullback_shrink_days": 2})
+    # 最近 2 列是第 29 列與今天，不含今天 → 只剩第 29 列的 120
+    assert out["shrink_ratio"] == pytest.approx(120 / 900)
+    # 低點就是今天：可用的日子是零 → 空
+    today_low = pool.pullback_item(_history(), {**QUOTE, "low": 10.5}, SESSION, PB)
+    assert (today_low["low_date"], today_low["days_since_low"], today_low["shrink_ratio"]) == (SESSION, 0, None)
+
+
+def test_pullback_without_quote_or_with_short_history_is_empty_with_a_reason():
+    missing = pool.pullback_item(_history(), None, SESSION, PB)
+    assert missing["pullback_reason"] == "今天沒有可用的報價"
+    assert all(missing[key] is None for key in pool.PULLBACK_COLUMNS if key != "pullback_reason")
+    short = pool.pullback_item(_history().tail(8), QUOTE, SESSION, PB)          # 8 列加今天共 9 列 < 10
+    assert short["pullback_reason"] == "日K不足 10 筆"
+    assert all(short[key] is None for key in pool.PULLBACK_COLUMNS if key != "pullback_reason")
+
+
+@pytest.mark.parametrize("price, averages, expected", [
+    (110.0, (100.0, 90.0, 80.0), "60 日線上方"),            # 高於 60 日線 10%
+    (103.0, (100.0, 90.0, 80.0), "貼 60 日線"),             # +3%（含邊界）
+    (97.0, (100.0, 90.0, 80.0), "貼 60 日線"),              # −3%（含邊界）
+    (90.0, (100.0, 85.0, 70.0), "60～120 日線之間"),
+    (80.0, (100.0, 85.0, 70.0), "120～240 日線之間"),
+    (60.0, (100.0, 85.0, 70.0), "240 日線下方"),
+    (90.0, (100.0, 95.0, 80.0), "120～240 日線之間"),       # 均線不照順序排：低於 120、不低於 240
+    (90.0, (100.0, 70.0, 95.0), "60～120 日線之間"),        # 低於 60、不低於 120（先比 120）
+    (90.0, (None, 85.0, 70.0), None),                      # 任何一條算不出來
+    (90.0, (100.0, 85.0, float("nan")), None),
+])
+def test_low_position_categories(price, averages, expected):
+    assert pool.low_position(price, averages, 3.0) == expected
+
+
+def test_settings_add_the_pullback_params_and_keep_the_old_b2_ones():
+    from config.settings import SCREENING_PARAMS
+    assert {key: SCREENING_PARAMS[key] for key in PB if key.startswith("watch_pullback_")} == {
+        "watch_pullback_high_days": 120, "watch_pullback_peak_before": 10, "watch_pullback_peak_after": 3,
+        "watch_pullback_burst_avg_days": 60, "watch_pullback_burst_ratio": 2.0, "watch_pullback_near_high_days": 5,
+        "watch_pullback_near_ma_pct": 3.0, "watch_pullback_shrink_days": 20}
+    assert (SCREENING_PARAMS["watch_b2_high_days"], SCREENING_PARAMS["watch_b2_swing_lookback"]) == (20, 60)
+
+
+def test_pullback_low_position_uses_the_averages_on_the_low_day():
+    # 第 0～177 列收 8、第 178～237 列收 12、第 238～299 列收 10；高點在第 295 列（10.8），低點在第 297 列（9.6）
+    # 第 297 列的 60 日線 10、120 日線 (60 × 12 + 60 × 10) / 120 = 11、240 日線 (120 × 8 + 60 × 12 + 60 × 10) / 240 = 9.5
+    # 9.6 比 60 日線低 4%（不算貼）、低於 120 日線、不低於 240 日線 → 120～240 日線之間
+    closes = [8.0] * 178 + [12.0] * 60 + [10.0] * 62
+    rows = [(close + 0.2, close - 0.1, close, 100.0) for close in closes]
+    rows[295] = (10.8, 9.9, 10.0, 100.0)
+    rows[297] = (10.2, 9.6, 10.0, 100.0)
+    quote = {"high": 10.3, "low": 9.9, "close": 10.1, "volume": 50.0}
+    out = pool.pullback_item(_history(rows), quote, SESSION, PB)
+    assert (out["days_since_high"], out["low_price"], out["days_since_low"]) == (5, 9.6, 3)
+    assert out["low_position"] == "120～240 日線之間"
+    # 少掉最前面 60 列：低點那天往前只有 238 列，算不出 240 日線 → 空
+    assert pool.pullback_item(_history(rows[60:]), quote, SESSION, PB)["low_position"] is None
 
 
 # ---- 今天的報價與係數 ----
@@ -102,7 +196,7 @@ def test_compute_pool_entry_dates_and_new_stocks():
         ["2026-11-30", 3, True, False]
     assert rows.loc["1101", ["name", "industry", "foreign_status", "margin_status", "b1_passed"]].tolist() == \
         ["台泥", "水泥工業", pool.PASS, pool.NO_DATA, 1]
-    assert rows.loc["1101", "b2_reason"] == "今天沒有可用的報價"
+    assert rows.loc["1101", "pullback_reason"] == "今天沒有可用的報價"
     # 4 日線 (15+16+17+18)/4 = 16.5；乖離 (18 / 16.5 − 1) × 100 = 9.0909%
     assert rows.loc["1101", "ma_gap_pct"] == pytest.approx(9.090909, abs=1e-5)
 
@@ -131,15 +225,19 @@ def test_compute_drops_stale_markets_with_a_note():
     assert "6488" in set(fresh.pool["stock_id"])
 
 
-def test_compute_scales_history_to_todays_price_basis_for_b2():
-    quotes = pd.DataFrame({"stock_id": ["1101"], "price": [8.7], "high": [9.5], "low": [8.6], "volume": [20.0],
+def test_compute_scales_history_to_todays_price_basis_for_the_pullback():
+    quotes = pd.DataFrame({"stock_id": ["1101"], "price": [8.7], "high": [9.0], "low": [8.6], "volume": [20.0],
                            "prev_close": [9.0]})
     row = pool.compute(**compute_inputs(quotes=quotes)).pool.set_index("stock_id").loc["1101"]
-    # 昨收 9.0 ÷ 最後收盤 18 = 0.5 → 歷史最高價 15.5…18.5 變成 7.75…9.25；近 5 列最高是今天的 9.5
-    # 回檔 (1 − 8.7 / 9.5) × 100 = 8.4211%；量 (100 + 20) / 2 = 60，(100 × 4 + 20) / 5 = 84 → 0.7143 > 0.7
-    assert row["pullback_pct"] == pytest.approx(8.421053, abs=1e-5) and row["pullback_status"] == pool.PASS
-    assert row["volume_ratio"] == pytest.approx(60 / 84) and row["volume_status"] == pool.FAIL
-    assert (row["low_after"], row["low_status"]) == (8.7, pool.NO_DATA)    # 高點是今天；之前的低點一路墊高
+    # 昨收 9.0 ÷ 最後收盤 18 = 0.5 → 歷史最高價 15.5…18.5 變成 7.75…9.25；近 5 列最高是參考日 12-02 的 9.25
+    # 離高點 (1 − 8.7 / 9.25) × 100 = 5.9459%（沒換算的話高點是 18.5）；距今 1 列 < 2 → 仍在高點附近
+    assert (row["high_price"], row["high_date"], row["days_since_high"], row["near_high"]) == \
+        (9.25, "2026-12-02", 1, True)
+    assert row["off_high_pct"] == pytest.approx((1 - 8.7 / 9.25) * 100)
+    # 高峰量：11-30、12-01、12-02 與今天 100、100、100、20 → 100；12-02 的 3 日均量 100 → 1 倍
+    assert row["peak_volume_ratio"] == pytest.approx(1.0) and row["high_burst"] is False
+    assert row["above_short_ma"] is None                       # 9 列加今天，算不出 20 日線
+    assert row["pullback_reason"] is None
 
 
 def test_compute_without_reference_day_returns_an_empty_pool():
@@ -158,24 +256,7 @@ def test_compute_marks_stale_chip_data_as_no_data_with_the_latest_date():
                        "大戶資料不足：沒有集保資料）"]
 
 
-# ---- 審查修正：B2 均量用自己的視窗、今天的係數只取當天的事件、逆勢標示經 compute 串接 ----
-def test_b2_volume_average_uses_its_own_window_longer_than_the_high_window():
-    params = {**PARAMS, "watch_b2_volume_avg_days": 7}
-    out = pool.b2_item(HISTORY, QUOTE, params)
-    # 歷史 7 列加今天共 8 列；均量取最後 7 列：(100 + 100 + 100 + 120 + 80 + 80 + 30) / 7 = 610 / 7 = 87.142857
-    # 近 2 列均量 (80 + 30) / 2 = 55；55 / (610 / 7) = 385 / 610 = 0.631148（若被 5 日高點視窗截斷會是 55 / 82 = 0.6707）
-    assert out["volume_ratio"] == pytest.approx(385 / 610) and out["volume_status"] == pool.PASS
-    # 高點視窗仍是 5 列：回檔 5.3846%
-    assert out["pullback_pct"] == pytest.approx(5.384615, abs=1e-5)
-
-
-def test_b2_history_shorter_than_the_volume_average_window_is_no_data():
-    params = {**PARAMS, "watch_b2_volume_avg_days": 7}
-    out = pool.b2_item(HISTORY.tail(5), QUOTE, params)          # 5 列加今天共 6 列 < 7
-    assert (out["b2_reason"], out["volume_status"], out["pullback_status"], out["b2"]) == \
-        ("日K不足 7 筆", pool.NO_DATA, pool.NO_DATA, False)
-
-
+# ---- 審查修正：今天的係數只取當天的事件、逆勢標示經 compute 串接 ----
 def test_today_factors_ignore_events_between_the_reference_day_and_the_session():
     events = pd.DataFrame({"date": ["2026-12-02", "2026-12-03"], "stock_id": ["1101", "2330"], "market": "TWSE",
                            "kind": "exright", "prev_close": [20.0, 100.0], "ref_price": [18.0, 50.0]})
@@ -204,3 +285,18 @@ def test_compute_contrarian_labels_reach_the_pool():
     # 融資：上市融資金額 2e11 − 6e9 → 2e11 − 8e9 減少；兩檔融資餘額 160 → 180 增加 → True
     assert rows.loc["1101", ["foreign_contrarian", "margin_contrarian"]].tolist() == [True, True]
     assert rows.loc["2330", ["foreign_contrarian", "margin_contrarian"]].tolist() == [True, True]
+
+
+def test_pool_order_is_new_then_b1_count_then_code():
+    from tests.screener.watch.helpers import DAYS
+    margin = pd.DataFrame({"date": DAYS, "stock_id": "2330", "market": "TWSE",
+                           "margin_balance": [100.0 + 10 * i for i in range(len(DAYS))]})
+    # 2330 的融資從 11-30 起成立 → 3 天都在池子裡、不是新進，B1 兩項；1101 也不是新進，B1 一項
+    # 1101 有報價（離 5 列高點有一段），但回檔狀況不影響排序
+    quotes = pd.DataFrame({"stock_id": ["1101"], "price": [16.0], "high": [16.4], "low": [15.9], "volume": [10.0],
+                           "prev_close": [18.0]})
+    result = pool.compute(**compute_inputs(margin=margin, quotes=quotes))
+    assert result.pool[["stock_id", "is_new", "b1_passed"]].values.tolist() == [["2330", False, 2], ["1101", False, 1]]
+    assert "b2" not in result.pool.columns and "b2_reason" not in result.pool.columns
+    # 新進優先於代號：沒有融資時 2330 是新進、1101 不是（同 test_compute_pool_entry_dates_and_new_stocks）
+    assert pool.compute(**compute_inputs()).pool["stock_id"].tolist() == ["2330", "1101"]

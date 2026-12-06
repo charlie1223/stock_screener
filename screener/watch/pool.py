@@ -1,11 +1,11 @@
-"""觀察池：A（長期趨勢）與 B1（長期籌碼）同時成立的股票入池，池子裡的股票再看 B2（賣壓消失）。
+"""觀察池：A（長期趨勢）與 B1（長期籌碼）同時成立的股票入池，池子裡的股票附上回檔狀況（只是描述，不影響入池）。
 
 定義見 docs/superpowers/specs/2026-12-05-watch-pool-design.md 第 4 節；門檻是 config/settings.py 中 watch_ 開頭的鍵。
 只做計算：輸入是資料表與參數，不讀資料庫、不讀時鐘、不連網路。`analyze(ctx)` 是唯一讀 MarketContext 的入口。
 - 價格一律用還原價（MarketContext.adjusted_bars()）；成交量、成交金額不還原。
 - 每一項的結果是 PASS／FAIL／NO_DATA 之一；資料不足不算成立，也不算不成立的理由。
 - 「N 日」是該股最近 N 個有日K的交易列（同大盤環境）；B1 與逆勢標示的視窗以交易日曆（日K出現過的日期）計。
-- A 與 B1 只用參考日（含）以前的資料；B2 另外把今天的報價接在後面。
+- A 與 B1 只用參考日（含）以前的資料；回檔狀況另外把今天的報價接在後面。
 - 「當天條件」＝A 成立、B1 成立、成交金額達標、沒有被防呆擋下。入池與出池要連續 watch_enter_days／watch_exit_days 天
   確認（設計文件 4.6），狀態從資料重放得出，不另存。
 """
@@ -20,7 +20,6 @@ import numpy as np
 import pandas as pd
 
 from screener.indicators.adjust import event_factors
-from screener.indicators.swing import swing_lows
 from screener.indicators.volume import trading_elapsed_fraction
 from screener.market.environment import MARKETS, in_universe
 
@@ -31,6 +30,16 @@ SUSPECT_REASON = "價格可能未還原"
 B1_ITEMS = ("foreign", "margin", "holders")
 B1_LABELS = {"foreign": "外資", "margin": "融資", "holders": "大戶"}
 FEATURE_COLUMNS = ["date", "stock_id", "market", "open", "high", "low", "close", "volume", "value"]
+# 回檔狀況（設計文件 4.4）：每檔池中股票的描述欄位；資料不足時除了 pullback_reason 一律為空
+PULLBACK_COLUMNS = [
+    "high_price", "high_date", "days_since_high", "off_high_pct", "peak_volume_ratio", "high_burst", "near_high",
+    "low_price", "low_date", "days_since_low", "depth_pct", "off_low_pct", "low_position", "shrink_ratio",
+    "above_short_ma", "pullback_reason",
+]
+LOW_MA_DAYS = (60, 120, 240)          # low_position 比的三條均線（還原收盤的簡單均線）
+SHORT_MA_DAYS = (5, 10, 20)           # above_short_ma 比的三條均線（含今天的價格）
+ABOVE_60, NEAR_60, BETWEEN_60_120, BETWEEN_120_240, BELOW_240 = (
+    "60 日線上方", "貼 60 日線", "60～120 日線之間", "120～240 日線之間", "240 日線下方")
 
 POOL_COLUMNS = [
     "stock_id", "name", "market", "industry", "close", "ma", "ma_gap_pct", "a_reason", "new_high_recent",
@@ -39,8 +48,7 @@ POOL_COLUMNS = [
     "holders_status", "holders_reason", "holders_pct", "holders_rises",
     "b1_passed", "foreign_contrarian", "margin_contrarian",
     "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days", "today_reasons",
-    "pullback_status", "pullback_pct", "volume_status", "volume_ratio", "low_status", "swing_low", "low_after",
-    "b2_reason", "b2", "price_suspect",
+    *PULLBACK_COLUMNS, "price_suspect",
 ]
 EXCLUDED_COLUMNS = ["stock_id", "name", "market", "industry", "reasons", "price_suspect"]
 CANDIDATE_COLUMNS = ["stock_id", "name", "market", "industry", "pass_days"]
@@ -378,7 +386,7 @@ def contrarian_flags(foreign: pd.DataFrame, margin: pd.DataFrame, market_daily: 
     return out
 
 
-# ---- B2：只看池子裡的股票，今天的報價接在還原日K後面 ----
+# ---- 回檔狀況：只看池子裡的股票，今天的報價接在還原日K後面 ----
 def today_rows(quotes: pd.DataFrame, elapsed_fraction: float) -> pd.DataFrame:
     """今天可用的報價（組法同大盤環境的 price_rows）：有成交且現價、最高、最低都有值；現價夾回 [最低, 最高]；
     成交量（張）除以已交易時間比例估算成整日。以 stock_id 為索引，欄位 high、low、close、volume、prev_close。"""
@@ -412,49 +420,86 @@ def today_factors(events: pd.DataFrame, last_close: pd.Series, today: pd.DataFra
     return pd.Series(factors, dtype=float)
 
 
-def b2_item(history: pd.DataFrame, quote, params: dict) -> dict:
-    """history：該股的還原日K（已換算到今天的基準，由舊到新）；quote：today_rows 的一列，沒有報價時為 None。"""
-    statuses = {"pullback_status": NO_DATA, "volume_status": NO_DATA, "low_status": NO_DATA}
-    out = {**statuses, "pullback_pct": None, "volume_ratio": None, "swing_low": None, "low_after": None,
-           "b2_reason": None, "b2": False}
+def _mean_ending_at(values: np.ndarray, position: int, days: int) -> float | None:
+    """values[position − days + 1 : position + 1] 的平均；不足 days 個時為 None。"""
+    if position + 1 < days:
+        return None
+    return float(values[position + 1 - days: position + 1].mean())
+
+
+def low_position(price: float, averages, near_pct: float) -> str | None:
+    """低點價相對 60／120／240 日線（averages 依序）的位置（設計文件 4.4 第 6 項）。任何一條是空值時為 None。
+    先看是否貼 60 日線（±near_pct% 以內），再看是否高於 60 日線；其餘依序比 120、240 日線（只比數值，不假設排列順序）。"""
+    if any(value is None or pd.isna(value) or value <= 0 for value in averages):
+        return None
+    ma60, ma120, ma240 = (float(value) for value in averages)
+    gap = (price / ma60 - 1) * 100
+    if abs(gap) <= near_pct + EPSILON:
+        return NEAR_60
+    if gap > 0:
+        return ABOVE_60
+    if price >= ma120 - EPSILON:
+        return BETWEEN_60_120
+    if price >= ma240 - EPSILON:
+        return BETWEEN_120_240
+    # 設計文件的保底規則（低於 60、高於 240 卻不落在任何一格時歸 120～240）在這個比較順序下不會發生：
+    # 低於 60 日線而不低於 120 日線的一律先歸 60～120，走到這裡一定低於 240 日線
+    return BELOW_240
+
+
+def pullback_item(history: pd.DataFrame, quote, session_date: str, params: dict) -> dict:
+    """回檔狀況（設計文件 4.4，只是描述）。history：該股的還原日K（已換算到今天的基準，由舊到新，
+    欄位 date、high、low、close、volume）；quote：today_rows 的一列，沒有報價時為 None；session_date 是今天的日期。
+    回傳 PULLBACK_COLUMNS 各欄；資料不足時只有 pullback_reason 有值。"""
+    out = dict.fromkeys(PULLBACK_COLUMNS)
     if quote is None:
-        out["b2_reason"] = "今天沒有可用的報價"
+        out["pullback_reason"] = "今天沒有可用的報價"
         return out
-    today = pd.DataFrame([{"high": quote["high"], "low": quote["low"], "close": quote["close"], "volume": quote["volume"]}])
-    rows = pd.concat([history[["high", "low", "close", "volume"]], today], ignore_index=True)
-    span = params["watch_b2_high_days"]
-    needed = max(span, params["watch_b2_volume_avg_days"], params["watch_b2_volume_days"])
-    if len(rows) < needed:
-        out["b2_reason"] = f"日K不足 {needed} 筆"
+    today = pd.DataFrame([{"date": session_date, "high": quote["high"], "low": quote["low"], "close": quote["close"],
+                           "volume": quote["volume"]}])
+    rows = pd.concat([history[["date", "high", "low", "close", "volume"]], today], ignore_index=True)
+    span = params["watch_pullback_high_days"]
+    if len(rows) < span:
+        out["pullback_reason"] = f"日K不足 {span} 筆"
         return out
-    recent = rows.iloc[-span:]
-    peak = float(recent["high"].max())
-    price = float(quote["close"])
-    pullback = (1 - price / peak) * 100
-    out["pullback_pct"] = pullback
-    out["pullback_status"] = PASS if (params["watch_b2_pullback_min"] - EPSILON <= pullback
-                                      <= params["watch_b2_pullback_max"] + EPSILON) else FAIL
-    average = float(rows["volume"].tail(params["watch_b2_volume_avg_days"]).mean())
-    if average > 0:
-        ratio = float(rows["volume"].tail(params["watch_b2_volume_days"]).mean()) / average
-        out["volume_ratio"] = ratio
-        out["volume_status"] = PASS if ratio <= params["watch_b2_volume_ratio"] + EPSILON else FAIL
-    peak_position = int(np.flatnonzero(rows["high"].to_numpy() >= peak - EPSILON).max())   # 同高取最近一次
-    after = rows["low"].iloc[peak_position + 1:]
-    low_after = float(after.min()) if not after.empty else price
-    out["low_after"] = low_after
-    lookback = rows["low"].iloc[max(0, peak_position - params["watch_b2_swing_lookback"]): peak_position]
-    lows = swing_lows(lookback.to_numpy(), params["watch_b2_swing_window"])
-    if lows:
-        out["swing_low"] = lows[-1][1]
-        out["low_status"] = PASS if low_after >= lows[-1][1] - EPSILON else FAIL
-    reasons = []
-    if out["volume_status"] == NO_DATA:
-        reasons.append("均量為 0")
-    if out["low_status"] == NO_DATA:
-        reasons.append("找不到高點之前的波段低點")
-    out["b2_reason"] = "；".join(reasons) or None
-    out["b2"] = all(out[key] == PASS for key in statuses)
+    dates = rows["date"].to_numpy()
+    highs, lows = rows["high"].to_numpy(dtype=float), rows["low"].to_numpy(dtype=float)
+    closes, volumes = rows["close"].to_numpy(dtype=float), rows["volume"].to_numpy(dtype=float)
+    last, price = len(rows) - 1, float(quote["close"])
+    # 1～2. 視窗內（含今天）的最高價；同價取最近的一天
+    window_start = len(rows) - span
+    peak_price = float(highs[window_start:].max())
+    high_at = int(np.flatnonzero(highs[window_start:] >= peak_price - EPSILON).max()) + window_start
+    out.update(high_price=peak_price, high_date=dates[high_at], days_since_high=last - high_at,
+               off_high_pct=max(0.0, (1 - price / peak_price) * 100))
+    # 3. 高峰量：高點前 peak_before 根到後 peak_after 根的最大日量；比高點當天的 burst_avg_days 日均量
+    peak_volume = float(volumes[max(0, high_at - params["watch_pullback_peak_before"]):
+                                high_at + params["watch_pullback_peak_after"] + 1].max())
+    average = _mean_ending_at(volumes, high_at, params["watch_pullback_burst_avg_days"])
+    if average is not None and average > 0:
+        ratio = peak_volume / average
+        out.update(peak_volume_ratio=ratio, high_burst=bool(ratio >= params["watch_pullback_burst_ratio"] - EPSILON))
+    # 8. 現價高於 5、10、20 日線中的幾條（均線含今天）；任何一條算不出來時為空
+    shorts = [_mean_ending_at(closes, last, days) for days in SHORT_MA_DAYS]
+    if all(value is not None for value in shorts):
+        out["above_short_ma"] = sum(price > value + EPSILON for value in shorts)
+    # 4. 高點在最近 near_high_days 個交易日內：還沒有回檔可描述，第 5～7 項留空
+    out["near_high"] = out["days_since_high"] < params["watch_pullback_near_high_days"]
+    if out["near_high"]:
+        return out
+    # 5. 高點之後（不含高點當天）到今天的最低價；同價取最近的一天
+    after = lows[high_at + 1:]
+    bottom = float(after.min())
+    low_at = int(np.flatnonzero(after <= bottom + EPSILON).max()) + high_at + 1
+    out.update(low_price=bottom, low_date=dates[low_at], days_since_low=last - low_at,
+               depth_pct=(peak_price - bottom) / peak_price * 100, off_low_pct=(price / bottom - 1) * 100)
+    # 6. 低點那一天的 60／120／240 日線
+    averages = [_mean_ending_at(closes, low_at, days) for days in LOW_MA_DAYS]
+    out["low_position"] = low_position(bottom, averages, params["watch_pullback_near_ma_pct"])
+    # 7. 低點那天（含）以後、最近 shrink_days 個交易日（含今天）內、不含今天的最小日量 ÷ 高峰量
+    usable = volumes[max(low_at, len(rows) - params["watch_pullback_shrink_days"]): last]
+    if len(usable) and peak_volume > 0:
+        out["shrink_ratio"] = float(usable.min()) / peak_volume
     return out
 
 
@@ -532,16 +577,15 @@ def _reasons(row, params: dict) -> list[str]:
 
 
 def _missing_bar_row(stock: str, market, info: pd.DataFrame, timing: dict) -> dict:
-    """在池中、但參考日沒有日K的股票（例如暫停交易）：當天條件不成立，價格類數字與逆勢標示留空，
-    B1 三項與 B2 都是資料不足（原因「參考日沒有日K」）。timing 是入池日、入池天數、新進與 fail_days。"""
+    """在池中、但參考日沒有日K的股票（例如暫停交易）：當天條件不成立，價格類數字、逆勢標示與回檔狀況留空，
+    B1 三項是資料不足；B1 與回檔狀況的原因都是「參考日沒有日K」。timing 是入池日、入池天數、新進與 fail_days。"""
     reason = _reasons(None, {})[0]
     row = {column: None for column in POOL_COLUMNS}
     row.update({"stock_id": stock, "name": info["name"].get(stock), "market": market,
                 "industry": info["industry"].get(stock), "b1_passed": 0, **timing,
-                "today_ok": False, "today_reasons": [reason], "b2": False, "b2_reason": reason, "price_suspect": False})
+                "today_ok": False, "today_reasons": [reason], "pullback_reason": reason, "price_suspect": False})
     for item in B1_ITEMS:
         row.update({f"{item}_status": NO_DATA, f"{item}_reason": reason})
-    row.update({"pullback_status": NO_DATA, "volume_status": NO_DATA, "low_status": NO_DATA})
     return row
 
 
@@ -620,8 +664,9 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
         history_rows = bars_by_stock.get_group(stock)
         scale = float(factors.get(stock, 1.0))
         scaled = history_rows[["high", "low", "close"]] * scale
+        scaled.insert(0, "date", history_rows["date"])
         scaled["volume"] = history_rows["volume"]
-        b2 = b2_item(scaled, today.loc[stock] if stock in today.index else None, params)
+        pullback = pullback_item(scaled, today.loc[stock] if stock in today.index else None, session_date, params)
         rows.append({
             "stock_id": stock, "name": info["name"].get(stock), "market": row["market"],
             "industry": info["industry"].get(stock), "close": row["close"], "ma": row["ma"],
@@ -633,11 +678,11 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
             "foreign_contrarian": flags.loc[stock, "foreign_contrarian"],
             "margin_contrarian": flags.loc[stock, "margin_contrarian"],
             **timing, "today_ok": today_ok,
-            "today_reasons": None if today_ok else _reasons(row, params), **b2, "price_suspect": False,
+            "today_reasons": None if today_ok else _reasons(row, params), **pullback, "price_suspect": False,
         })
     pool = pd.DataFrame(rows, columns=POOL_COLUMNS)
     if not pool.empty:
-        pool = pool.sort_values(["b2", "is_new", "b1_passed", "stock_id"], ascending=[False, False, False, True],
+        pool = pool.sort_values(["is_new", "b1_passed", "stock_id"], ascending=[False, False, True],
                                 kind="stable").reset_index(drop=True)
     excluded = []
     exited = {stock for stock in membership.columns if previous.get(stock, False) and stock not in set(in_pool)}

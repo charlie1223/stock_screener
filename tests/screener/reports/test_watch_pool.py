@@ -1,5 +1,5 @@
 """觀察池輸出（終端機、CSV、JSON）與 Discord 摘要的測試。池子用 helpers.compute_inputs 算出來：
-池子 2330（新進）、1101；剔除 1102、1216、2317；沒有報價，所以沒有 B2。"""
+池子 2330（新進）、1101；剔除 1102、1216、2317；沒有報價，所以回檔狀況是資料不足。"""
 import json
 from dataclasses import replace
 from datetime import datetime
@@ -22,27 +22,28 @@ def test_render_lines_summary_and_order():
     lines = watch_pool.render_lines(_result())
     assert lines[0] == "  參考日 2026-12-02｜今天 2026-12-03（整日）"
     assert lines[1] == "  ⚠️  上櫃日K過期，這個市場的股票不計入"
-    assert lines[2] == "  池子 2 檔｜新進 1 檔｜剔除 3 檔｜今日 B2 0 檔"
+    assert lines[2] == "  池子 2 檔｜新進 1 檔｜剔除 3 檔"
     assert lines[3] == "  新進：2330"
     assert lines[4] == "  剔除 1102：3 日平均成交金額 1,000 萬元，低於 2,000 萬元"
     text = "\n".join(lines)
     assert text.index("  2330 台積電｜") < text.index("  1101 台泥｜")             # 新進排前面
     assert "入池 2026-11-30（3+ 天）" in text                                     # 1101 到達 3 天上限
     assert "B1：外資成立；融資資料不足（沒有融資資料）；大戶資料不足（沒有集保資料）" in text
-    assert "B2 資料不足（今天沒有可用的報價）" in text
+    assert "    回檔：資料不足（今天沒有可用的報價）" in text and "B2" not in text
 
 
 def test_render_lines_for_an_empty_pool():
     lines = watch_pool.render_lines(_result(reference_day=None))
-    assert "  池子 0 檔｜新進 0 檔｜剔除 0 檔｜今日 B2 0 檔" in lines and lines[-1] == "  今天池子是空的"
+    assert "  池子 0 檔｜新進 0 檔｜剔除 0 檔" in lines and lines[-1] == "  今天池子是空的"
 
 
 def test_write_watch_pool_json_and_csv(tmp_path):
     json_path, csv_path = watch_pool.write_watch_pool(_result(), PARAMS_VALUE, tmp_path / "20261203")
     document = json.loads(json_path.read_text(encoding="utf-8"))
-    assert document["schema_version"] == 2
+    assert document["schema_version"] == 3
     assert (document["session_date"], document["reference_day"], document["intraday"]) == ("2026-12-03", "2026-12-02", False)
-    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 0, "candidates": 0}
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "candidates": 0}
+    assert all("b2" not in row and "b2_reason" not in row for row in document["pool"])
     assert document["params"]["watch_min_avg_value"] == 2e7 and document["params"]["holders_max_age_days"] == 21
     assert [row["stock_id"] for row in document["pool"]] == ["2330", "1101"]
     assert document["pool"][1]["margin_change_pct"] is None                    # NaN 寫成 null
@@ -67,7 +68,7 @@ def test_watch_payload_summary_and_warning():
     embed = payload["embeds"][0]
     assert embed["title"] == "👀 觀察池" and embed["color"] == discord.COLOR_EMPTY
     assert embed["description"].split("\n") == [
-        "⚠️ 資料警示：缺 margin", "參考日 2026-12-02｜池子 2 檔", "今日 B2 0 檔", "新進 1 檔：2330",
+        "⚠️ 資料警示：缺 margin", "參考日 2026-12-02｜池子 2 檔", "新進 1 檔：2330",
         "剔除 3 檔：1102、1216、2317", "⚠️ 上櫃日K過期，這個市場的股票不計入"]
 
 
@@ -91,13 +92,41 @@ def _stock_block(lines, stock_id):
     return next(line for line in lines if line.startswith(f"  {stock_id} "))
 
 
-def test_render_lines_gives_the_b2_reason_when_only_some_items_lack_data():
-    result = _with_pool(_result(), pullback_status=["pass", "pass"], volume_status=["no_data", "pass"],
-                        low_status=["no_data", "pass"],
-                        b2_reason=["均量為 0；找不到高點之前的波段低點", None])
-    lines = watch_pool.render_lines(result)
-    assert "    回檔成立、量縮資料不足、不破前低資料不足（均量為 0；找不到高點之前的波段低點）" in _stock_block(lines, "2330")
-    assert "    回檔成立、量縮成立、不破前低成立" in _stock_block(lines, "1101")
+def _described(**overrides):
+    """2330 是一般的回檔、1101 仍在高點附近（設計文件第 7 節的兩個例子）；overrides 換掉其中幾欄（兩檔一起給）。"""
+    columns = {
+        "high_price": [100.0, 50.0], "high_date": ["2026-11-03", "2026-12-02"], "days_since_high": [14, 1],
+        "off_high_pct": [18.24, 1.3], "peak_volume_ratio": [3.42, 1.1], "high_burst": [True, False],
+        "near_high": [False, True], "low_price": [77.0, None], "low_date": ["2026-11-21", None],
+        "days_since_low": [9, None], "depth_pct": [23.0, None], "off_low_pct": [6.06, None],
+        "low_position": ["120～240 日線之間", None], "shrink_ratio": [0.08, None], "above_short_ma": [2, 3],
+        "pullback_reason": [None, None]}
+    return _with_pool(_result(), **{**columns, **overrides})
+
+
+def test_render_lines_describe_the_pullback_in_one_line():
+    lines = watch_pool.render_lines(_described())
+    assert ("    回檔：離高點 18.2%（高點 11/03，有爆量 3.4 倍）｜低點 11/21 在 120～240 日線之間，已過 9 天，"
+            "離低點 +6.1%｜量縮到高峰的 8%｜站上 5、10、20 日線中的 2 條｜新進") in _stock_block(lines, "2330")
+    assert "    回檔：仍在高點附近（高點 12/02，離高點 1.3%）｜站上 5、10、20 日線中的 3 條" in _stock_block(lines, "1101")
+    text = "\n".join(lines)
+    assert not any(word in text + watch_pool.TITLE for word in ("買點", "訊號", "建議", "B2"))
+
+
+def test_render_lines_pullback_parts_without_data():
+    lines = watch_pool.render_lines(_described(
+        high_burst=[False, None], peak_volume_ratio=[1.26, None], near_high=[False, False],
+        low_date=["2026-11-21", "2026-11-21"], days_since_low=[9, 0], off_low_pct=[6.06, 0.0],
+        low_position=["貼 60 日線", None], shrink_ratio=[None, 0.5], above_short_ma=[None, 0]))
+    assert ("    回檔：離高點 18.2%（高點 11/03，沒有爆量 1.3 倍）｜低點 11/21 貼 60 日線，已過 9 天，離低點 +6.1%｜"
+            "量縮資料不足｜5、10、20 日線資料不足｜") in _stock_block(lines, "2330")
+    assert ("    回檔：離高點 1.3%（高點 12/02，爆量資料不足）｜低點 11/21 均線資料不足，已過 0 天，離低點 +0.0%｜"
+            "量縮到高峰的 50%｜站上 5、10、20 日線中的 0 條") in _stock_block(lines, "1101")
+
+
+def test_title_and_schema_version():
+    assert watch_pool.TITLE == "觀察池（A＋B1 入池，附回檔狀況，不影響選股）"
+    assert watch_pool.SCHEMA_VERSION == 3
 
 
 def test_render_lines_marks_labels_without_data():
@@ -176,18 +205,17 @@ def test_no_data_items_leave_numbers_empty_and_integer_columns_stay_integers(tmp
     assert "nan" not in discord.build_watch_payload(result)["embeds"][0]["description"]
 
 
-# ---- B2 成立的非空池子一路走完 JSON、CSV、終端機、Discord ----
-def _b2_result():
-    """1101 的收盤改成 10, 11, 12, 13, 12.8, 13.5, 14.5, 15.5, 16.5（單日漲跌都不超過 11%，第 4 列留下一個波段低點），
+# ---- 有報價的非空池子一路走完 JSON、CSV、終端機、Discord ----
+def _quoted_result():
+    """1101 的收盤改成 10, 11, 12, 13, 12.8, 13.5, 14.5, 15.5, 16.5（單日漲跌都不超過 11%），
     其餘輸入同 compute_inputs；只有 1101 有報價：現價 16.0、最高 16.4、最低 15.9、量 10、昨收 16.5（等於最後收盤，不換算）。
     - A：4 日線 (13.5 + 14.5 + 15.5 + 16.5) / 4 = 15，收盤 16.5 高於它；2 日前的 4 日線 (13 + 12.8 + 13.5 + 14.5) / 4
       = 13.45 → 已上揚；乖離 (16.5 / 15 − 1) × 100 = +10.0%。最近 3 天都成立，外資同原本 → 入池 11-30、3 天（上限）。
-    - B2（5 列高點、2 列對 5 列均量、前後各 1 根的波段低點、往回 10 列）：
-      近 5 列最高價 14.0、15.0、16.0、17.0 與今天 16.4 → 17.0（參考日那列）；回檔 (1 − 16 / 17) × 100 = 5.88%，在 3%～20%；
-      量 (100 + 10) / 2 = 55，(100 × 4 + 10) / 5 = 82 → 0.6707 ≤ 0.7；
-      高點之前的低點 9.5、10.5、11.5、12.5、12.3、13.0、14.0、15.0 中，12.3 比前後都低 → 波段低點 12.3；
-      高點之後的最低是今天的 15.9 ≥ 12.3 → 三項成立，B2 成立。
-    - 2330 沒有報價 → B2 資料不足。排序 B2 優先：1101、2330。"""
+    - 回檔狀況（5 列高點、高點前 2 根到後 1 根的高峰量、3 日均量、距高點不到 2 根算仍在高點附近）：
+      近 5 列最高價 14.0、15.0、16.0、17.0 與今天 16.4 → 17.0（參考日 12-02），距今 1 列 → 仍在高點附近；
+      離高點 (1 − 16 / 17) × 100 = 5.88%；高峰量 11-30～今天 100、100、100、10 → 100，12-02 的 3 日均量 100 → 1 倍，沒有爆量；
+      只有 9 列加今天，算不出 20 日線。
+    - 2330 沒有報價 → 資料不足。排序新進優先：2330、1101。"""
     inputs = compute_inputs()
     bars = inputs["bars"]
     closes = [10, 11, 12, 13, 12.8, 13.5, 14.5, 15.5, 16.5]
@@ -198,33 +226,44 @@ def _b2_result():
     return pool.compute(**{**inputs, "bars": bars, "quotes": quotes})
 
 
-def test_a_pool_with_b2_goes_through_every_output(tmp_path):
-    result = _b2_result()
-    assert result.pool["stock_id"].tolist() == ["1101", "2330"]
-    row = result.pool.iloc[0]
-    assert (row["b2"], row["pullback_pct"], row["volume_ratio"], row["swing_low"], row["low_after"]) == \
-        (True, pytest.approx(100 / 17), pytest.approx(55 / 82), 12.3, 15.9)
+def test_a_pool_with_a_pullback_description_goes_through_every_output(tmp_path):
+    result = _quoted_result()
+    assert result.pool["stock_id"].tolist() == ["2330", "1101"]
+    row = result.pool.set_index("stock_id").loc["1101"]
+    assert (row["high_price"], row["high_date"], row["days_since_high"], row["near_high"], row["off_high_pct"]) == \
+        (17.0, "2026-12-02", 1, True, pytest.approx(100 / 17))
+    assert (row["peak_volume_ratio"], row["high_burst"], row["low_price"], row["above_short_ma"]) == \
+        (pytest.approx(1.0), False, None, None)
 
     json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
     document = json.loads(json_path.read_text(encoding="utf-8"))
     # 剔除仍是 1102（成交金額）、1216（防呆）、2317（A 不成立），與原本的 fixture 相同
-    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "b2": 1, "candidates": 0}
-    assert [(item["stock_id"], item["b2"]) for item in document["pool"]] == [("1101", True), ("2330", False)]
-    table = pd.read_csv(csv_path, dtype={"stock_id": str})
-    assert table.loc[table["stock_id"] == "1101", ["status", "b2"]].values.tolist() == [["池中", True]]
+    assert document["schema_version"] == 3
+    assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "candidates": 0}
+    item = {entry["stock_id"]: entry for entry in document["pool"]}["1101"]
+    assert set(pool.PULLBACK_COLUMNS) <= set(item) and "b2" not in item
+    assert (item["high_date"], item["days_since_high"], item["near_high"], item["high_burst"], item["low_date"]) == \
+        ("2026-12-02", 1, True, False, None)
+    assert isinstance(item["days_since_high"], int)
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    assert table.columns.tolist() == [column for column in watch_pool.CSV_COLUMNS if column != "stock_id"]
+    assert table.loc["1101", ["status", "high_date", "days_since_high", "near_high", "low_date"]].tolist() == \
+        ["池中", "2026-12-02", "1", "True", ""]
+    assert table.loc["2330", "pullback_reason"] == "今天沒有可用的報價"
 
     lines = console.render_watch(result, SyncReport()).split("\n")
     assert lines[:4] == ["=" * console.WIDTH, f"  {watch_pool.TITLE}", "=" * console.WIDTH, "  資料同步完成，沒有缺漏與錯誤"]
-    assert "  池子 2 檔｜新進 1 檔｜剔除 3 檔｜今日 B2 1 檔" in lines and "  今日 B2：1101" in lines
+    assert "  池子 2 檔｜新進 1 檔｜剔除 3 檔" in lines
     block = lines.index("  1101 台泥｜收 16.50｜乖離 +10.0%｜A 已上揚｜入池 2026-11-30（3+ 天）")
     assert lines[block + 1] == "    B1：外資成立；融資資料不足（沒有融資資料）；大戶資料不足（沒有集保資料）"
     # 參考日最高 17.0 不低於前 4 列最高 16.0 → 近期創一年新高；沒有大盤外資與融資資料 → 兩個逆勢標示資料不足
-    assert lines[block + 2] == "    B2｜近期創一年新高、外資逆勢資料不足、融資逆勢資料不足"
-    assert block < lines.index(next(line for line in lines if line.startswith("  2330 ")))
+    assert lines[block + 2] == ("    回檔：仍在高點附近（高點 12/02，離高點 5.9%）｜5、10、20 日線資料不足｜"
+                                "近期創一年新高、外資逆勢資料不足、融資逆勢資料不足")
+    assert block > lines.index(next(line for line in lines if line.startswith("  2330 ")))
+    assert not any(word in "\n".join(lines) for word in ("買點", "訊號", "建議", "B2"))
 
     embed = discord.build_watch_payload(result)["embeds"][0]
-    assert embed["color"] == discord.COLOR_MATCH
-    assert "今日 B2 1 檔：1101" in embed["description"].split("\n")
+    assert embed["color"] == discord.COLOR_EMPTY and "B2" not in embed["description"]
 
 
 def test_render_watch_without_a_result_still_shows_the_title_and_sync_status():

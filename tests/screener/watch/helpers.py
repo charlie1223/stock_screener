@@ -1,7 +1,7 @@
 """觀察池測試共用的小參數與資料產生函式。數字都小到可以手算。"""
 import pandas as pd
 
-# 小參數：4 日線、2 日前比較、接下來 2 天的扣抵；B1 視窗 6 日、每 2 日取一個值；B2 看 5 日高點
+# 小參數：4 日線、2 日前比較、接下來 2 天的扣抵；B1 視窗 6 日、每 2 日取一個值；回檔狀況看 5 日高點
 PARAMS = {
     "watch_avg_value_days": 3, "watch_min_avg_value": 1000.0, "watch_history_days": 3,
     "watch_ma_days": 4, "watch_ma_rise_days": 2, "watch_turn_days": 2, "watch_min_bars": 6,
@@ -11,9 +11,9 @@ PARAMS = {
     "watch_margin_min_base": 100.0, "watch_margin_min_rise_pct": 30.0, "watch_margin_near_high": 0.95,
     "watch_holders_levels": [12, 13, 14, 15], "watch_holders_weeks": 3, "watch_holders_rises": 2,
     "watch_holders_max_gap_days": 10, "holders_max_age_days": 21, "watch_contrarian_days": 2,
-    "watch_b2_high_days": 5, "watch_b2_pullback_min": 3.0, "watch_b2_pullback_max": 20.0,
-    "watch_b2_volume_days": 2, "watch_b2_volume_avg_days": 5, "watch_b2_volume_ratio": 0.7,
-    "watch_b2_swing_window": 1, "watch_b2_swing_lookback": 10,
+    "watch_pullback_high_days": 5, "watch_pullback_peak_before": 2, "watch_pullback_peak_after": 1,
+    "watch_pullback_burst_avg_days": 3, "watch_pullback_burst_ratio": 2.0, "watch_pullback_near_high_days": 2,
+    "watch_pullback_near_ma_pct": 3.0, "watch_pullback_shrink_days": 4,
     "watch_max_daily_move": 11.0, "watch_guard_days": 8,
     # 連續確認：既有測試鎖定「當天成立就進、不成立就出」的行為，所以兩個天數都是 1
     "watch_enter_days": 1, "watch_exit_days": 1, "watch_confirm_warmup_days": 3,

@@ -24,7 +24,7 @@ def _block(lines, stock_id):
 
 def test_terminal_marks_failing_days_and_lists_candidates():
     lines = watch_pool.render_lines(_result())
-    assert "  池子 3 檔｜新進 0 檔｜剔除 1 檔｜今日 B2 0 檔" in lines
+    assert "  池子 3 檔｜新進 0 檔｜剔除 1 檔" in lines
     assert "  候選 1 檔（當天成立、還沒入池）：2330（連續 1 天成立）" in lines
     assert "    今天不成立（第 1 天）：A 不成立（收盤未高於 4 日線）" in _block(lines, "2317")
     assert len(_block(lines, "2317")) == 4
@@ -78,8 +78,8 @@ def test_json_has_failing_days_and_candidates(tmp_path):
     assert pool_rows["2317"]["today_reasons"] == ["A 不成立（收盤未高於 4 日線）"]
     assert (pool_rows["1101"]["today_ok"], pool_rows["1101"]["fail_days"], pool_rows["1101"]["today_reasons"]) == \
         (True, 0, None)
-    assert document["schema_version"] == 2
-    assert document["counts"] == {"pool": 3, "new": 0, "excluded": 1, "b2": 0, "candidates": 1}
+    assert document["schema_version"] == 3
+    assert document["counts"] == {"pool": 3, "new": 0, "excluded": 1, "candidates": 1}
     assert document["candidates"] == [
         {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1}]
     assert (document["params"]["watch_enter_days"], document["params"]["watch_exit_days"],
@@ -104,6 +104,8 @@ def test_outputs_with_a_pool_stock_missing_the_reference_bar(tmp_path, monkeypat
     assert "nan" not in "\n".join(lines)
     json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS, tmp_path)
     row = next(item for item in json.loads(json_path.read_text(encoding="utf-8"))["pool"] if item["stock_id"] == "1101")
-    assert (row["today_ok"], row["fail_days"], row["close"], row["b2"]) == (False, 1, None, False)
+    assert (row["today_ok"], row["fail_days"], row["close"], row["near_high"], row["pullback_reason"]) == \
+        (False, 1, None, None, "參考日沒有日K")
+    assert block[2].startswith("    回檔：資料不足（參考日沒有日K）｜")
     table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
     assert table.loc["1101", ["status", "today_reasons", "close"]].tolist() == ["池中", "參考日沒有日K", ""]

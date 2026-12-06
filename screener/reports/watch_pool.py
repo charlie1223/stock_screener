@@ -10,17 +10,17 @@ from pathlib import Path
 import pandas as pd
 
 from screener.reports.run_record import to_jsonable
-from screener.watch.pool import B1_LABELS, NO_DATA, PASS, POOL_COLUMNS, WatchResult
+from screener.watch.pool import B1_LABELS, NO_DATA, NEAR_60, PASS, POOL_COLUMNS, SHORT_MA_DAYS, WatchResult
 
-SCHEMA_VERSION = 2                 # 2026-12-06：加入連續確認（池中三欄、candidates、counts.candidates）
+SCHEMA_VERSION = 3                 # 2：連續確認（池中三欄、candidates、counts.candidates）；3：B2 改成回檔狀況欄位、counts 拿掉 b2
 WATCH_JSON = "watch_pool.json"
 WATCH_CSV = "watch_pool.csv"
-TITLE = "觀察池（A＋B1 入池，B2 標示，不影響選股）"
+TITLE = "觀察池（A＋B1 入池，附回檔狀況，不影響選股）"
 STATUS_TEXT = {PASS: "成立", "fail": "不成立", NO_DATA: "資料不足"}
 CSV_COLUMNS = ["status", *POOL_COLUMNS, "pass_days", "reasons"]
 # 整數欄：有缺值（資料不足、剔除列）時 pandas 會變成浮點，輸出前轉回可為空的整數，CSV 不寫成 3.0、JSON 不寫成 3.0
 INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks", "holders_rises", "fail_days",
-                   "pass_days"]
+                   "pass_days", "days_since_high", "days_since_low", "above_short_ma"]
 IN_POOL, EXITED, CANDIDATE = "池中", "剔除", "候選"
 
 
@@ -34,16 +34,33 @@ def _item_text(row, item: str) -> str:
     return text if status == PASS or _missing(row[f"{item}_reason"]) else f"{text}（{row[f'{item}_reason']}）"
 
 
-def _b2_text(row) -> str:
-    if bool(row["b2"]):
-        return "B2"
-    if not _missing(row["b2_reason"]) and row["pullback_status"] == NO_DATA:
-        return f"B2 資料不足（{row['b2_reason']}）"
-    keys = (("pullback_status", "回檔"), ("volume_status", "量縮"), ("low_status", "不破前低"))
-    text = "、".join(f"{label}{STATUS_TEXT[row[key]]}" for key, label in keys)
-    if not _missing(row["b2_reason"]) and any(row[key] == NO_DATA for key, _ in keys):
-        return f"{text}（{row['b2_reason']}）"   # 設計文件第 9 節：資料不足要寫出原因
-    return text
+def _month_day(day: str) -> str:
+    return f"{day[5:7]}/{day[8:10]}"
+
+
+def _pullback_text(row) -> str:
+    """回檔狀況的一行描述（設計文件第 7 節）。資料不足時寫出原因；仍在高點附近時只寫高點與短均線。"""
+    if not _missing(row["pullback_reason"]) or _missing(row["high_date"]):
+        return f"回檔：資料不足（{'-' if _missing(row['pullback_reason']) else row['pullback_reason']}）"
+    high = f"高點 {_month_day(row['high_date'])}"
+    if _missing(row["above_short_ma"]):
+        short = f"{'、'.join(str(days) for days in SHORT_MA_DAYS)} 日線資料不足"
+    else:
+        short = f"站上 {'、'.join(str(days) for days in SHORT_MA_DAYS)} 日線中的 {int(row['above_short_ma'])} 條"
+    if row["near_high"] is True or row["near_high"] == 1:
+        return f"回檔：仍在高點附近（{high}，離高點 {row['off_high_pct']:.1f}%）｜{short}"
+    if _missing(row["high_burst"]):
+        burst = "爆量資料不足"
+    else:
+        burst = f"{'有' if bool(row['high_burst']) else '沒有'}爆量 {row['peak_volume_ratio']:.1f} 倍"
+    parts = [f"離高點 {row['off_high_pct']:.1f}%（{high}，{burst}）"]
+    position = row["low_position"]
+    where = "均線資料不足" if _missing(position) else position if position == NEAR_60 else f"在 {position}"
+    parts.append(f"低點 {_month_day(row['low_date'])} {where}，已過 {int(row['days_since_low'])} 天，"
+                 f"離低點 {row['off_low_pct']:+.1f}%")
+    parts.append("量縮資料不足" if _missing(row["shrink_ratio"]) else f"量縮到高峰的 {row['shrink_ratio'] * 100:.0f}%")
+    parts.append(short)
+    return f"回檔：{'｜'.join(parts)}"
 
 
 def _flag_text(flag: str, on) -> str | None:
@@ -67,7 +84,7 @@ def _stock_line(row) -> str:
     head = f"  {row['stock_id']}{name}｜收 {close}｜乖離 {gap}｜A {reason}｜入池 {row['entry_date']}（{days}）"
     items = "；".join(_item_text(row, item) for item in B1_LABELS)
     tail = f"｜{'、'.join(flags)}" if flags else ""
-    text = f"{head}\n    B1：{items}\n    {_b2_text(row)}{tail}"
+    text = f"{head}\n    B1：{items}\n    {_pullback_text(row)}{tail}"
     if not _missing(row.get("today_ok")) and not bool(row["today_ok"]):
         # 在池中但參考日當天條件不成立（還沒連續 watch_exit_days 天，所以沒有出池）
         text += f"\n    今天不成立（第 {int(row['fail_days'])} 天）：{'；'.join(row['today_reasons'] or [])}"
@@ -75,17 +92,14 @@ def _stock_line(row) -> str:
 
 
 def render_lines(result: WatchResult) -> list[str]:
-    """終端機區塊：池子檔數、新進、剔除、B2、候選，再逐檔列出池子（compute 已排好順序：B2、新進、籌碼項數）。
-    參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
+    """終端機區塊：池子檔數、新進、剔除、候選，再逐檔列出池子（compute 已排好順序：新進、籌碼項數、代號），
+    每檔三行：收盤與入池、B1、回檔狀況。參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
     pool, excluded = result.pool, result.excluded
     timing = "盤中" if result.intraday else "整日"
     lines = [f"  參考日 {result.reference_day or '無'}｜今天 {result.session_date}（{timing}）"]
     lines += [f"  ⚠️  {note}" for note in result.notes]
     new = pool.loc[pool["is_new"].astype(bool), "stock_id"].tolist() if not pool.empty else []
-    b2 = pool.loc[pool["b2"].astype(bool), "stock_id"].tolist() if not pool.empty else []
-    lines.append(f"  池子 {len(pool)} 檔｜新進 {len(new)} 檔｜剔除 {len(excluded)} 檔｜今日 B2 {len(b2)} 檔")
-    if b2:
-        lines.append(f"  今日 B2：{'、'.join(b2)}")
+    lines.append(f"  池子 {len(pool)} 檔｜新進 {len(new)} 檔｜剔除 {len(excluded)} 檔")
     if new:
         lines.append(f"  新進：{'、'.join(new)}")
     for _, row in excluded.iterrows():
@@ -114,9 +128,7 @@ def to_document(result: WatchResult, params: dict) -> dict:
         "params": {key: value for key, value in params.items()
                    if key.startswith("watch_") or key == "holders_max_age_days"},
         "counts": {"pool": len(result.pool), "new": int(result.pool["is_new"].astype(bool).sum()) if len(result.pool) else 0,
-                   "excluded": len(result.excluded),
-                   "b2": int(result.pool["b2"].astype(bool).sum()) if len(result.pool) else 0,
-                   "candidates": len(result.candidates)},
+                   "excluded": len(result.excluded), "candidates": len(result.candidates)},
         "pool": _with_integers(result.pool).astype(object).where(result.pool.notna(), None).to_dict("records"),
         "excluded": result.excluded.astype(object).where(result.excluded.notna(), None).to_dict("records"),
         "history": result.history.to_dict("records"),

@@ -175,7 +175,8 @@ def test_missing_reference_bar_stays_in_the_pool_until_n_failing_days(monkeypatc
     assert row[["today_ok", "fail_days", "is_new", "market", "name"]].tolist() == [False, 1, False, "TWSE", "台泥"]
     assert row["today_reasons"] == ["參考日沒有日K"]
     assert all(pd.isna(row[column]) for column in ("close", "ma", "ma_gap_pct"))
-    assert (row["b2"], row["pullback_status"], row["b2_reason"]) == (False, pool.NO_DATA, "參考日沒有日K")
+    assert row["pullback_reason"] == "參考日沒有日K"
+    assert all(pd.isna(row[column]) for column in pool.PULLBACK_COLUMNS if column != "pullback_reason")
     assert "1101" in _history(result)["2026-12-02"] and "1101" not in set(result.excluded["stock_id"])
 
 

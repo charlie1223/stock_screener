@@ -420,7 +420,7 @@ def _parser() -> argparse.ArgumentParser:
     market_parser = commands.add_parser("market", help=market_help, description=f"{market_help}。{market_exit_codes}")
     market_parser.add_argument("--allow-stale-quotes", action="store_true", help="報價日期不是今天時，以報價日期作為交易日繼續")
     market_parser.add_argument("--skip-sync", action="store_true", help="不補歷史資料，直接用本機資料庫")
-    watch_help = "只算觀察池（A＋B1 入池、B2 標示），不跑選股"
+    watch_help = "只算觀察池（A＋B1 入池、附回檔狀況），不跑選股"
     watch_exit_codes = ("結束碼：0 完成；1 計算或寫檔失敗；2／3／4 與 run 相同的中止"
                         "（2 沒有公司清單；3 尚未開盤或報價不是今天；4 報價抓取失敗或來源異常）；5 同步有缺漏")
     watch_parser = commands.add_parser("watch", help=watch_help, description=f"{watch_help}。{watch_exit_codes}")

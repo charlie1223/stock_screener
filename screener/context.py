@@ -218,7 +218,7 @@ class MarketContext:
     # ---- 觀察池用（子專案 3）：整張表的讀取入口，不做過期過濾（過期由 screener/watch/pool.py 自己判斷） ----
     def price_events(self) -> pd.DataFrame:
         """session 當天（含）以前的價格事件（除權息、減資）。含當天：盤中當天就是除權息日時，
-        觀察池的 B2 要把歷史換算到今天的價格基準。"""
+        觀察池的回檔狀況要把歷史換算到今天的價格基準。"""
         return self.store.read("price_events", end=self.session_date)
 
     def adjusted_bars(self) -> pd.DataFrame:

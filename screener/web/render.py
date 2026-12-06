@@ -30,7 +30,7 @@ PAGES = (("index", "總覽"), ("left", "左側"), ("right", "右側"), ("watch",
 SIDE_LABELS = {"left": "左側", "right": "右側"}
 DAY_ROOT = "../../"          # 從 d/<YYYYMMDD>/ 回到站台根目錄
 SUMMARY_KEYS = (("breadth_20", "站上 20 日線"), ("advance", "上漲率"), ("new_high", "一年新高"), ("new_low", "一年新低"))
-SUMMARY_EXTRAS = (("foreign_20", "外資近 20 日累計"), ("margin", "上市融資 5 日增減幅"))
+SUMMARY_EXTRAS = (("foreign_20", "外資近 20 日累計"), ("margin", "上市融資增減幅"))
 
 
 @dataclass(frozen=True)
@@ -160,17 +160,24 @@ def _summary_cell(item: dict, label: str) -> dict:
     return {"label": label, "value": _short_value(item), "position": _percentile(item)}
 
 
+def _extra_label(item: dict, label: str) -> str:
+    """融資的 N 日增減幅：天數取自該項目的 detail，沒有天數就不寫數字。"""
+    days = to_number((item.get("detail") or {}).get("days")) if item["key"] == "margin" else None
+    return label if days is None else label.replace("增減幅", f" {number(days)} 日增減幅")
+
+
 def market_summary(env: dict) -> dict:
-    """總覽的大盤摘要：上市、上櫃各一行（站上 20 日線、上漲率、新高、新低）；外資 20 日累計與上市融資 5 日增減幅。"""
+    """總覽的大盤摘要：上市、上櫃各一行（站上 20 日線、上漲率、新高、新低）；外資 20 日累計與上市融資 N 日增減幅（N 取自融資項目的 detail）。"""
     if env["status"] != "ok" or env["failed"]:
-        return {"rows": [], "extras": []}
+        return {"rows": [], "extras": [], "empty": False}
     items = _items(env)
     rows = [{"label": MARKET_LABELS[market],
              "cells": [_summary_cell(items[(market, key)], label) for key, label in SUMMARY_KEYS
                        if (market, key) in items]}
             for market in ("TWSE", "TPEX")]
-    extras = [_summary_cell(items[("TWSE", key)], label) for key, label in SUMMARY_EXTRAS if ("TWSE", key) in items]
-    return {"rows": rows, "extras": extras}
+    extras = [_summary_cell(items[("TWSE", key)], _extra_label(items[("TWSE", key)], label))
+              for key, label in SUMMARY_EXTRAS if ("TWSE", key) in items]
+    return {"rows": rows, "extras": extras, "empty": not any(row["cells"] for row in rows) and not extras}
 
 
 def side_card(day: dict, mode: str, top_n: int) -> dict:

@@ -7,6 +7,8 @@
 {{ m.unavailable(market, "大盤環境") }}
 {% elif market.failed %}
 <p class="empty">這一天的大盤環境計算失敗</p>
+{% elif summary.empty %}
+<p class="empty">這一天沒有大盤數字</p>
 {% else %}
 {% for row in summary.rows %}
 <p><strong>{{ row.label }}</strong></p>
@@ -34,7 +36,7 @@
 <table>
 <tbody>
 {% for row in card.top %}
-<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name }}</td><td class="num {{ row.change | updown }}">{{ row.change | signed }}</td></tr>
+<tr><td>{{ m.stock(row.stock_id, site) }}</td>{% if not card.ids_only %}<td>{{ row.name }}</td><td class="num{% if row.change | updown %} {{ row.change | updown }}{% endif %}">{{ row.change | signed }}</td>{% endif %}</tr>
 {% endfor %}
 </tbody>
 </table>

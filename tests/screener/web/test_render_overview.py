@@ -2,8 +2,8 @@
 import pytest
 
 from screener.web import load, public, render
-from tests.screener.web.helpers import (DAY, LEFT_HEADER, final_row, pool_row, run_record, watch_document, write_csv,
-                                        write_day, write_json)
+from tests.screener.web.helpers import (DAY, LEFT_HEADER, env_item, final_row, market_env_document, pool_row,
+                                        run_record, watch_document, write_csv, write_day, write_json)
 
 SITE = render.Site(generated_at="2026-12-04 13:35", stock_url="https://tw.stock.yahoo.com/quote/{stock_id}", top_n=5)
 NAV = {"prev": "20261203", "next": None}
@@ -131,3 +131,37 @@ def test_days_page(tmp_path):
     assert html.index("2026-12-04（五）") < html.index("2026-12-03（四）")
     assert 'href="d/20261204/index.html"' in html and 'href="static/site.css"' in html
     assert '<td class="num">—</td>' in html and "../" not in html
+
+
+def test_ids_only_card_has_no_empty_name_or_change_cells(tmp_path):
+    folder = write_day(tmp_path)
+    (folder / "screener_right_132000.csv").unlink()
+    html = _overview(tmp_path)
+    assert "<td></td>" not in html and '"num "' not in html
+    assert "<tr><td><a " in html and "</a></td></tr>" in html
+
+
+def test_market_summary_without_known_items_says_no_numbers(tmp_path):
+    folder = write_day(tmp_path)
+    write_json(folder / "market_env.json", market_env_document(items=[]))
+    html = _overview(tmp_path)
+    assert "這一天沒有大盤數字" in html
+    assert '<ul class="metrics">\n</ul>' not in html
+
+
+def test_margin_label_uses_days_from_detail(tmp_path):
+    folder = write_day(tmp_path)
+    items = [env_item("margin", "TWSE")]
+    items[0]["detail"]["days"] = 10
+    write_json(folder / "market_env.json", market_env_document(items=items))
+    html = _overview(tmp_path)
+    assert "上市融資 10 日增減幅" in html and "5 日增減幅" not in html
+
+
+def test_margin_label_without_days_has_no_number(tmp_path):
+    folder = write_day(tmp_path)
+    item = env_item("margin", "TWSE")
+    del item["detail"]["days"]
+    write_json(folder / "market_env.json", market_env_document(items=[item]))
+    html = _overview(tmp_path)
+    assert "上市融資增減幅" in html and "5 日增減幅" not in html

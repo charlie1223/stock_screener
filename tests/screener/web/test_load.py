@@ -112,3 +112,35 @@ def test_history_missing_everywhere(tmp_path):
     write_day(tmp_path, history=False)
     block, warnings = load.load_history(tmp_path, [DAY])
     assert block.status == "missing" and warnings == []
+
+
+def test_extremely_deep_json_is_broken_not_an_exception(tmp_path):
+    folder = write_day(tmp_path)
+    (folder / "watch_pool.json").write_text("[" * 100000, encoding="utf-8")
+    day = load.load_day(tmp_path, DAY)
+    assert day.watch.status == "broken"
+    assert day.runs["left"].status == "ok" and day.market_env.status == "ok"
+
+
+def _right_final_with(tmp_path, content: bytes):
+    folder = write_day(tmp_path)
+    (folder / "screener_right_132000.csv").write_bytes(content)
+    return load.load_day(tmp_path, DAY)
+
+
+def test_header_only_csv_is_an_empty_list_not_broken(tmp_path):
+    day = _right_final_with(tmp_path, ("stock_id,stock_name\n").encode("utf-8"))
+    assert day.finals["right"].status == "ok"
+    assert day.finals["right"].data == {"columns": ["stock_id", "stock_name"], "rows": []}
+
+
+def test_csv_with_bom_has_clean_first_column_name(tmp_path):
+    day = _right_final_with(tmp_path, "﻿stock_id,stock_name\n2222,乙公司\n".encode("utf-8"))
+    assert day.finals["right"].data["columns"][0] == "stock_id"
+    assert day.finals["right"].data["rows"][0]["stock_id"] == "2222"
+
+
+def test_empty_string_number_cell_is_read(tmp_path):
+    day = _right_final_with(tmp_path, "stock_id,price\n2222,\n".encode("utf-8"))
+    assert day.finals["right"].status == "ok"
+    assert day.finals["right"].data["rows"] == [{"stock_id": "2222", "price": ""}]

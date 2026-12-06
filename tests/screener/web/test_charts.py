@@ -58,3 +58,15 @@ def test_text_is_escaped():
 def test_segments():
     assert charts.segments([1, None, 3, 4]) == [[0], [2, 3]]
     assert charts.segments([None]) == [] and charts.segments([]) == []
+
+
+def test_non_finite_values_are_treated_as_gaps():
+    nan, inf = float("nan"), float("inf")
+    svg = charts.line_chart(DATES3 + ["2026-12-04", "2026-12-05"], [("甲", [1.0, nan, 3.0, 2.0, -inf])], fmt)
+    assert "nan" not in svg.lower() and "inf" not in svg.lower()
+    assert '<circle class="s0" cx="0.0" cy="110.0" r="1.5"/>' in svg
+    assert "甲 最新 2.0" in svg
+
+
+def test_one_valid_point_plus_nan_is_not_enough():
+    assert charts.line_chart(DATES3, [("甲", [1.0, float("nan"), float("inf")])], fmt) == charts.NOT_ENOUGH

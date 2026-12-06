@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 from html import escape
 from typing import Callable, Sequence
 
@@ -44,6 +45,9 @@ def segments(values: Sequence[float | None]) -> list[list[int]]:
 
 def line_chart(dates: Sequence[str], series: Sequence[tuple[str, Sequence[float | None]]],
                fmt: Callable[[float], str], *, title: str = "") -> str:
+    # NaN、正負無限大當成缺值，不讓 nan／inf 進到 SVG
+    series = [(name, [value if value is not None and math.isfinite(value) else None for value in line])
+              for name, line in series]
     values = [value for _, line in series for value in line if value is not None]
     if len(dates) < 2 or len(values) < 2:
         return NOT_ENOUGH

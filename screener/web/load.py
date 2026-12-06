@@ -69,7 +69,7 @@ def list_days(output_root: Path, limit: int) -> list[str]:
 def _read_json(path: Path, warnings: list[str], label: str):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         warnings.append(f"{label}：{path.name} 無法讀取（{type(exc).__name__}）")
         return None
 

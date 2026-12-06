@@ -11,6 +11,7 @@
 - 修改排程、`.env`，或刪除 `src/` 之前，仍然要先問專案擁有者。
 - 新舊程式共用同一份門檻設定 `config/settings.py`。
 - 觀察池（子專案 3，`screener.cli watch`）是獨立的指令，**沒有加進排程、也不發 Discord**，要等專案擁有者看過校準表、定下門檻之後才決定（設計文件 `docs/superpowers/specs/2026-12-05-watch-pool-design.md` 成功標準 8）。說明在第 5 節「觀察池」。
+- 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、建置、上傳）**還沒有安裝**，安裝前要再問專案擁有者；在那之前用手動指令更新網站。說明在第 5 節「網頁版」。
 
 ## 1. 這個專案在做什麼
 
@@ -132,7 +133,13 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/reports/discord.py` | Discord 通知；同步有問題時訊息第一行是「⚠️ 資料警示」。觀察池的摘要是 `build_watch_payload()`／`notify_watch()` | 無 |
 | `screener/reports/run_record.py` | 執行紀錄 `run_{mode}_HHMMSS.json` 的寫檔（內容由 `cli.py` 組成） | 無 |
 | `screener/reports/market_env.py` | 大盤環境的終端機文字（`render_lines`）與 `market_env.json`、`market_env.csv` 的寫檔（`write_market_env`） | `run_record.py` |
-| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS` | 無 |
+| `screener/web/load.py` | 網頁版唯一讀 `data/output_v2/` 的地方：一天讀成 `DayData`，每一塊各自標 ok／missing／unsupported／broken | `reports/market_env.py`、`reports/watch_pool.py`、`reports/csv_report.py`（只用檔名常數） |
+| `screener/web/public.py` | 公開欄位的允許清單：只有清單上的欄位會進到網頁 | `web/load.py` |
+| `screener/web/charts.py` | 數列 → SVG 折線（純函式） | 無 |
+| `screener/web/render.py`、`templates/`、`static/` | Jinja2 樣板、數字格式與各頁的 `render_*`（輸入資料、輸出 HTML 字串）；一份 CSS 與一份原生 JavaScript | `web/charts.py`、`reports/market_env.py`、`reports/watch_pool.py`、`watch/pool.py`（只用常數） |
+| `screener/web/build.py` | 唯一寫 `data/site/` 的地方：先寫暫存資料夾、掃敏感字串，通過才整個換掉 | `web/load.py`、`web/public.py`、`web/render.py` |
+| `screener/web/publish.py`、`serve.py` | 上傳到 Cloudflare Pages（唯一連網，以子程序執行 wrangler）；本機預覽（標準庫 `http.server`，只綁 127.0.0.1） | 無 |
+| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS`；網頁版的 7 個參數在另一個字典 `WEB_PARAMS`（見第 5 節「網頁版」） | 無 |
 | `scripts/replay_run.py` | 以存檔的全市場報價、在資料庫複本上重跑左右兩側，並比較兩次的名單（見第 8 節「重跑比對」） | `cli.py` |
 
 ## 4. 四條設計規則與理由
@@ -451,6 +458,72 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 17. 備援係數（報價昨收 ÷ 資料庫最後收盤）在參考日落後 session 超過一個交易日時（例如 `--skip-sync`、資料庫舊了幾天），會把一般漲跌當成還原係數，扭曲回檔狀況。
 18. 回檔狀況只是描述，沒有回測過哪一種狀況之後比較好；2026-12-06 實測只看到兩個比較穩定的現象（高點沒有爆量的之後明顯較差、低點貼 60 日線的之後跌幅最小），見設計文件第 14 節。
 
+### 網頁版
+
+`screener.cli web` 把 `data/output_v2/` 裡每天已經寫好的輸出做成一個手機可以看的靜態網站（設計文件 `docs/superpowers/specs/2026-12-07-web-design.md`）。它不重算任何東西、不讀資料庫；`run`、`market`、`watch` 的行為與輸出不受影響。
+
+#### 指令
+
+```bash
+venv/bin/python -m screener.cli web build                 # 讀 data/output_v2/，寫出 data/site/
+venv/bin/python -m screener.cli web serve [--port 8000]   # 在 127.0.0.1 預覽 data/site/
+venv/bin/python -m screener.cli web publish               # 上傳 data/site/ 到 Cloudflare Pages
+```
+
+| 指令 | 結束碼 |
+|---|---|
+| `web build` | 0 完成；1 沒有任何日期資料夾、建置中出錯，或檢查到不該公開的字串（`data/site/` 保持原樣） |
+| `web serve` | 0 正常結束（Ctrl+C）；1 無法開啟連接埠；2 還沒建置 |
+| `web publish` | 0 完成；1 wrangler 失敗（印出它的結束碼與最後 20 行輸出，先濾掉權杖）；2 還沒建置；3 缺 `CLOUDFLARE_API_TOKEN`／`CLOUDFLARE_ACCOUNT_ID` 或找不到 npx |
+
+#### 程式結構
+
+`load.py`（唯一讀 `data/output_v2/`）→ `public.py`（允許清單）→ `charts.py`、`render.py`（輸入資料、輸出字串）→ `build.py`（唯一寫 `data/site/`）。`publish.py` 是唯一連網的地方，`serve.py` 用標準庫 `http.server`。網頁產生時間由 `cli.main()` 傳進來，`screener/web/` 不讀時鐘。
+
+#### 讀哪些檔
+
+每天的資料夾裡：每個模式最晚的一份執行紀錄 `run_<模式>_HHMMSS.json`（只接受 `schema_version` 2）與它的 `files.final_csv` 指到的名單 CSV（只接受同一個資料夾裡的檔名）、`market_env.json`、`foreign_sentiment.csv`、`watch_pool.json`（只接受 `schema_version` 3）。趨勢圖用最新一個有 `market_env.csv` 的資料夾裡的那一份，舊日期的頁面只畫到那一天為止。只產生最近 `web_history_days`（60）個日期資料夾的頁面。缺檔的那一塊顯示「這一天沒有……」，壞掉或版本不支援的顯示原因，其他照常；`web build` 會印出警告（只有日期與檔名，沒有路徑）。
+
+#### 頁面
+
+`index.html`（最新一天的總覽）、`days.html`（日期列表），以及每一天 `d/<YYYYMMDD>/` 底下的 `index.html`（總覽）、`left.html`、`right.html`、`watch.html`、`market.html`，加上 `static/site.css`、`static/site.js`、`robots.txt`、`_headers`。連結都是相對路徑，直接用檔案開啟也能看。分頁與觀察池的篩選、排序靠 JavaScript；沒有 JavaScript 時內容照樣全部顯示。大盤頁只呈現數字，不加燈號或結論文字；觀察池的地方都標「門檻尚未定案」。
+
+#### 公開時的保護
+
+- 只有 `public.py` 允許清單上的欄位會進到網頁，新欄位預設不公開。執行紀錄的 `sync`（含錯誤原文）、`quotes`（含 `missing_ids`）、`notify`、外資氛圍的燈號、`index_status`，觀察池的 `params` 與 B1 各項的原因文字，大盤環境的錯誤文字，都不會出現。
+- 所有文字經 Jinja2 自動跳脫；網頁不引用任何外部資源，唯一的外部網址是個股連結（`web_stock_url`）。
+- 建置完成後掃描每個檔案，出現 `/Users/`、`webhook`、`token`、`.env`、`Traceback`（不分大小寫）就失敗，不換掉 `data/site/`。
+- 每一頁有 `noindex` 的 meta，根目錄有 `robots.txt`（`Disallow: /`）與 `_headers`（`X-Robots-Tag: noindex`）。
+- `web publish` 只把 `PATH`、`HOME`、`TMPDIR`、`LANG` 與 Cloudflare 的兩個值交給 wrangler，`.env` 裡的其他值不交出去。
+
+#### 設定
+
+`config/settings.py` 的 `WEB_PARAMS`（不在 `SCREENING_PARAMS` 裡）：`web_history_days`（60）、`web_stock_url`、`web_pages_project`（`stock-screener`）、`web_wrangler_version`、`web_npx_path`（`npx`，預設走 PATH；排程環境若找不到就改成 `which npx` 查到的完整路徑）、`web_site_dir`（`data/site`，不進版本庫）、`web_top_n`（5）。
+
+#### 排程（還沒有安裝）
+
+原稿 `deploy/launchd/com.stockscreener.v2.web.plist`：週一到週五 13:30 執行 `deploy/launchd/web.sh`，依序跑 `watch`（不加 `--notify`）、`web build`、`web publish`。`watch` 失敗（例如休市日）仍然建置；建置失敗就不上傳。安裝與停用方式在 `deploy/launchd/README.md`，**安裝前要再問專案擁有者**。
+
+#### 第一次上傳前要做的設定（專案擁有者）
+
+1. 註冊或登入 Cloudflare，在 Workers 與 Pages 建立一個 Pages 專案（直接上傳的類型），記下專案名稱與帳號 ID；名稱不是 `stock-screener` 時改 `web_pages_project`。
+2. 建立一組 API 權杖，權限只給「帳號 → Cloudflare Pages → 編輯」。
+3. 在 `.env` 加兩行：`CLOUDFLARE_API_TOKEN=…`、`CLOUDFLARE_ACCOUNT_ID=…`。
+4. 用 `npm view wrangler version` 確認要固定的 wrangler 版本，改 `web_wrangler_version`（同時改 `tests/screener/web/test_settings.py` 的預期值）。
+5. 手動跑一次 `web build` 與 `web publish`，用手機打開 `https://<專案名稱>.pages.dev` 確認。
+
+之後要加登入：在 Cloudflare 後台的 Zero Trust 為這個網域建立存取規則（指定可登入的電子郵件），網站本身不用改。
+
+#### 已知限制
+
+- 網頁是最後一次建置時的樣子，盤中的變化要等下一次建置。
+- 公開期間，知道網址的人都看得到每天的名單與觀察池。
+- 60 天以前的日期不產生頁面（原始輸出檔還在本機）。
+- 觀察池在排程安裝之前的日子沒有 `watch_pool.json`，那些天顯示沒有資料；版本 1、2 的舊檔顯示為不支援。
+- 趨勢圖只有大盤環境的；選股檔數、池子檔數的每日變化之後再加。
+- 個股連結指向外部網站，對方改版時改 `web_stock_url` 即可。
+- Cloudflare Pages 免費方案有檔案數量與每月部署次數的上限（60 天 × 5 頁加上首頁、日期列表與靜態檔約 300 個檔），實際數字以官方文件為準。
+
 ### 同步在盤中的回補上限
 
 交易日 08:30–14:00 之間執行時，同步的每個逐日資料集最多只補最近 5 個交易日，其餘留到這個時段以外的下一次執行（觀察池設計文件第 8 節）。
@@ -589,7 +662,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 venv/bin/python -m pytest tests/ -q
 ```
 
-測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`）；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
+測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`、`web/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`，網頁的在 `tests/screener/web/helpers.py`）；`tests/deploy/` 用假的 python 檢查排程原稿 `deploy/launchd/web.sh` 與 plist；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
 
 ### 等價測試是什麼
 
@@ -650,4 +723,4 @@ venv/bin/python scripts/replay_run.py compare <資料夾 A>/<YYYYMMDD> <資料�
   - 過去某一天一直抓取失敗時，每次執行都會重抓，所以結束碼 5 與警示會天天出現，直到那天的資料補齊為止。
   - 加 `--skip-sync` 時，資料庫已經好幾天沒有同步也不會被發現（執行紀錄只記錄「略過同步」）。
 - 估值（`valuation()`）與月營收（`revenue()`）沒有過期檢查，理由見第 5 節「過期的資料」。
-- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後。
+- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後；網頁版的列在第 5 節「網頁版」的最後。

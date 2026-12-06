@@ -23,3 +23,30 @@ document.querySelectorAll("[data-tabs]").forEach((box) => {
   buttons.forEach((button) => button.addEventListener("click", () => show(button.dataset.tab)));
   if (buttons.length > 0) show(buttons[0].dataset.tab);
 });
+
+
+// 表格排序：點 th[data-sort]（num 或 text）依那一欄排序，再點一次反過來；排序值在每格的 data-v，空字串是缺值
+document.querySelectorAll("table[data-sortable]").forEach((table) => {
+  const body = table.tBodies[0];
+  const heads = Array.from(table.querySelectorAll("th[data-sort]"));
+  heads.forEach((head, column) => {
+    head.addEventListener("click", () => {
+      const direction = head.dataset.dir === "1" ? -1 : 1;
+      heads.forEach((other) => {
+        delete other.dataset.dir;
+        other.removeAttribute("aria-sort");
+      });
+      head.dataset.dir = String(direction);
+      head.setAttribute("aria-sort", direction === 1 ? "ascending" : "descending");
+      const numeric = head.dataset.sort === "num";
+      const valueOf = (row) => {
+        const raw = row.cells[column].dataset.v;
+        if (raw === "") return null;
+        return numeric ? Number(raw) : raw;
+      };
+      Array.from(body.rows)
+        .sort((a, b) => compareValues(valueOf(a), valueOf(b), direction))
+        .forEach((row) => body.appendChild(row));
+    });
+  });
+});

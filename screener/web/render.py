@@ -212,3 +212,65 @@ def render_days(summaries: list[dict], *, site: Site) -> str:
     """日期列表（設計文件 6.6），新的在上面。"""
     return _page("days.html", title="日期列表", root="", site=site,
                  days=sorted(summaries, key=lambda summary: summary["date"], reverse=True))
+
+
+# ---- 左側頁、右側頁（設計文件 6.3） ----
+
+# 欄位 → （表頭文字, 格式）。格式 id 是代號連結、text 是文字、market 是市場名稱，其餘是數字（見 FORMATS）
+COLUMN_SPECS = {
+    "stock_id": ("代號", "id"), "stock_name": ("名稱", "text"), "industry": ("產業", "text"),
+    "market": ("市場", "market"), "price": ("現價", "price"), "change_pct": ("漲跌幅", "change"),
+    "volume": ("成交量（張）", "int"), "volume_ratio": ("量比", "dec2"), "market_cap": ("市值（億）", "dec1"),
+    "foreign_sentiment": ("外資氛圍", "text"), "foreign_spot_net": ("外資現貨（億）", "dec2"),
+    "foreign_futures_oi": ("外資期貨未平倉增減（口）", "int"), "vol_vs_yesterday": ("量／昨量", "dec2"),
+    "inst_today_net": ("法人近 3 日合計（張）", "int"), "inst_today_info": ("法人說明", "text"),
+    "margin_prev": ("前日融資（張）", "int"), "margin_today": ("今日融資（張）", "int"),
+    "margin_change": ("融資增減（張）", "int"), "margin_change_pct": ("融資增減幅", "pct"),
+    "margin_info": ("融資說明", "text"),
+}
+TEXT_KINDS = ("id", "text", "market")
+FORMATS = {
+    "price": lambda value: number(value, 2), "change": lambda value: signed(value, 2),
+    "int": lambda value: number(value), "dec2": lambda value: number(value, 2),
+    "dec1": lambda value: number(value, 1), "pct": lambda value: signed(value, 1),
+}
+
+
+def _cell(column: str, value: str) -> dict:
+    """表格的一格：顯示文字、排序值（data-v）、CSS 類別、代號連結。"""
+    kind = COLUMN_SPECS[column][1]
+    if kind == "id":
+        return {"text": value, "sort": value, "cls": "", "stock": value}
+    if kind == "market":
+        text = MARKET_LABELS.get(value, value)
+        return {"text": text or DASH, "sort": text, "cls": "", "stock": None}
+    if kind == "text":
+        return {"text": value or DASH, "sort": value, "cls": "", "stock": None}
+    parsed = to_number(value)
+    cls = f"num {updown(value)}" if kind == "change" and updown(value) else "num"
+    return {"text": FORMATS[kind](value), "sort": "" if parsed is None else str(parsed), "cls": cls, "stock": None}
+
+
+def side_table(day: dict, mode: str) -> dict:
+    """名單表格：有名單 CSV 時照它的欄位（已經過允許清單）；沒有時只列執行紀錄裡的代號。"""
+    run, final = day["runs"][mode], day["finals"][mode]
+    if final["status"] == "ok":
+        columns, rows, ids_only = final["columns"], final["rows"], False
+    else:
+        columns = ["stock_id"]
+        rows = [{"stock_id": stock_id} for stock_id in run["stock_ids"]]
+        ids_only = bool(rows)
+    return {
+        "columns": [{"label": COLUMN_SPECS[column][0],
+                     "sort": "text" if COLUMN_SPECS[column][1] in TEXT_KINDS else "num"} for column in columns],
+        "rows": [[_cell(column, row.get(column, "")) for column in columns] for row in rows],
+        "ids_only": ids_only,
+    }
+
+
+def render_side(day: dict, mode: str, *, nav: dict, site: Site) -> str:
+    """左側頁或右側頁（設計文件 6.3）：逐步篩選與名單表格；名單是空的時候逐步篩選照樣顯示。"""
+    run = day["runs"][mode]
+    return _page("side.html", title=f"{date_label(day['date'])} {SIDE_LABELS[mode]}", root=DAY_ROOT, site=site,
+                 day=day, nav=nav, current=mode, side_label=SIDE_LABELS[mode], run=run,
+                 table=side_table(day, mode) if run["status"] == "ok" else None)

@@ -136,11 +136,11 @@ def test_blank_json_body_is_retried_then_returns_the_good_payload():
                                      default_interval=1.0)
     assert client.get_json("https://a.example/x") == {"ok": 1}
     assert len(session.calls) == 2                  # 重試一次
-    assert clock.sleeps == [1.0]                    # 重試前照同一主機的間隔等待
+    assert clock.sleeps == [2.0]                    # 空白重試前多等一下（第一次 2 秒），已超過同一主機的間隔
 
 
 def test_blank_json_body_every_time_raises_provider_error_after_retries():
-    client, session, _ = _client([FakeResponse(text=BLANK_BODY, raise_json=True)] * 3, retries=2)
+    client, session, _ = _client([FakeResponse(text=BLANK_BODY, raise_json=True)] * 3, retries=2, blank_retries=2)
     with pytest.raises(ProviderError, match="空白") as info:
         client.get_json("https://a.example/x")
     assert not isinstance(info.value, FormatError)
@@ -161,3 +161,43 @@ def test_get_text_returns_a_blank_body_as_is():
     client, session, _ = _client([FakeResponse(text=BLANK_BODY), FakeResponse(text="內容")])
     assert client.get_text("https://a.example/x") == BLANK_BODY
     assert len(session.calls) == 1
+
+
+# ---- 空白回應有自己的重試次數，而且越等越久（2026-12-07 13:20：右側排程連續 3 次空白、相隔 1 秒，整次中止） ----
+def test_blank_json_body_is_retried_more_times_than_network_errors_by_default():
+    blanks = [FakeResponse(text=BLANK_BODY, raise_json=True)] * 6
+    client, session, clock = _client(blanks + [FakeResponse(payload={"ok": 1})], default_interval=1.0)
+    assert client.get_json("https://a.example/x") == {"ok": 1}
+    assert len(session.calls) == 7                  # 預設可以空白重試 6 次
+    assert clock.sleeps == [2.0, 4.0, 8.0, 8.0, 8.0, 8.0]   # 每次多等，最多 8 秒
+
+
+def test_blank_json_body_past_the_blank_retry_limit_raises_and_reports_the_count():
+    client, session, _ = _client([FakeResponse(text=BLANK_BODY, raise_json=True)] * 7)
+    with pytest.raises(ProviderError, match="已重試 6 次.*空白"):
+        client.get_json("https://a.example/x")
+    assert len(session.calls) == 7
+
+
+def test_network_errors_keep_their_own_retry_limit_and_no_extra_wait():
+    client, session, clock = _client([requests.ConnectionError("x")] * 3, retries=2, default_interval=1.0)
+    with pytest.raises(ProviderError, match="已重試 2 次"):
+        client.get_json("https://a.example/x")
+    assert len(session.calls) == 3
+    assert clock.sleeps == [1.0, 1.0]
+
+
+def test_blank_and_network_errors_are_counted_separately():
+    responses = [requests.ConnectionError("x"), FakeResponse(text=BLANK_BODY, raise_json=True),
+                 requests.ConnectionError("y"), FakeResponse(text=BLANK_BODY, raise_json=True),
+                 FakeResponse(payload={"ok": 1})]
+    client, session, _ = _client(responses, retries=2)
+    assert client.get_json("https://a.example/x") == {"ok": 1}
+    assert len(session.calls) == 5
+
+
+def test_blank_retries_zero_fails_on_the_first_blank_body():
+    client, session, clock = _client([FakeResponse(text=BLANK_BODY, raise_json=True)], blank_retries=0)
+    with pytest.raises(ProviderError, match="已重試 0 次.*空白"):
+        client.get_json("https://a.example/x")
+    assert len(session.calls) == 1 and clock.sleeps == []

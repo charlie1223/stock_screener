@@ -28,6 +28,8 @@ logs/
 data/output/
 data/output_v2/
 data/store/
+data/site/
+data/.site-*
 
 # Distribution
 dist/

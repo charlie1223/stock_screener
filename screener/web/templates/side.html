@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<h1>{{ side_label }}</h1>
+{% if run.status != "ok" %}
+{{ m.unavailable(run, "執行紀錄") }}
+{% else %}
+<p>候選 {{ run.candidates | number }} 檔進來，選出 {{ run.count | number }} 檔</p>
+<h2>逐步篩選</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>步驟</th><th class="num">進來</th><th class="num">留下</th><th class="num">資料不足</th></tr></thead>
+<tbody>
+{% for step in run.steps %}
+<tr><td>{{ step.step | number }}. {{ step.name }}</td><td class="num">{{ step.input | number }}</td><td class="num">{{ step.output | number }}</td><td class="num">{{ step.no_data | number }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+<h2>名單</h2>
+{% if table.rows %}
+<p class="muted">點欄位標題可以排序</p>
+<div class="scroll">
+<table data-sortable>
+<thead><tr>{% for column in table.columns %}<th data-sort="{{ column.sort }}"{% if column.sort == "num" %} class="num"{% endif %}>{{ column.label }}</th>{% endfor %}</tr></thead>
+<tbody>
+{% for row in table.rows %}
+<tr>{% for cell in row %}<td{% if cell.cls %} class="{{ cell.cls }}"{% endif %} data-v="{{ cell.sort }}">{% if cell.stock %}{{ m.stock(cell.stock, site) }}{% else %}{{ cell.text }}{% endif %}</td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% if table.ids_only %}
+<p class="muted">這一天沒有名單 CSV，只列代號</p>
+{% endif %}
+{% else %}
+<p class="empty">這一天沒有選出股票</p>
+{% endif %}
+{% endif %}
+{% endblock %}

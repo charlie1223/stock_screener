@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<h1>大盤環境</h1>
+<p class="muted">只呈現數字，不影響選股</p>
+{% if market.status != "ok" %}
+{{ m.unavailable(market, "大盤環境") }}
+{% elif market.failed %}
+<p class="empty">這一天的大盤環境計算失敗</p>
+{% else %}
+<p>參考日 {{ market.reference_day or "—" }}{% if market.intraday %}｜盤中的數字{% endif %}</p>
+{% if tabs %}
+<div class="tabs" data-tabs>
+{% for tab in tabs %}
+<button type="button" data-tab="{{ tab.id }}">{{ tab.label }}</button>
+{% endfor %}
+</div>
+{% for tab in tabs %}
+<section id="{{ tab.id }}">
+<h2>{{ tab.label }}</h2>
+{% for group in tab.groups %}
+<div class="card">
+<h3>{{ group.title }}</h3>
+{% for metric in group.metrics %}
+{% if metric.ok %}
+<p><strong>{{ metric.label }}</strong> {{ metric.value }}<br><span class="muted">{{ metric.position }}｜{{ metric.timing }}</span></p>
+{% else %}
+<p><strong>{{ metric.label }}</strong> <span class="muted">{{ metric.reason }}</span></p>
+{% endif %}
+{% endfor %}
+{{ group.chart }}
+</div>
+{% endfor %}
+</section>
+{% endfor %}
+{% else %}
+<p class="empty">這一天沒有大盤數字</p>
+{% endif %}
+{% endif %}
+<section class="card">
+<h2>外資氛圍</h2>
+{% if foreign.status != "ok" %}
+{{ m.unavailable(foreign, "外資氛圍") }}
+{% elif latest_foreign %}
+<p>{{ latest_foreign.date or "—" }}｜{{ latest_foreign.sentiment or "—" }}</p>
+<p>現貨 {{ latest_foreign.spot_direction or "—" }} {{ latest_foreign.spot_net_billion | number(1) }} 億｜期貨 {{ latest_foreign.futures_direction or "—" }} {{ latest_foreign.futures_oi_change | number }} 口</p>
+{% if latest_foreign.detail %}
+<p class="muted">{{ latest_foreign.detail }}</p>
+{% endif %}
+{% else %}
+<p class="empty">外資氛圍的檔案是空的</p>
+{% endif %}
+</section>
+{% endblock %}

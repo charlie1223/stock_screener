@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<h1>觀察池 <span class="tag">門檻尚未定案</span></h1>
+{% if watch.status != "ok" %}
+{{ m.unavailable(watch, "觀察池") }}
+{% else %}
+<p>參考日 {{ watch.reference_day or "—" }}｜池子 {{ watch.counts.pool | number }} 檔｜新進 {{ watch.counts.new | number }}｜剔除 {{ watch.counts.excluded | number }}｜候選 {{ watch.counts.candidates | number }}｜今天不成立 {{ failing }}</p>
+{% for note in watch.notes %}
+<p class="notice">{{ note }}</p>
+{% endfor %}
+{% if stale %}
+<p class="notice">日K過期的市場：{{ stale | join("、") }}</p>
+{% endif %}
+<div class="tabs" data-tabs>
+<button type="button" data-tab="tab-pool">池子（{{ watch.pool | length }}）</button>
+<button type="button" data-tab="tab-candidates">候選（{{ watch.candidates | length }}）</button>
+<button type="button" data-tab="tab-excluded">剔除（{{ watch.excluded | length }}）</button>
+</div>
+<section id="tab-pool">
+{% if cards %}
+<form id="pool-controls" class="controls">
+<label><input type="checkbox" name="onlynew"> 只看新進</label>
+<label><input type="checkbox" name="onlyok"> 只看今天成立</label>
+<label>高點 <select name="near"><option value="">不限</option><option value="1">仍在高點附近</option><option value="0">已離開高點附近</option></select></label>
+<label>低點位置 <select name="pos"><option value="">不限</option>{% for position in positions %}<option>{{ position }}</option>{% endfor %}</select></label>
+<label>高點爆量 <select name="burst"><option value="">不限</option><option value="1">有</option><option value="0">沒有</option></select></label>
+<label>市場 <select name="market"><option value="">不限</option><option value="TWSE">上市</option><option value="TPEX">上櫃</option></select></label>
+<label>排序 <select name="sort">{% for value, label in sorts %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+</form>
+<p class="muted" id="pool-count">共 {{ cards | length }} 檔</p>
+<div id="pool-list">
+{% for card in cards %}
+{% set row = card.row %}
+<article class="card" data-i="{{ loop.index0 }}" data-new="{{ card.data.new }}" data-ok="{{ card.data.ok }}" data-near="{{ card.data.near }}" data-pos="{{ card.data.pos }}" data-burst="{{ card.data.burst }}" data-market="{{ card.data.market }}" data-days="{{ card.data.days }}" data-offhigh="{{ card.data.offhigh }}" data-depth="{{ card.data.depth }}" data-shrink="{{ card.data.shrink }}" data-b1="{{ card.data.b1 }}">
+<h3>{{ m.stock(row.stock_id, site) }} {{ row.name or "" }} <span class="muted">{{ card.market }}｜{{ row.industry or "—" }}</span></h3>
+<p>入池 {{ row.entry_date or "—" }}（{{ row.pool_days | number }}{% if row.pool_days_capped %}+{% endif %} 天）{% if row.is_new %} <span class="tag new">新進</span>{% endif %}</p>
+<p>A：{{ row.a_reason or "—" }}｜乖離 240 日線 {{ row.ma_gap_pct | signed(1) }}{% if row.new_high_recent %}｜近期創一年新高{% elif row.new_high_recent is none %}｜近期創一年新高資料不足{% endif %}</p>
+<p>B1：{{ card.b1 }}{% for flag in card.flags %} <span class="tag">{{ flag }}</span>{% endfor %}</p>
+{% if row.today_ok is false %}
+<p class="notice">今天不成立（第 {{ row.fail_days | number }} 天）：{{ row.today_reasons | join("；") }}</p>
+{% endif %}
+<p>{% for tag in card.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</p>
+{% if row.price_suspect %}
+<p class="notice">{{ suspect }}</p>
+{% endif %}
+</article>
+{% endfor %}
+</div>
+{% else %}
+<p class="empty">今天池子是空的</p>
+{% endif %}
+</section>
+<section id="tab-candidates">
+{% if watch.candidates %}
+<p class="muted">當天成立、還沒入池</p>
+<div class="scroll">
+<table>
+<thead><tr><th>代號</th><th>名稱</th><th>已連續成立</th></tr></thead>
+<tbody>
+{% for row in watch.candidates %}
+<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>連續 {{ row.pass_days | number }} 天成立</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% else %}
+<p class="empty">沒有候選的股票</p>
+{% endif %}
+</section>
+<section id="tab-excluded">
+{% if watch.excluded %}
+<div class="scroll">
+<table>
+<thead><tr><th>代號</th><th>名稱</th><th>原因</th></tr></thead>
+<tbody>
+{% for row in watch.excluded %}
+<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>{{ row.reasons | join("；") }}</td></tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% else %}
+<p class="empty">沒有剔除的股票</p>
+{% endif %}
+</section>
+{% endif %}
+{% endblock %}

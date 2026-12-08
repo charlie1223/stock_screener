@@ -1,0 +1,203 @@
+"""網頁版的公開允許清單（設計文件第 8 節）：只有清單上的欄位才會進到網頁。
+
+這是網頁程式中唯一決定「哪些欄位可以出現在網頁上」的地方。新欄位預設不公開，要加進這裡的清單才會出現。
+輸入是 load.DayData，輸出是只含允許欄位的 dict；值只有字串、數字、布林、None 與字串清單。
+每一塊都有 "status"（ok／missing／unsupported／broken）；不是 ok 的一塊只再帶 "version"（整數或 None）。
+一定不會輸出：執行紀錄的 sync（含 errors 原文）、quotes（含 missing_ids）、notify、files、sentiment（含燈號）、
+index_status、內嵌的 market_env；大盤環境的 error 文字；觀察池的 params、history 與 B1 各項的原因文字。
+"""
+from __future__ import annotations
+
+import math
+from typing import Callable
+
+from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, Block, DayData
+
+STEP_KEYS = ("step", "name", "input", "output", "no_data")
+BASIC_COLUMNS = ("stock_id", "stock_name", "industry", "market", "price", "change_pct", "volume", "volume_ratio",
+                 "market_cap")
+FINAL_COLUMNS = {
+    "left": BASIC_COLUMNS,
+    "right": BASIC_COLUMNS + ("foreign_sentiment", "foreign_spot_net", "foreign_futures_oi",     # 外資氛圍
+                              "vol_vs_yesterday", "inst_today_net", "inst_today_info",           # 散戶警示
+                              "margin_prev", "margin_today", "margin_change", "margin_change_pct", "margin_info"),
+}
+ENV_ITEM_NAMES = ("breadth_20", "breadth_60", "breadth_240", "advance", "new_high", "new_low", "turnover", "margin",
+                  "foreign_5", "foreign_20")
+ENV_MARKETS = ("TWSE", "TPEX", "ALL")
+ENV_ITEM_KEYS = ("key", "market", "status", "reason", "value", "percentile", "history_days", "timing", "data_date")
+ENV_DETAIL_KEYS = ("above", "eligible", "excluded", "up", "down", "flat", "amount", "average", "estimated", "days",
+                   "of", "change_1d", "change_1d_pct", "change_nd", "change_nd_pct", "latest_date")
+HISTORY_COLUMNS = ("date", "market", "breadth_20", "breadth_60", "breadth_240", "advance_ratio", "new_high", "new_low",
+                   "turnover_ratio", "margin_balance", "foreign_sum_5", "foreign_sum_20")
+FOREIGN_COLUMNS = ("date", "sentiment", "spot_direction", "spot_net_billion", "futures_direction",
+                   "futures_oi_change", "detail")
+WATCH_COUNT_KEYS = ("pool", "new", "excluded", "candidates")
+POOL_KEYS = ("stock_id", "name", "market", "industry", "ma_gap_pct", "a_reason", "new_high_recent",
+             "foreign_status", "margin_status", "holders_status", "b1_passed", "foreign_contrarian",
+             "margin_contrarian", "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days",
+             "today_reasons", "high_date", "off_high_pct", "peak_volume_ratio", "high_burst", "near_high",
+             "low_date", "days_since_low", "depth_pct", "off_low_pct", "low_position", "shrink_ratio",
+             "above_short_ma", "pullback_reason", "price_suspect")
+# 真假值：pool.py 的 price_features() 說明 new_high_recent 是 1.0／0.0／空值，to_jsonable 不會轉成布林，統一在這裡轉
+POOL_TRUTH_KEYS = ("new_high_recent", "foreign_contrarian", "margin_contrarian", "pool_days_capped", "is_new",
+                   "today_ok", "high_burst", "near_high", "price_suspect")
+EXCLUDED_KEYS = ("stock_id", "name", "market", "industry", "reasons")
+CANDIDATE_KEYS = ("stock_id", "name", "market", "industry", "pass_days")
+
+
+def _scalar(value):
+    """只留基本型別；NaN、無限大變 None；dict、list 等其他型別一律 None。"""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return None if math.isnan(value) or math.isinf(value) else value
+    return None
+
+
+def _integer(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _truth(value):
+    """true／false，或寫成數字的 1／0（含 1.0／0.0）；其他（含 None、NaN）為 None。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def _texts(value) -> list[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _pick(mapping, keys) -> dict:
+    mapping = mapping if isinstance(mapping, dict) else {}
+    return {key: _scalar(mapping.get(key)) for key in keys}
+
+
+def _records(items, keys) -> list[dict]:
+    return [_pick(item, keys) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _rows(rows, columns) -> list[dict]:
+    return [{column: row.get(column) or "" for column in columns} for row in rows]
+
+
+def _status(block: Block) -> dict:
+    return {"status": block.status, "version": _integer(block.version)}
+
+
+def public_run(block: Block) -> dict:
+    """執行紀錄：資料時間（只到分鐘）、是否沿用舊報價、是否資料可能不完整（exit_code 5）、候選與選出檔數、逐步篩選。"""
+    if block.status != OK:
+        return _status(block)
+    record = block.data
+    steps = record["steps"]
+    if not isinstance(steps, list):
+        raise TypeError("steps 不是清單")
+    final = record.get("final") if isinstance(record.get("final"), dict) else {}
+    candidates = record.get("candidates") if isinstance(record.get("candidates"), dict) else {}
+    as_of = record.get("as_of")
+    return {
+        "status": OK,
+        "as_of": as_of[:16].replace("T", " ") if isinstance(as_of, str) and len(as_of) >= 16 else None,
+        "session_date": _scalar(record.get("session_date")),
+        "stale_quotes": record.get("stale_quotes") is True,
+        "incomplete": record.get("exit_code") == 5,
+        "candidates": _integer(candidates.get("total")),
+        "count": _integer(final.get("count")),
+        "stock_ids": _texts(final.get("stock_ids")),
+        "steps": _records(steps, STEP_KEYS),
+    }
+
+
+def public_final(block: Block, mode: str) -> dict:
+    """名單 CSV：欄位取允許清單與 CSV 表頭的交集（依允許清單的順序）；允許清單有、CSV 沒有的欄位不出現。"""
+    if block.status != OK:
+        return _status(block)
+    present = set(block.data["columns"])
+    columns = [column for column in FINAL_COLUMNS[mode] if column in present]
+    return {"status": OK, "columns": columns, "rows": _rows(block.data["rows"], columns)}
+
+
+def public_env(block: Block) -> dict:
+    """大盤環境：只留認得的項目與市場、允許的鍵；計算失敗的 snapshot 只留 failed，不留錯誤文字。"""
+    if block.status != OK:
+        return _status(block)
+    snapshot = block.data
+    if snapshot.get("error"):
+        return {"status": OK, "failed": True, "intraday": False, "reference_day": None, "items": []}
+    items = []
+    for item in snapshot["items"]:
+        if not isinstance(item, dict) or item.get("key") not in ENV_ITEM_NAMES or item.get("market") not in ENV_MARKETS:
+            continue
+        picked = _pick(item, ENV_ITEM_KEYS)
+        picked["detail"] = _pick(item.get("detail"), ENV_DETAIL_KEYS)
+        items.append(picked)
+    # 沒有 intraday 鍵時視為盤中，同終端機（screener/reports/market_env.py 的 render_lines）
+    return {"status": OK, "failed": False, "intraday": snapshot.get("intraday", True) is True,
+            "reference_day": _scalar(snapshot.get("reference_day")), "items": items}
+
+
+def public_table(block: Block, columns) -> dict:
+    if block.status != OK:
+        return _status(block)
+    return {"status": OK, "rows": _rows(block.data["rows"], columns)}
+
+
+def public_watch(block: Block) -> dict:
+    """觀察池：摘要、池子（POOL_KEYS，真假值統一成布林）、剔除、候選；不留 params 與 history。"""
+    if block.status != OK:
+        return _status(block)
+    document = block.data
+    if not isinstance(document["pool"], list):
+        raise TypeError("pool 不是清單")
+    pool = []
+    for item in document["pool"]:
+        if isinstance(item, dict):
+            row = _pick(item, POOL_KEYS)
+            row.update({key: _truth(item.get(key)) for key in POOL_TRUTH_KEYS})
+            row["today_reasons"] = _texts(item.get("today_reasons"))
+            pool.append(row)
+    excluded = []
+    for item in document.get("excluded") or []:
+        if isinstance(item, dict):
+            row = _pick(item, EXCLUDED_KEYS)
+            row["reasons"] = _texts(item.get("reasons"))
+            excluded.append(row)
+    return {
+        "status": OK, "session_date": _scalar(document.get("session_date")),
+        "reference_day": _scalar(document.get("reference_day")), "intraday": document.get("intraday") is True,
+        "stale_markets": _texts(document.get("stale_markets")), "notes": _texts(document.get("notes")),
+        "counts": _pick(document.get("counts"), WATCH_COUNT_KEYS), "pool": pool, "excluded": excluded,
+        "candidates": _records(document.get("candidates"), CANDIDATE_KEYS),
+    }
+
+
+def _guard(convert: Callable[[Block], dict], block: Block, warn: Callable[[str], None], label: str) -> dict:
+    """內容的形狀不對（缺鍵、型別不對）時，這一塊當成無法讀取，不讓整個建置失敗。"""
+    try:
+        return convert(block)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        warn(f"{label}：內容的形狀不對（{type(exc).__name__}），這一塊顯示為無法讀取")
+        return {"status": BROKEN, "version": None}
+
+
+def public_day(day: DayData, warn: Callable[[str], None] = lambda message: None) -> dict:
+    return {
+        "date": day.day,
+        "runs": {mode: _guard(public_run, day.runs[mode], warn, f"{day.day} {SIDE_LABELS[mode]} 執行紀錄")
+                 for mode in MODES},
+        "finals": {mode: _guard(lambda block, mode=mode: public_final(block, mode), day.finals[mode], warn,
+                                f"{day.day} {SIDE_LABELS[mode]} 名單") for mode in MODES},
+        "market_env": _guard(public_env, day.market_env, warn, f"{day.day} 大盤環境"),
+        "foreign": _guard(lambda block: public_table(block, FOREIGN_COLUMNS), day.foreign, warn, f"{day.day} 外資氛圍"),
+        "watch": _guard(public_watch, day.watch, warn, f"{day.day} 觀察池"),
+    }
+
+
+def public_history(block: Block) -> dict:
+    """market_env.csv 的趨勢資料：只留畫圖用的欄位。"""
+    return public_table(block, HISTORY_COLUMNS)

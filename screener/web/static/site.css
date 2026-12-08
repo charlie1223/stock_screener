@@ -1,0 +1,102 @@
+/* 台股選股紀錄：手機優先（直式一欄），寬螢幕時表格自然變寬；深淺色跟隨系統設定。不引用任何外部資源。 */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1d1d1f;
+  --muted: #6b6b70;
+  --line: #d9d9de;
+  --card: #f6f6f8;
+  --accent: #2456c8;
+  --up: #c62828;
+  --down: #1b7f3b;
+  --notice-bg: #fff4d6;
+  --notice-fg: #6b4e00;
+  --c0: #2456c8;
+  --c1: #c2621a;
+  --c2: #7a3fb0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151517;
+    --fg: #ececf0;
+    --muted: #a0a0a8;
+    --line: #34343a;
+    --card: #1f1f23;
+    --accent: #7ea6ff;
+    --up: #ff6b6b;
+    --down: #4cc27a;
+    --notice-bg: #3a3014;
+    --notice-fg: #f3d98b;
+    --c0: #7ea6ff;
+    --c1: #f0a160;
+    --c2: #c79bf0;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0 auto;
+  max-width: 960px;
+  padding: 0 12px 24px;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.6 -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+}
+a { color: var(--accent); }
+h1 { font-size: 20px; margin: 16px 0 8px; }
+h2 { font-size: 17px; margin: 18px 0 8px; }
+h3 { font-size: 15px; margin: 0 0 6px; }
+p { margin: 6px 0; }
+.muted, .empty { color: var(--muted); }
+
+.top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; padding: 12px 0 4px; }
+.site-name { font-weight: 700; color: var(--fg); text-decoration: none; }
+.day .muted { margin-left: 6px; font-size: 13px; }
+.notice { padding: 6px 10px; border-radius: 6px; background: var(--notice-bg); color: var(--notice-fg); font-size: 14px; }
+nav { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 6px 0; }
+nav.pages { border-bottom: 1px solid var(--line); }
+nav.days { font-size: 14px; }
+nav a[aria-current="page"] { font-weight: 700; color: var(--fg); text-decoration: none; }
+
+.card { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.card h2 { margin-top: 0; }
+.metrics { margin: 4px 0 8px; padding-left: 18px; }
+.tag { display: inline-block; margin: 2px 4px 2px 0; padding: 0 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; }
+.tag.new { border-color: var(--accent); color: var(--accent); }
+
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+th[data-sort] { cursor: pointer; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.up { color: var(--up); }
+.down { color: var(--down); }
+
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.tabs button { padding: 4px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--fg); font: inherit; }
+.tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
+.controls { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 8px 0; font-size: 14px; }
+.controls select { font: inherit; }
+
+.chart { margin: 8px 0 4px; max-width: 640px; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--muted); font-size: 11px; }
+.chart .grid { stroke: var(--line); stroke-dasharray: 3 3; }
+.chart path { fill: none; stroke-width: 1.5; }
+.chart path.s0 { stroke: var(--c0); }
+.chart path.s1 { stroke: var(--c1); }
+.chart path.s2 { stroke: var(--c2); }
+.chart circle.s0 { fill: var(--c0); }
+.chart circle.s1 { fill: var(--c1); }
+.chart circle.s2 { fill: var(--c2); }
+.chart figcaption { font-size: 13px; }
+.chart figcaption span { margin-right: 10px; }
+.chart figcaption .s0 { color: var(--c0); }
+.chart figcaption .s1 { color: var(--c1); }
+.chart figcaption .s2 { color: var(--c2); }
+.chart-empty { color: var(--muted); font-size: 13px; }
+
+footer { margin-top: 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+@media (min-width: 720px) { body { font-size: 16px; } }

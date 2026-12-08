@@ -178,7 +178,8 @@ def test_today_factors_prefer_events_then_fall_back_to_previous_close():
                            "kind": "exright", "prev_close": [10.0, 20.0], "ref_price": [9.0, 18.0]})
     today = pd.DataFrame({"prev_close": [21.0, 50.0, 30.0]}, index=pd.Index(["1101", "2330", "1216"], name="stock_id"))
     last_close = pd.Series({"1101": 20.0, "2330": 100.0, "1216": 30.0})
-    factors = pool.today_factors(events, last_close, today, "2026-12-02", "2026-12-03")
+    last_date = pd.Series("2026-12-02", index=last_close.index)
+    factors = pool.today_factors(events, last_close, last_date, today, "2026-12-02", "2026-12-03")
     # 1101：只用參考日之後的事件 18 / 20 = 0.9（不用昨收 21 / 20）；2330：沒有事件，昨收 50 / 最後收盤 100 = 0.5；
     # 1216：昨收等於最後收盤，不列出
     assert factors.to_dict() == {"1101": 0.9, "2330": 0.5}
@@ -262,7 +263,8 @@ def test_today_factors_ignore_events_between_the_reference_day_and_the_session()
                            "kind": "exright", "prev_close": [20.0, 100.0], "ref_price": [18.0, 50.0]})
     today = pd.DataFrame({"prev_close": [20.0, 100.0]}, index=pd.Index(["1101", "2330"], name="stock_id"))
     last_close = pd.Series({"1101": 20.0, "2330": 100.0})
-    factors = pool.today_factors(events, last_close, today, "2026-12-01", "2026-12-03")
+    last_date = pd.Series("2026-12-01", index=last_close.index)
+    factors = pool.today_factors(events, last_close, last_date, today, "2026-12-01", "2026-12-03")
     # 1101 的 12-02 事件在參考日之後、今天之前：adjusted_bars() 已經套用（套到今天前一天為止），這裡不能再乘一次；
     # 昨收等於最後收盤 → 不列出。2330 的事件在今天 12-03：100 → 50，係數 0.5
     assert factors.to_dict() == {"2330": 0.5}
@@ -300,3 +302,25 @@ def test_pool_order_is_new_then_b1_count_then_code():
     assert "b2" not in result.pool.columns and "b2_reason" not in result.pool.columns
     # 新進優先於代號：沒有融資時 2330 是新進、1101 不是（同 test_compute_pool_entry_dates_and_new_stocks）
     assert pool.compute(**compute_inputs()).pool["stock_id"].tolist() == ["2330", "1101"]
+
+
+# ---- 2026-12-07 實測後的限縮：備援係數只用在「最後一筆日K正好是參考日」的股票 ----
+def test_today_factors_skip_the_fallback_when_the_last_bar_is_older_than_the_reference_day():
+    # 2026-12-07：17 檔的報價昨收與資料庫最後收盤不同，它們的最後一筆日K都早於參考日（中間有日子沒有日K），
+    # 不是除權息；用昨收 ÷ 最後收盤會把歷史價格錯誤縮放。
+    events = pd.DataFrame(columns=["date", "stock_id", "market", "kind", "prev_close", "ref_price"])
+    today = pd.DataFrame({"prev_close": [13.8, 50.0]}, index=pd.Index(["3064", "2330"], name="stock_id"))
+    last_close = pd.Series({"3064": 12.5, "2330": 100.0})
+    last_date = pd.Series({"3064": "2026-11-24", "2330": "2026-12-04"})
+    factors = pool.today_factors(events, last_close, last_date, today, "2026-12-04", "2026-12-07")
+    assert factors.to_dict() == {"2330": 0.5}                            # 3064 不套用；2330 的最後日K是參考日，照舊
+
+
+def test_today_factors_still_use_todays_event_when_the_last_bar_is_older():
+    # 事件表有當天事件時不受限縮影響：係數來自事件本身（參考價 ÷ 事件前收盤），不靠資料庫最後收盤
+    events = pd.DataFrame({"date": ["2026-12-07"], "stock_id": ["3064"], "market": "TPEX", "kind": "exright",
+                           "prev_close": [13.8], "ref_price": [12.42]})
+    today = pd.DataFrame({"prev_close": [13.8]}, index=pd.Index(["3064"], name="stock_id"))
+    factors = pool.today_factors(events, pd.Series({"3064": 12.5}), pd.Series({"3064": "2026-11-24"}), today,
+                                 "2026-12-04", "2026-12-07")
+    assert factors.round(6).to_dict() == {"3064": 0.9}

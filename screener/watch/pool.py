@@ -401,18 +401,19 @@ def today_rows(quotes: pd.DataFrame, elapsed_fraction: float) -> pd.DataFrame:
                         index=pd.Index(usable["stock_id"].astype(str).to_numpy(), name="stock_id"))
 
 
-def today_factors(events: pd.DataFrame, last_close: pd.Series, today: pd.DataFrame, reference_day: str,
-                  session_date: str) -> pd.Series:
+def today_factors(events: pd.DataFrame, last_close: pd.Series, last_date: pd.Series, today: pd.DataFrame,
+                  reference_day: str, session_date: str) -> pd.Series:
     """把歷史換算到今天價格基準的係數（股票 → 係數，沒有列出的是 1）。
     只取日期正好是今天（session_date）的事件：今天以前的事件 adjusted_bars() 已經套用，再乘一次會重複。
-    事件表還沒有今天這筆時，用報價的昨收 ÷ 資料庫最後一個收盤（兩者不同時）。
-    reference_day 保留在簽名中，目前不使用。"""
+    事件表還沒有今天這筆時，用報價的昨收 ÷ 資料庫最後一個收盤（兩者不同時）當備援，
+    而且只用在最後一筆日K（last_date）正好是 reference_day 的股票：最後日K更早的股票，昨收與最後收盤不同
+    是因為中間有日子沒有日K，不是除權息（2026-12-07 實測 17 檔全是這種情況）。"""
     factors = {}
     upcoming = events[events["date"] == session_date]
     if not upcoming.empty:
         factors.update(event_factors(upcoming).groupby("stock_id")["factor"].prod().to_dict())
     for stock, row in today.iterrows():
-        if stock in factors or stock not in last_close.index:
+        if stock in factors or stock not in last_close.index or last_date.get(stock) != reference_day:
             continue
         previous, last = row["prev_close"], last_close[stock]
         if pd.notna(previous) and pd.notna(last) and last > 0 and abs(previous - last) > EPSILON:
@@ -644,7 +645,8 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
                              current["market"], params)
     today = today_rows(quotes, elapsed_fraction)
     last_close = features.groupby("stock_id")["close"].last()
-    factors = today_factors(events, last_close, today, reference_day, session_date)
+    last_date = features.groupby("stock_id")["date"].last()
+    factors = today_factors(events, last_close, last_date, today, reference_day, session_date)
     rows = []
     bars_by_stock = features.groupby("stock_id", sort=False)
     markets = features.groupby("stock_id")["market"].last()

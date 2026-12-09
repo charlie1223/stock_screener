@@ -597,7 +597,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 以下大多整理自 `screener/data/providers/` 各檔案的程式、註解與文件字串；標「（設計文件）」的幾點來自設計文件 `docs/superpowers/specs/2026-12-03-new-core-design.md` 第 7 節的實測紀錄，程式裡沒有對應的註解。
 
 **共通**
-- 證交所網站（`www.twse.com.tw`）對連續請求較敏感，`HttpClient` 對它的請求間隔是 2 秒，其他主機 1 秒；連線失敗或 HTTP 非 200 重試 2 次（`screener/data/providers/base.py`），每次請求的等待上限是 30 秒（`base.py:47`）。
+- 證交所網站（`www.twse.com.tw`）對連續請求較敏感，`HttpClient` 對它的請求間隔是 2 秒，其他主機 1 秒；連線失敗或 HTTP 非 200 重試 2 次（`screener/data/providers/base.py`）；`get_json` 遇到 HTTP 200 但內容空白時另外重試最多 6 次，每次多等 2、4、8、8、8、8 秒（2026-12-07 右側排程因 mis 連續回空白而中止之後加上），每次請求的等待上限是 30 秒（`base.py:47`）。
 - `get_json`（讀 JSON 的請求）另外把「HTTP 200 但內容空白（空字串或只有空白、換行）」當成連線失敗，照同樣的次數與間隔重試；重試用完仍是空白時丟 `ProviderError`，訊息寫明「回應內容空白」（`base.py:84-86`、`:93`）。不是空白、卻無法解析成 JSON 的內容仍是 `FormatError`，不重試。`get_text`（集保、期交所、公司清單）不做這個重試，這些來源對空內容各有自己的判斷（例如集保空內容是 `NoDataError`）。
 - 交易所對查不到的日期，可能回傳別天的資料。證交所檢查回應頂層的日期、櫃買檢查表格的日期、期交所檢查頁面上標示的資料日期，與請求日期不符就不寫入，避免把別天的資料存成請求日。
 - 「有資料列，但解析後一檔都沒留下」視為格式改變（`FormatError`），不當成假日。

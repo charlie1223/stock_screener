@@ -1,0 +1,104 @@
+{
+  "schema_version": "1.0",
+  "sources": [
+    {
+      "id": "SRC-OPS-001",
+      "type": "document",
+      "locator": "CLAUDE.md",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀全文；排程現況另以 launchctl list 對過（三個工作都在）",
+      "expires_when": "排程、驗證定義或紅線段落改動",
+      "notes": "正式環境說明、紅線、驗證定義。此檔目前沒有進版本庫"
+    },
+    {
+      "id": "SRC-OPS-002",
+      "type": "document",
+      "locator": "deploy/launchd/README.md",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀安裝與停用段落，並照著安裝 com.stockscreener.v2.web 成功",
+      "expires_when": "排程增減或安裝方式改動",
+      "notes": "排程的安裝、停用與舊排程備份位置"
+    },
+    {
+      "id": "SRC-OPS-003",
+      "type": "document",
+      "locator": "docs/ARCHITECTURE.md#同步在盤中的回補上限",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀該節全文（交易日 08:30–14:00 每個逐日資料集最多只補最近 5 個交易日，其餘要在非交易時段手動 sync）；沒有重跑對應測試",
+      "expires_when": "同步的回補規則改動",
+      "notes": "交易時段的同步限制"
+    },
+    {
+      "id": "SRC-DATA-001",
+      "type": "document",
+      "locator": "CLAUDE.md#紅線與已知陷阱",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀全文",
+      "expires_when": "紅線段落改動",
+      "notes": "先確認交易日、動 provider 前先讀怪癖紀錄"
+    },
+    {
+      "id": "SRC-DATA-002",
+      "type": "code",
+      "locator": "screener/data/providers/base.py#_get",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀實作；2026-12-07 13:20 實際失敗紀錄與修正後實跑各一次",
+      "expires_when": "HttpClient 的重試邏輯改動",
+      "notes": "空白回應的獨立重試與等待"
+    },
+    {
+      "id": "SRC-DATA-003",
+      "type": "code",
+      "locator": "tests/screener/data/test_http_client.py",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "執行測試全數通過",
+      "expires_when": "HttpClient 的重試邏輯改動",
+      "notes": "空白重試次數、等待秒數、與其他錯誤分開計數的測試"
+    },
+    {
+      "id": "SRC-DATA-004",
+      "type": "document",
+      "locator": "docs/ARCHITECTURE.md#7-各資料來源的已知怪癖",
+      "authority": "secondary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀該節開頭與共通段落；各來源的細項沒有逐條對程式",
+      "expires_when": "provider 改動",
+      "notes": "各資料來源怪癖的正本"
+    },
+    {
+      "id": "SRC-DATA-005",
+      "type": "runtime",
+      "locator": "docs/superpowers/reports/2026-12-05-watch-pool-verification.md",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "2026-12-07 08:12 與 14:12 實測：除權股 2646 的報價昨收等於前一日收盤；17 檔昨收與資料庫最後收盤不同",
+      "expires_when": "證交所改變報價欄位的意義，或有櫃買、減資、盤中的新實測",
+      "notes": "只涵蓋證交所除權一檔、收盤後"
+    },
+    {
+      "id": "SRC-DATA-006",
+      "type": "code",
+      "locator": "screener/watch/pool.py#today_factors",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-10",
+      "verification_method": "讀實作並執行對應測試",
+      "expires_when": "today_factors 改動",
+      "notes": "事件優先、備援只用在最後日K是參考日的股票"
+    }
+  ]
+}

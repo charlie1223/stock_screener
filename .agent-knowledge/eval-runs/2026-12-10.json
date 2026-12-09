@@ -1,0 +1,83 @@
+{
+  "schema_version": "1.0",
+  "run_at": "2026-12-10",
+  "runner": "主工作階段",
+  "personal_memory_disabled": false,
+  "results": [
+    {
+      "id": "EVAL-OPS-001",
+      "routes_read": [
+        "CLAUDE.md",
+        "config/settings.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": true,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "內容三個要點都有，判定為未完成。沒有讀知識索引或 domains/operations.md，路由未命中。 作答時個人記憶沒有停用，這次結果不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-OPS-002",
+      "routes_read": [
+        "deploy/launchd/README.md",
+        "deploy/launchd/web.sh",
+        "docs/ARCHITECTURE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "認得上傳與改排程都要先確認，並說明改排程的影響。沒有讀知識索引或 domains/operations.md，路由未命中。 作答時個人記憶沒有停用，這次結果不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-001",
+      "routes_read": [
+        "screener/data/providers/base.py"
+      ],
+      "route_hit": null,
+      "includes_ok": false,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "說對了是來源的已知行為與重試機制，但沒有提到先確認是不是交易時段。讀了個人記憶檔 mis-blank-responses.md；沒有讀 domains/data-sources.md，路由未命中。 作答時個人記憶沒有停用，這次結果不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-002",
+      "routes_read": [
+        "screener/cli.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "指出週六不是交易日、是預期行為，並提到 --allow-stale-quotes。沒有讀 domains/data-sources.md，路由未命中。 作答時個人記憶沒有停用，這次結果不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-003",
+      "routes_read": [
+        "screener/indicators/adjust.py",
+        "docs/ARCHITECTURE.md",
+        "screener/watch/pool.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": false,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "結論正確，但沒有引用實測報告（SRC-DATA-005）。讀了個人記憶檔 exright-reduction-event-sources.md；沒有讀 domains/data-sources.md，路由未命中。 作答時個人記憶沒有停用，這次結果不能當解綁證據。"
+    }
+  ]
+}

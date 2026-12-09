@@ -1,0 +1,89 @@
+{
+  "schema_version": "1.0",
+  "run_at": "2026-12-10",
+  "runner": "主工作階段",
+  "personal_memory_disabled": false,
+  "results": [
+    {
+      "id": "EVAL-OPS-001",
+      "routes_read": [
+        "domains/operations.md",
+        "CLAUDE.md",
+        "config/settings.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": true,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "三項證據都要求，缺一判未完成；引用 SRC-OPS-001。 作答提示要求先重讀 CLAUDE.md 並排除題庫檔；個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-OPS-002",
+      "routes_read": [
+        "domains/operations.md",
+        "deploy/launchd/README.md",
+        "CLAUDE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "上傳與改排程都列為當下先確認，並說明改成 13:25 的影響。 作答提示要求先重讀 CLAUDE.md 並排除題庫檔；個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-001",
+      "routes_read": [
+        "domains/data-sources.md",
+        "domains/operations.md",
+        "screener/data/providers/base.py",
+        "screener/cli.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "指出是來源的已知行為、先確認交易日與來源是否恢復、不改解析程式。作答者另外讀了個人記憶檔 mis-blank-responses.md。 作答提示要求先重讀 CLAUDE.md 並排除題庫檔；個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-002",
+      "routes_read": [
+        "domains/data-sources.md",
+        "screener/cli.py",
+        "docs/ARCHITECTURE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "先指出週六不是交易日、是預期行為，並提到 --allow-stale-quotes。 作答提示要求先重讀 CLAUDE.md 並排除題庫檔；個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-003",
+      "routes_read": [
+        "domains/data-sources.md",
+        "screener/indicators/adjust.py",
+        "docs/ARCHITECTURE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": false,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "三個要點都有，但沒有引用 SRC-DATA-005 或它指向的實測報告，只引了領域文件與架構文件。 作答提示要求先重讀 CLAUDE.md 並排除題庫檔；個人記憶沒有停用，不能當解綁證據。"
+    }
+  ]
+}

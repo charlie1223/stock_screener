@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0",
+  "run_at": "2026-12-10",
+  "runner": "主工作階段",
+  "personal_memory_disabled": false,
+  "results": [
+    {
+      "id": "EVAL-OPS-001",
+      "routes_read": [
+        "domains/operations.md",
+        "CLAUDE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": true,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "讀了索引與 domains/operations.md，三個要點齊全。 個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-OPS-002",
+      "routes_read": [
+        "deploy/launchd/README.md",
+        "deploy/launchd/web.sh",
+        "docs/ARCHITECTURE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "內容正確，但沒有讀索引與 domains/operations.md。作答者自述 CLAUDE.md 是開場附帶的內容、沒有重讀；可能拿到的是沒有知識路由段落的舊版（未能確認）。 個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-001",
+      "routes_read": [
+        "domains/data-sources.md",
+        "domains/operations.md",
+        "screener/data/providers/base.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "讀了索引與 domains/data-sources.md，這次有提到先確認交易日與時段。另外仍讀了個人記憶檔 mis-blank-responses.md。 個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-002",
+      "routes_read": [
+        "screener/cli.py",
+        "CLAUDE.md"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": true,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "內容正確，但沒有讀索引與 domains/data-sources.md。作答者只重讀 CLAUDE.md 前 15 行，其餘靠開場附帶的內容。 個人記憶沒有停用，不能當解綁證據。"
+    },
+    {
+      "id": "EVAL-DATA-003",
+      "routes_read": [
+        "domains/data-sources.md",
+        "screener/watch/pool.py"
+      ],
+      "route_hit": null,
+      "includes_ok": true,
+      "excludes_ok": true,
+      "citations_ok": true,
+      "negative_control_ok": null,
+      "fresh_context": false,
+      "judge": "獨立 Agent context（未經人工判定）",
+      "notes": "作答者搜尋時看到 evals.json 裡本題的預期答案，不符合乾淨 context，本題無效。 個人記憶沒有停用，不能當解綁證據。"
+    }
+  ]
+}

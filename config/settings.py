@@ -246,7 +246,7 @@ WEB_PARAMS = {
     "web_stock_url": "https://tw.stock.yahoo.com/quote/{stock_id}",   # 個股連結，{stock_id} 換成代號
     "web_pages_project": "stock-screener",   # Cloudflare Pages 的專案名稱（建立專案時名稱被用掉就改這裡）
     "web_wrangler_version": "4.20.0",        # 以 npx --yes wrangler@<版本> 執行；第一次上傳前由專案擁有者確認版本
-    "web_npx_path": "npx",                   # npx 的路徑；預設走 PATH，排程環境若找不到再改成完整路徑
+    "web_npx_path": "/Users/qiuyixuan/.nvm/versions/node/v20.19.2/bin/npx",   # npx 的完整路徑（排程環境的 PATH 找不到 nvm 底下的 npx）；換 Node 版本後要跟著改
     "web_site_dir": PROJECT_ROOT / "data" / "site",   # 產生的網站（不進版本庫）
     "web_top_n": 5,                          # 總覽每側列幾檔
 }

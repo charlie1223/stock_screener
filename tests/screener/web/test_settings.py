@@ -10,7 +10,7 @@ EXPECTED = {
     "web_stock_url": "https://tw.stock.yahoo.com/quote/{stock_id}",
     "web_pages_project": "stock-screener",
     "web_wrangler_version": "4.20.0",
-    "web_npx_path": "npx",
+    "web_npx_path": "/Users/qiuyixuan/.nvm/versions/node/v20.19.2/bin/npx",
     "web_site_dir": settings.PROJECT_ROOT / "data" / "site",
     "web_top_n": 5,
 }

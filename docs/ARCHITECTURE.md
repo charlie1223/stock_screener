@@ -11,7 +11,7 @@
 - 修改排程、`.env`，或刪除 `src/` 之前，仍然要先問專案擁有者。
 - 新舊程式共用同一份門檻設定 `config/settings.py`。
 - 觀察池（子專案 3，`screener.cli watch`）是獨立的指令，**沒有加進排程、也不發 Discord**，要等專案擁有者看過校準表、定下門檻之後才決定（設計文件 `docs/superpowers/specs/2026-12-05-watch-pool-design.md` 成功標準 8）。說明在第 5 節「觀察池」。
-- 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、建置、上傳）**還沒有安裝**，安裝前要再問專案擁有者；在那之前用手動指令更新網站。說明在第 5 節「網頁版」。
+- 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、建置、上傳）已在 2026-12-10 安裝（專案擁有者同意）；網址 stock-screener-arc.pages.dev。說明在第 5 節「網頁版」。
 
 ## 1. 這個專案在做什麼
 

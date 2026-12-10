@@ -63,7 +63,7 @@ def test_plist_runs_the_script_on_weekdays_at_13_30():
     with (LAUNCHD / "com.stockscreener.v2.web.plist").open("rb") as handle:
         plist = plistlib.load(handle)
     assert plist["Label"] == "com.stockscreener.v2.web"
-    assert plist["ProgramArguments"] == ["/bin/bash", "/Users/qiuyixuan/stock_screener/deploy/launchd/web.sh"]
+    assert plist["ProgramArguments"][-2:] == ["/bin/bash", "/Users/qiuyixuan/stock_screener/deploy/launchd/web.sh"]
     assert plist["WorkingDirectory"] == "/Users/qiuyixuan/stock_screener"
     assert plist["StartCalendarInterval"] == [{"Weekday": day, "Hour": 13, "Minute": 30} for day in range(1, 6)]
     assert plist["StandardOutPath"] == "/Users/qiuyixuan/stock_screener/logs/v2_web.log"

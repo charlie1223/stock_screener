@@ -6,6 +6,9 @@
 	<string>com.stockscreener.v2.web</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>/usr/bin/caffeinate</string>
+		<string>-i</string>
+		<string>-s</string>
 		<string>/bin/bash</string>
 		<string>/Users/qiuyixuan/stock_screener/deploy/launchd/web.sh</string>
 	</array>

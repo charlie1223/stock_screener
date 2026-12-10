@@ -11,7 +11,6 @@
 |---|---|---|---|
 | 排程 | `com.stockscreener.v2.left`／`right` | `deploy/launchd/` | 交易日 13:15／13:20 選股並發 Discord |
 | 排程 | `com.stockscreener.v2.web` | `deploy/launchd/web.sh` | 交易日 13:30 觀察池 → 建置 → 上傳網站 |
-| 排程 | `com.stockscreener.v2.awake` | `deploy/launchd/` | 交易日 13:15 到 14:00 讓電腦保持清醒 |
 | CLI | `web publish` | `screener/web/publish.py` | 把 `data/site/` 上傳到公開網址 |
 
 ## Current Rules
@@ -61,7 +60,7 @@
 - [ ] 上述授權分級目前只是文字規則，沒有 hook 或權限設定在機制上擋住（尚未機制化）。
 - [ ] `CLAUDE.md` 沒有進版本庫，換一台電腦或重新 clone 會失去核心契約。
 - [ ] 13:20 右側若跑太久，可能和 13:30 的觀察池同時寫資料庫；還沒有實測過。
-- [ ] 排程跑在筆電上，電腦睡著時不會準時執行（2026-12-10 闔蓋一整天，左側 15:45 才跑完、Discord 沒發出去）。已用 `caffeinate` 包住三個工作，並加裝 13:15 到 14:00 的防睡排程 `com.stockscreener.v2.awake`；喚醒設定與還沒實測的部分見 `deploy/launchd/README.md` 的「電腦睡眠」。
+- [ ] 排程跑在筆電上，電腦睡著時不會準時執行（2026-12-10 闔蓋一整天，左側 15:45 才跑完、Discord 沒發出去）。已用 `caffeinate` 包住三個工作；喚醒設定與還沒解決的部分見 `deploy/launchd/README.md` 的「電腦睡眠」。
 
 ## Sources
 

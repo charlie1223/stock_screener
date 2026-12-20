@@ -65,7 +65,7 @@ def _is_pre_open_element(item: dict) -> bool:
 
 def _raise_if_pre_open(items: list) -> None:
     """回應中除了不認得代號的佔位元素以外，每個元素都是開盤前的形狀時丟 MarketNotOpenError。
-    開盤前元素與正常元素混在一起時不丟，交給 parse_quotes 依缺少欄位丟 FormatError（不認得的形狀要明確報錯）。"""
+    開盤前元素與正常元素混在一起時不丟，parse_quotes 把開盤前的那幾個元素當成沒有報價。"""
     elements = [item for item in items if not (isinstance(item, dict) and _is_unknown_code_placeholder(item))]
     if not elements or not all(isinstance(item, dict) and _is_pre_open_element(item) for item in elements):
         return
@@ -99,7 +99,10 @@ def parse_quotes(payload: dict) -> tuple[pd.DataFrame, set[str]]:
     - market 依 ex 決定（tse→TWSE、otc→TPEX），舊程式依呼叫的分支寫死。
     - 缺少必要鍵丟 FormatError（舊程式用預設值或略過）；唯一例外是 mis 對不認得代號回的
       佔位元素（見 _is_unknown_code_placeholder），略過不算格式錯誤（舊程式 :192 也略過）。
-    - 佔位元素以外的元素全部是開盤前的形狀（見 _is_pre_open_element）時丟 MarketNotOpenError，不是格式錯誤。"""
+    - 佔位元素以外的元素全部是開盤前的形狀（見 _is_pre_open_element）時丟 MarketNotOpenError，不是格式錯誤。
+    - 只有部分元素是開盤前的形狀時，略過那些元素（該股沒有報價，也不計入日期集合）：依 2026-12-16 的
+      排程 log，盤中報錯的只有 6957 一檔（當天沒有日K），舊規則當成格式錯誤，左右側排程整次中止。
+      只缺 o、h、l、v 其中幾個、或還缺其他鍵的元素仍是格式錯誤。"""
     if not isinstance(payload, dict) or not isinstance(payload.get("msgArray"), list):
         raise FormatError(f"{SOURCE} 回應缺少 msgArray")
     _raise_if_pre_open(payload["msgArray"])
@@ -107,7 +110,7 @@ def parse_quotes(payload: dict) -> tuple[pd.DataFrame, set[str]]:
     for item in payload["msgArray"]:
         if not isinstance(item, dict):
             raise FormatError(f"{SOURCE} msgArray 元素不是物件：{item!r}")
-        if _is_unknown_code_placeholder(item):
+        if _is_unknown_code_placeholder(item) or _is_pre_open_element(item):
             continue
         missing = [key for key in REQUIRED_KEYS if key not in item]
         if missing:
@@ -150,12 +153,12 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes:
       只有部分批次回空則丟 ProviderError，列出回空的批次（從 1 起算）與其請求檔數。
     - 所有批次回應的 d 必須是同一天，否則丟 FormatError；該日即 session_date。
     - 只保留該批有請求的代號（回應若夾帶未請求的股票不收）。
-    - 個別股票沒有報價（停牌、被解析規則捨棄）屬正常，列在 Quotes.missing_ids。
+    - 個別股票沒有報價（停牌、盤中仍是開盤前的形狀、被解析規則捨棄）屬正常，列在 Quotes.missing_ids。
 
     Raises：
         ValueError：stocks 的 market 不是 TWSE 或 TPEX（呼叫端輸入錯誤，不是資料來源錯誤）。
         NoDataError：所有批次都沒有元素，或所有元素都被解析規則捨棄。
-        MarketNotOpenError：某批回應是開盤前的形狀（從該批直接往上丟，不再請求後面的批次）。
+        MarketNotOpenError：某批回應的元素全部是開盤前的形狀（從該批直接往上丟，不再請求後面的批次）。
         ProviderError：部分批次回空，或某批請求失敗。
         FormatError：回應格式不符或各批日期不一致。"""
     pairs, seen = [], set()

@@ -257,13 +257,40 @@ def test_pre_open_response_raises_market_not_open(load):
     assert "尚未" in str(info.value)
 
 
-def test_pre_open_element_mixed_with_normal_elements_is_a_format_error(load):
+# 2026-12-16 13:15 與 13:20 的排程：全市場只有 6957 一檔的元素缺 o、h、l、v（當天沒有日K），
+# 舊規則把它當格式錯誤，左右側整次中止、沒有名單。盤中個別股票仍是開盤前的形狀，視為該股沒有報價。
+def _halted(load, stock_id="4305"):
+    """開盤前樣本中未經修改的一個元素（d 是 20261203，和 quotes.json 的 20261202 不同天）。"""
+    return next(item for item in load("quotes_pre_open_0822")["msgArray"] if item.get("c") == stock_id)
+
+
+def test_pre_open_element_mixed_with_normal_elements_is_skipped(load):
+    expected, expected_dates = realtime.parse_quotes(load("quotes"))
     payload = load("quotes")
-    pre_open = next(item for item in load("quotes_pre_open_0822")["msgArray"] if item.get("c") == "2330")
-    payload["msgArray"].append(pre_open)
-    with pytest.raises(FormatError, match="o、h、l、v") as info:
+    payload["msgArray"].insert(1, _halted(load))
+    frame, dates = realtime.parse_quotes(payload)
+    pd.testing.assert_frame_equal(frame, expected)       # 其他股票的報價完全不受影響
+    assert "4305" not in set(frame["stock_id"])
+    assert dates == expected_dates == {SESSION_COMPACT}  # 沒有報價的元素不決定交易日
+
+
+def test_fetch_quotes_lists_a_stock_still_in_pre_open_shape_as_missing(load):
+    payload = load("quotes")
+    payload["msgArray"].append(_halted(load))
+    stocks = pd.concat([STOCKS, pd.DataFrame({"stock_id": ["4305"], "market": ["TPEX"]})], ignore_index=True)
+    quotes = realtime.fetch_quotes(FakeClient([payload]), stocks)
+    assert quotes.session_date == SESSION_ISO
+    assert quotes.missing_ids == ("4305",)
+    assert sorted(quotes.frame["stock_id"]) == sorted(STOCKS["stock_id"])
+
+
+def test_skipping_applies_only_to_the_exact_pre_open_shape(load):
+    payload = load("quotes")
+    odd = dict(_halted(load))
+    odd["v"] = "0"                   # 只缺 o、h、l：不是開盤前的形狀，仍是不認得的格式
+    payload["msgArray"].append(odd)
+    with pytest.raises(FormatError, match="o、h、l（代號 '4305'）"):
         realtime.parse_quotes(payload)
-    assert not isinstance(info.value, realtime.MarketNotOpenError)
 
 
 def test_element_missing_only_open_is_a_format_error(load):

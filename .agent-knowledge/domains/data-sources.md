@@ -31,6 +31,13 @@
 - 來源：`SRC-DATA-002`、`SRC-DATA-003`
 - 驗證：`EVAL-DATA-001`
 
+### 盤中個別股票沒有開高低量，是該股沒有報價
+
+- 規則：mis 回應裡個別股票的元素缺 `o`、`h`、`l`、`v` 四個鍵（開盤前的形狀）、其他股票正常時，只當作那一檔沒有報價，列入 `missing_ids`，選股照常進行。看到執行紀錄的 `missing_ids` 多了一檔，不是程式錯。整批都是這種形狀才是「尚未開盤」。
+- 適用：`parse_quotes`、`fetch_quotes`。
+- 例外：只缺其中幾個鍵、或還缺別的鍵，仍是格式錯誤，要中止並查原因。
+- 來源：`SRC-DATA-007`、`SRC-DATA-004`；事件經過在 `docs/ARCHITECTURE.md` 第 7 節「即時報價」（2026-12-16 左右側排程因 6957 一檔而中止）。
+
 ### 動 provider 之前先讀怪癖清單
 
 - 規則：改 `screener/data/providers/` 之前先讀 `docs/ARCHITECTURE.md` 第 7 節對應的來源；改完不能只跑單元測試，要實際打一次來源看回應。
@@ -57,4 +64,4 @@
 
 ## Sources
 
-- `SRC-DATA-001`～`SRC-DATA-006`（見 `sources.json`）
+- `SRC-DATA-001`～`SRC-DATA-007`（見 `sources.json`）

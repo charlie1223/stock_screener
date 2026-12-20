@@ -99,6 +99,17 @@
       "verification_method": "讀實作並執行對應測試",
       "expires_when": "today_factors 改動",
       "notes": "事件優先、備援只用在最後日K是參考日的股票"
+    },
+    {
+      "id": "SRC-DATA-007",
+      "type": "code",
+      "locator": "tests/screener/data/test_realtime.py",
+      "authority": "primary",
+      "status": "verified",
+      "verified_at": "2026-12-20",
+      "verification_method": "執行測試全數通過。2026-12-20 另做過一次性的對照（原始回應沒有留存，不能重跑）：當天抓到的全市場回應 21 批，修改前後解析結果相同；在那批回應上拿掉 6957 的開高低量，修改前丟出與 2026-12-16 排程 log 相同的錯誤訊息",
+      "expires_when": "screener/data/providers/realtime.py 的解析規則改動",
+      "notes": "盤中個別股票仍是開盤前形狀時略過該股的規則與測試"
     }
   ]
 }

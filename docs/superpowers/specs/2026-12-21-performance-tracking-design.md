@@ -49,10 +49,12 @@
 - `stale_quotes` 是 false。
 - `exit_code` 是 0 或 5（5 是同步有缺漏但選股完成；其他結束碼代表沒有選股結果）。
 - `mode` 是 `left` 或 `right`，`session_date` 是 `YYYY-MM-DD`。
-- `files.final_csv` 是單純的檔名（不含路徑分隔符號）且檔案讀得到。
+- `files` 是物件，`files.final_csv` 是單純的檔名（不含路徑分隔符號）、檔案讀得到，而且解析（含符號連結）後仍在同一個日期資料夾底下。
 
-同一個 `session_date`、同一個 `mode` 有多份合格紀錄時，**只取 `as_of` 最早的那一份**。理由：最早的那份是排程當下
-真的發出去的名單；之後的補跑是事後重算。
+同一個 `session_date`、同一個 `mode` 有多份合格紀錄時，**優先取 `notify.requested` 是 true 的紀錄中 `as_of` 最早的一份
+（排程跑的那份）；沒有任何一份是 true 時才取全部之中 `as_of` 最早的一份**。`notify` 缺少或不是物件視為 false（不算壞檔）。
+理由：排程一律帶 `--notify`，手動測試不帶；這樣盤中手動測試不會取代排程發出去的名單。在 true 之中取最早的，
+是因為之後的補跑是事後重算。
 
 採用的那份如果 `as_of` 的時間在 `perf_late_time`（13:30）或之後，標記為「收盤後」（`late = true`）。
 深夜的手動補跑和排程延遲到收盤後才跑的都算。這種紀錄照樣列出、照樣計入統計，但在清單上要看得出來：
@@ -62,7 +64,7 @@
 `price` 不是正數或讀不到時，那一筆的「選股價」報酬全部是無資料，「隔日開盤」報酬照算。
 
 警告只給壞掉的檔案：JSON 讀不到或不是物件、缺 `mode`／`session_date`／`as_of`／`files.final_csv` 或格式不對、
-`final_csv` 帶路徑、CSV 讀不到或缺欄位。警告訊息只含日期資料夾名稱與檔名，不含路徑，不中止。
+`files` 不是物件、`final_csv` 帶路徑或指到資料夾以外、CSV 讀不到或缺欄位。單一份紀錄處理時的任何意外（含 JSON 巢狀過深）也只記一條警告「讀取失敗（例外類別名稱）」並繼續。警告訊息只含日期資料夾名稱與檔名，不含路徑，不中止。
 依規則本來就不採用的紀錄（`schema_version` 不是 2、`stale_quotes` 不是 false、`exit_code` 不是 0 或 5）安靜略過、
 不出警告：它們是預期中的情況（舊版紀錄、手動用 `--allow-stale-quotes` 的測試），每次都警告只會越積越多。
 
@@ -108,7 +110,7 @@ D 本身不在日曆上（當天日線還沒入庫，或資料夾是非交易日
 - `avg_net`：`avg` 減 `perf_cost_pct`。
 - `small_sample`：`count` 小於 `perf_min_sample` 時為 true。
 
-`count` 是 0 時，其他數字都是 null。「至今」不進彙總（每筆持有天數不同，平均沒有意義）。
+`count` 是 0 時 `wins` 是 0，其餘數字都是 null。「至今」不進彙總（每筆持有天數不同，平均沒有意義）。
 
 `perf_cost_pct` 預設 0.585：買賣手續費各 0.1425%（未打折）加賣出證交稅 0.3%。
 
@@ -253,7 +255,7 @@ D 本身不在日曆上（當天日線還沒入庫，或資料夾是非交易日
   - `next_open` 的進場日 D+1 剛好是除息日（開盤價已經是除息後，不調整）；
   - D 不在日曆上的兩種情況；
   - 同一檔在不同天各被選一次，互不影響。
-- `summarize`：勝的門檻是大於成本（報酬等於 0.585 不算勝）；`count` 0 時其他欄位為 null；`small_sample`；左右側都有列。
+- `summarize`：勝的門檻是大於成本（報酬等於 0.585 不算勝）；`count` 0 時 `wins` 為 0、其餘欄位為 null；`small_sample`；左右側都有列。
 - `tests/screener/reports/test_performance.py`：文件結構、CSV 欄位與留空規則、寫檔中途失敗時舊檔不變且沒有殘留暫存檔、終端機輸出含樣本太少的提醒。
 - `tests/screener/test_cli.py`：`perf` 不建立 `HttpClient`、資料庫不存在回 1 且不建立檔案、正常時寫出兩個檔案回 0、沒有選股回 0。
 - `tests/screener/web/`：`load_performance` 的各種壞檔、`public_performance` 丟掉允許清單以外的鍵與 `warnings`、

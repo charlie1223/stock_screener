@@ -11,7 +11,8 @@
 - 修改排程、`.env`，或刪除 `src/` 之前，仍然要先問專案擁有者。
 - 新舊程式共用同一份門檻設定 `config/settings.py`。
 - 觀察池（子專案 3，`screener.cli watch`）是獨立的指令，**沒有加進排程、也不發 Discord**，要等專案擁有者看過校準表、定下門檻之後才決定（設計文件 `docs/superpowers/specs/2026-12-05-watch-pool-design.md` 成功標準 8）。說明在第 5 節「觀察池」。
-- 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、建置、上傳）已在 2026-12-10 安裝（專案擁有者同意）；網址 stock-screener-arc.pages.dev。說明在第 5 節「網頁版」。
+- 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、績效、建置、上傳）已在 2026-12-10 安裝（專案擁有者同意）；網址 stock-screener-arc.pages.dev。說明在第 5 節「網頁版」。
+- 績效追蹤（`screener.cli perf`）把每天選出的股票接上日線，算之後 1、3、5、10 個交易日的報酬與勝率，寫成 `data/output_v2/performance.json`、`performance.csv`，網頁版多一頁「績效」。13:30 的排程在觀察池之後、建置之前跑它。說明在第 5 節「績效追蹤」。
 
 ## 1. 這個專案在做什麼
 
@@ -458,6 +459,61 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 17. 備援係數（報價昨收 ÷ 資料庫最後收盤）在參考日落後 session 超過一個交易日時（例如 `--skip-sync`、資料庫舊了幾天），會把一般漲跌當成還原係數，扭曲回檔狀況。2026-12-07 的限縮（只用在最後日K是參考日的股票）擋不住這種情況，因為參考日本身就落後。
 18. 回檔狀況只是描述，沒有回測過哪一種狀況之後比較好；2026-12-06 實測只看到兩個比較穩定的現象（高點沒有爆量的之後明顯較差、低點貼 60 日線的之後跌幅最小），見設計文件第 14 節。
 
+### 績效追蹤
+
+回答「選出來的股票之後有沒有漲」（設計文件 `docs/superpowers/specs/2026-12-21-performance-tracking-design.md`）。它是獨立的計算，不改左右側選股、大盤環境與觀察池的任何輸出，不連網、不同步、不發 Discord，也不寫資料庫。
+
+#### 指令
+
+```bash
+venv/bin/python -m screener.cli perf
+```
+
+| 結束碼 | 意思 |
+|---|---|
+| 0 | 完成；沒有任何選股也算完成，照樣寫出空的檔案 |
+| 1 | 本機資料庫不存在（不會建立它）、計算失敗或寫檔失敗；舊檔保持原樣 |
+
+#### 資料流向
+
+`screener/perf/picks.py` 讀 `data/output_v2/<日期>/run_{left|right}_HHMMSS.json` 與它 `files.final_csv` 指到的名單，整理出每天每側選了哪些股票與當時的價格 → `screener/perf/returns.py` 用資料庫的 `daily_bars` 與 `price_events` 算報酬並彙總（純函式，不做 I/O）→ `screener/reports/performance.py` 寫出 `performance.json`、`performance.csv` 與終端機表格。兩個檔案寫在 `data/output_v2/` 根目錄，不在日期資料夾裡，網頁的日期列表不會把它當成一天。參數在 `config/settings.py` 的 `PERF_PARAMS`（不在 `SCREENING_PARAMS` 裡）：`perf_horizons`（1、3、5、10）、`perf_cost_pct`（0.585）、`perf_late_time`（13:30）、`perf_min_sample`（20）。
+
+#### 哪些選股算數
+
+一份執行紀錄要 `schema_version` 是 2、`stale_quotes` 是 false、`exit_code` 是 0 或 5，才採用。同一個選股日、同一側有多份時只取 `as_of` 最早的一份，因為那是排程當下真的發出去的名單。執行時間在 13:30 或之後的標「收盤後」：它的選股價其實是收盤價，當下買不到；照樣列出、照樣計入統計。依規則不採用的紀錄安靜略過；壞掉的檔案（JSON 讀不到、缺欄位、名單 CSV 讀不到等）略過並寫進 `performance.json` 的 `warnings`，警告只含日期資料夾與檔名。
+
+#### 報酬怎麼算
+
+交易日曆是 `daily_bars` 出現過的所有日期。選股日 D 之後第 N 個日期記作 D+N。出場價一律是該股在 D+N 的收盤價；另有一欄「至今」，出場價是日曆最後一天的收盤價（不進彙總，因為每筆持有天數不同）。
+
+| 進場價 | 代號 | 進場價 | 進場日 |
+|---|---|---|---|
+| 選股價 | `pick` | 名單 CSV 的 `price`（13:15、13:20 當下的成交價） | D |
+| 隔日開盤 | `next_open` | 該股在 D+1 的開盤價 | D+1 |
+
+報酬（%）＝（出場價 ÷（進場價 × 係數）－ 1）× 100。係數是進場日之後（不含）到出場日（含）之間所有除權息、減資事件係數的乘積（用 `screener/indicators/adjust.py` 的 `event_factors`），沒有事件是 1。每一格有三種狀態：`ok`、`pending`（日曆上還沒有那一天）、`missing`（該股那天沒有日線，或進場價不是正數）。
+
+#### 彙總與勝的定義
+
+依側（左、右）× 進場價 × 期間各一列，只計狀態是 `ok` 的格子：筆數、勝場數、勝率、平均、中位數、最高、最低、扣成本後平均。**報酬大於 `perf_cost_pct`（0.585%）才算勝**，也就是扣掉買賣手續費各 0.1425% 與賣出證交稅 0.3% 之後還是正的；平均、中位數、最高、最低都是未扣成本的數字。筆數少於 `perf_min_sample` 時標 `small_sample`，網頁與終端機都會提醒樣本太少。
+
+#### 輸出
+
+`performance.json`（`schema_version` 1）有 `generated_at`、`data_through`（日曆最後一天）、`params`、`summary`、`picks`（日期新的在前）、`warnings`。`performance.csv` 一筆選股一列，報酬欄位只有狀態是 `ok` 才有數字，編碼 UTF-8 with BOM。兩個檔案先寫暫存檔、都寫好才改名，失敗時舊檔保持原樣。網頁版讀 `performance.json` 做成 `perf.html`，不公開 `warnings`。
+
+#### 排程
+
+13:30 的 `deploy/launchd/web.sh` 依序跑觀察池、績效、建置網站、上傳網站；績效失敗只印出結束碼，照樣建置與上傳。13:15 的左側會先同步到前一個交易日的日線，所以 13:30 算績效時資料到前一個交易日，當天選的股票要到隔天才有第一個數字。
+
+#### 已知限制
+
+- 樣本累積很慢（2026-12-03 到 12-21 右側 16 筆、左側 0 筆），勝率在筆數少的時候沒有統計意義。
+- 「選股價」是 13:15、13:20 當下的成交價，實際下單不一定買得到；漲停鎖住的股票尤其如此。
+- 報酬只調整除權息與減資，沒有扣滑價；成本用固定的 0.585%。
+- 同一檔連續幾天被選到會各算一筆，彼此的報酬高度相關。
+- 該股在 D+N 當天沒有日線時那一格是無資料，不會改抓前後一天。
+- 排程沒跑或失敗的日子（例如 2026-12-16）沒有紀錄，也就沒有選股可以追蹤。
+
 ### 網頁版
 
 `screener.cli web` 把 `data/output_v2/` 裡每天已經寫好的輸出做成一個手機可以看的靜態網站（設計文件 `docs/superpowers/specs/2026-12-07-web-design.md`）。它不重算任何東西、不讀資料庫；`run`、`market`、`watch` 的行為與輸出不受影響。
@@ -482,11 +538,11 @@ venv/bin/python -m screener.cli web publish               # 上傳 data/site/ �
 
 #### 讀哪些檔
 
-每天的資料夾裡：每個模式最晚的一份執行紀錄 `run_<模式>_HHMMSS.json`（只接受 `schema_version` 2）與它的 `files.final_csv` 指到的名單 CSV（只接受同一個資料夾裡的檔名）、`market_env.json`、`foreign_sentiment.csv`、`watch_pool.json`（只接受 `schema_version` 3）。趨勢圖用最新一個有 `market_env.csv` 的資料夾裡的那一份，舊日期的頁面只畫到那一天為止。只產生最近 `web_history_days`（60）個日期資料夾的頁面。缺檔的那一塊顯示「這一天沒有……」，壞掉或版本不支援的顯示原因，其他照常；`web build` 會印出警告（只有日期與檔名，沒有路徑）。
+每天的資料夾裡：每個模式最晚的一份執行紀錄 `run_<模式>_HHMMSS.json`（只接受 `schema_version` 2）與它的 `files.final_csv` 指到的名單 CSV（只接受同一個資料夾裡的檔名）、`market_env.json`、`foreign_sentiment.csv`、`watch_pool.json`（只接受 `schema_version` 3）。另外讀 `data/output_v2/performance.json`（只接受 `schema_version` 1；不存在或壞掉時績效頁顯示「還沒有績效資料」，建置照樣成功）。趨勢圖用最新一個有 `market_env.csv` 的資料夾裡的那一份，舊日期的頁面只畫到那一天為止。只產生最近 `web_history_days`（60）個日期資料夾的頁面。缺檔的那一塊顯示「這一天沒有……」，壞掉或版本不支援的顯示原因，其他照常；`web build` 會印出警告（只有日期與檔名，沒有路徑）。
 
 #### 頁面
 
-`index.html`（最新一天的總覽）、`days.html`（日期列表），以及每一天 `d/<YYYYMMDD>/` 底下的 `index.html`（總覽）、`left.html`、`right.html`、`watch.html`、`market.html`，加上 `static/site.css`、`static/site.js`、`robots.txt`、`_headers`。連結都是相對路徑，直接用檔案開啟也能看。分頁與觀察池的篩選、排序靠 JavaScript；沒有 JavaScript 時內容照樣全部顯示。大盤頁只呈現數字，不加燈號或結論文字；觀察池的地方都標「門檻尚未定案」。
+`index.html`（最新一天的總覽）、`days.html`（日期列表），以及每一天 `d/<YYYYMMDD>/` 底下的 `index.html`（總覽）、`left.html`、`right.html`、`watch.html`、`market.html`，另有站台根目錄的 `perf.html`（績效頁，不分日期；每一頁的導覽都有連結），加上 `static/site.css`、`static/site.js`、`robots.txt`、`_headers`。連結都是相對路徑，直接用檔案開啟也能看。分頁與觀察池的篩選、排序靠 JavaScript；沒有 JavaScript 時內容照樣全部顯示。大盤頁只呈現數字，不加燈號或結論文字；觀察池的地方都標「門檻尚未定案」。
 
 #### 公開時的保護
 
@@ -502,7 +558,7 @@ venv/bin/python -m screener.cli web publish               # 上傳 data/site/ �
 
 #### 排程（還沒有安裝）
 
-原稿 `deploy/launchd/com.stockscreener.v2.web.plist`：週一到週五 13:30 執行 `deploy/launchd/web.sh`，依序跑 `watch`（不加 `--notify`）、`web build`、`web publish`。`watch` 失敗（例如休市日）仍然建置；建置失敗就不上傳。安裝與停用方式在 `deploy/launchd/README.md`，**安裝前要再問專案擁有者**。
+原稿 `deploy/launchd/com.stockscreener.v2.web.plist`：週一到週五 13:30 執行 `deploy/launchd/web.sh`，依序跑 `watch`（不加 `--notify`）、`perf`、`web build`、`web publish`。`watch`、`perf` 失敗（例如休市日的 `watch`）仍然建置；建置失敗就不上傳。安裝與停用方式在 `deploy/launchd/README.md`，**安裝前要再問專案擁有者**。
 
 #### 第一次上傳前要做的設定（專案擁有者）
 
@@ -663,7 +719,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 venv/bin/python -m pytest tests/ -q
 ```
 
-測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`、`web/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`，網頁的在 `tests/screener/web/helpers.py`）；`tests/deploy/` 用假的 python 檢查排程原稿 `deploy/launchd/web.sh` 與 plist；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
+測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`、`web/`、`perf/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`，網頁的在 `tests/screener/web/helpers.py`）；`tests/deploy/` 用假的 python 檢查排程原稿 `deploy/launchd/web.sh` 與 plist；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
 
 ### 等價測試是什麼
 
@@ -724,4 +780,4 @@ venv/bin/python scripts/replay_run.py compare <資料夾 A>/<YYYYMMDD> <資料�
   - 過去某一天一直抓取失敗時，每次執行都會重抓，所以結束碼 5 與警示會天天出現，直到那天的資料補齊為止。
   - 加 `--skip-sync` 時，資料庫已經好幾天沒有同步也不會被發現（執行紀錄只記錄「略過同步」）。
 - 估值（`valuation()`）與月營收（`revenue()`）沒有過期檢查，理由見第 5 節「過期的資料」。
-- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後；網頁版的列在第 5 節「網頁版」的最後。
+- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後；績效追蹤的列在第 5 節「績效追蹤」的最後；網頁版的列在第 5 節「網頁版」的最後。

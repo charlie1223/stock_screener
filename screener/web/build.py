@@ -35,6 +35,19 @@ def find_sensitive(root: Path) -> list[tuple[str, str]]:
     return hits
 
 
+def _render_performance(output_root: Path, site: render.Site, warn: Callable[[str], None]) -> str:
+    """績效頁：載入、公開轉換、排版任何一步失敗都改用「還沒有績效資料」的頁面，不讓整個建置失敗（警告只有例外類別名稱）。"""
+    try:
+        perf_warnings: list[str] = []
+        performance = load.load_performance(output_root, perf_warnings)
+        for message in perf_warnings:
+            warn(message)
+        return render.render_performance(public.public_performance(performance), site=site)
+    except Exception as exc:
+        warn(f"績效：這一頁無法產生（{type(exc).__name__}），顯示為還沒有績效資料")
+        return render.render_performance({"status": "broken", "version": None}, site=site)
+
+
 def _render_all(output_root: Path, days: list[str], site: render.Site,
                 echo: Callable[[str], None]) -> dict[str, str]:
     """所有頁面：{相對路徑: HTML}。讀檔與允許清單的警告都印出來（只有日期與檔名，沒有路徑）。"""
@@ -63,12 +76,7 @@ def _render_all(output_root: Path, days: list[str], site: render.Site,
         pages[folder + "market.html"] = render.render_market(data, history, nav=nav, site=site)
     latest_nav = {"prev": days[-2] if len(days) > 1 else None, "next": None}
     pages["index.html"] = render.render_overview(loaded[days[-1]], nav=latest_nav, site=site, root="")
-    perf_warnings: list[str] = []
-    performance = load.load_performance(output_root, perf_warnings)
-    for message in perf_warnings:
-        warn(message)
-    pages["perf.html"] = render.render_performance(
-        public.public_performance(performance), site=site)
+    pages["perf.html"] = _render_performance(output_root, site, warn)
     pages["days.html"] = render.render_days([render.day_summary(loaded[day]) for day in days], site=site)
     return pages
 

@@ -5,7 +5,7 @@
 {% if not usable %}
 <p class="empty">還沒有績效資料</p>
 {% else %}
-<p class="muted">資料到 {{ data_through }}｜報酬未扣成本｜勝率以高於來回成本 {{ cost }}% 為勝｜不是投資建議</p>
+<p class="muted">資料到 {{ data_through }}｜報酬未扣成本｜{% if cost %}勝率以高於來回成本 {{ cost }}% 為勝{% else %}勝率以高於來回交易成本為勝{% endif %}｜不是投資建議</p>
 {% for table in tables %}
 <h2>{{ table.label }}</h2>
 <div class="scroll">
@@ -19,7 +19,7 @@
 </table>
 </div>
 {% if table.small %}
-<p class="muted">筆數少於 {{ min_sample }}，勝率僅供參考</p>
+<p class="muted">{% if min_sample %}筆數少於 {{ min_sample }}，勝率僅供參考{% else %}筆數太少，勝率僅供參考{% endif %}</p>
 {% endif %}
 {% endfor %}
 {% for list in lists %}

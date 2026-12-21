@@ -553,9 +553,10 @@ def render_performance(perf: dict, *, site: Site) -> str:
         return _page("perf.html", title="績效", root="", site=site, current="perf", usable=False)
     horizons = _perf_horizons(perf)
     cost = perf["params"]["cost_pct"]
+    min_sample = perf["params"]["min_sample"]
     return _page(
         "perf.html", title="績效", root="", site=site, current="perf", usable=True, horizons=horizons,
-        data_through=perf["data_through"] or DASH, cost=DASH if cost is None else f"{cost:g}",
-        min_sample=perf["params"]["min_sample"], tables=perf_summary_tables(perf, horizons),
+        data_through=perf["data_through"] or DASH, cost=None if cost is None else f"{cost:g}",
+        min_sample=min_sample if isinstance(min_sample, int) and min_sample > 0 else None, tables=perf_summary_tables(perf, horizons),
         lists=[{"label": entry_label, "rows": perf_pick_table(perf, entry, horizons)} for entry, entry_label in PERF_ENTRIES],
         has_picks=bool(perf["picks"]))

@@ -109,3 +109,18 @@ def test_malformed_returns_do_not_break_rendering():
 def test_ok_cell_without_value_is_dash():
     html = _html(perf_document(picks=[pick_row(returns=returns(pick={"1": cell(None, "ok")}))]))
     assert "<table" in html and "nan" not in html.lower()
+
+
+def test_missing_min_sample_does_not_print_none():
+    document = perf_document()
+    for bad in (None, 0, -3, "20", True):
+        document["params"]["min_sample"] = bad
+        html = _html(document)
+        assert "筆數太少，勝率僅供參考" in html and "None" not in html and "筆數少於" not in html
+
+
+def test_missing_cost_does_not_print_none():
+    document = perf_document()
+    document["params"]["cost_pct"] = None
+    html = _html(document)
+    assert "勝率以高於來回交易成本為勝" in html and "None" not in html and "—%" not in html

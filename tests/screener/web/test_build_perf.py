@@ -93,3 +93,32 @@ def test_warnings_in_performance_json_never_reach_the_site(tmp_path):
     site = tmp_path / "site"
     assert _build(output, site) == 0
     assert "名單讀不到" not in "".join(p.read_text(encoding="utf-8") for p in site.rglob("*.html"))
+
+
+def _huge(document, where):
+    big = 10 ** 400
+    if where == "cost":
+        document["params"]["cost_pct"] = big
+    elif where == "price":
+        document["picks"][0]["price"] = big
+    elif where == "value":
+        document["picks"][0]["returns"]["pick"]["1"]["value"] = big
+    else:
+        document["summary"][0]["avg"] = big
+        document["summary"][0]["count"] = 3
+    return document
+
+
+def test_performance_page_failure_does_not_fail_the_build(tmp_path):
+    import json
+    for where in ("cost", "price", "value", "avg"):
+        output = _two_days(tmp_path / where)
+        (output / "performance.json").write_text(json.dumps(_huge(perf_document(), where)), encoding="utf-8")
+        site = tmp_path / where / "site"
+        messages = []
+        assert _build(output, site, messages) == 0, where
+        html = (site / "perf.html").read_text(encoding="utf-8")
+        assert "還沒有績效資料" in html and "<table" not in html
+        assert (site / "d/20261204/left.html").is_file() and (site / "index.html").is_file()
+        assert any("績效" in m and "OverflowError" in m for m in messages)
+        assert not any("10" * 20 in m or "/Users" in m for m in messages)

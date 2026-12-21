@@ -507,7 +507,7 @@ venv/bin/python -m screener.cli perf
 
 #### 已知限制
 
-- 樣本累積很慢（2026-12-03 到 12-21 右側 16 筆、左側 0 筆），勝率在筆數少的時候沒有統計意義。
+- 樣本累積很慢（2026-12-03 到 12-21 右側 15 筆、左側 0 筆），勝率在筆數少的時候沒有統計意義。
 - 「選股價」是 13:15、13:20 當下的成交價，實際下單不一定買得到；漲停鎖住的股票尤其如此。
 - 報酬只調整除權息與減資，沒有扣滑價；成本用固定的 0.585%。
 - 同一檔連續幾天被選到會各算一筆，彼此的報酬高度相關。
@@ -556,9 +556,9 @@ venv/bin/python -m screener.cli web publish               # 上傳 data/site/ �
 
 `config/settings.py` 的 `WEB_PARAMS`（不在 `SCREENING_PARAMS` 裡）：`web_history_days`（60）、`web_stock_url`、`web_pages_project`（`stock-screener`）、`web_wrangler_version`、`web_npx_path`（`npx`，預設走 PATH；排程環境若找不到就改成 `which npx` 查到的完整路徑）、`web_site_dir`（`data/site`，不進版本庫）、`web_top_n`（5）。
 
-#### 排程（還沒有安裝）
+#### 排程（2026-12-10 已安裝）
 
-原稿 `deploy/launchd/com.stockscreener.v2.web.plist`：週一到週五 13:30 執行 `deploy/launchd/web.sh`，依序跑 `watch`（不加 `--notify`）、`perf`、`web build`、`web publish`。`watch`、`perf` 失敗（例如休市日的 `watch`）仍然建置；建置失敗就不上傳。安裝與停用方式在 `deploy/launchd/README.md`，**安裝前要再問專案擁有者**。
+原稿 `deploy/launchd/com.stockscreener.v2.web.plist`：週一到週五 13:30 執行 `deploy/launchd/web.sh`，依序跑 `watch`（不加 `--notify`）、`perf`、`web build`、`web publish`。`watch`、`perf` 失敗（例如休市日的 `watch`）仍然建置；建置失敗就不上傳。安裝與停用方式在 `deploy/launchd/README.md`，**安裝、停用或修改排程前要先問專案擁有者**。
 
 #### 第一次上傳前要做的設定（專案擁有者）
 

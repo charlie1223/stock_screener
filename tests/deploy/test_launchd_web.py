@@ -11,12 +11,13 @@ FAKE_PYTHON = """#!/bin/bash
 echo "$*" >> "$CALLS"
 case "$*" in
   "-m screener.cli watch") exit "${WATCH_CODE:-0}" ;;
+  "-m screener.cli perf") exit "${PERF_CODE:-0}" ;;
   "-m screener.cli web build") exit "${BUILD_CODE:-0}" ;;
   "-m screener.cli web publish") exit "${PUBLISH_CODE:-0}" ;;
 esac
 exit 99
 """
-STEPS = ["-m screener.cli watch", "-m screener.cli web build", "-m screener.cli web publish"]
+STEPS = ["-m screener.cli watch", "-m screener.cli perf", "-m screener.cli web build", "-m screener.cli web publish"]
 
 
 def _run(tmp_path, **codes):
@@ -31,10 +32,10 @@ def _run(tmp_path, **codes):
     return result, done
 
 
-def test_runs_the_three_steps_in_order(tmp_path):
+def test_runs_the_four_steps_in_order(tmp_path):
     result, done = _run(tmp_path)
     assert result.returncode == 0 and done == STEPS
-    for line in ("觀察池 結束碼 0", "建置網站 結束碼 0", "上傳網站 結束碼 0"):
+    for line in ("觀察池 結束碼 0", "績效 結束碼 0", "建置網站 結束碼 0", "上傳網站 結束碼 0"):
         assert line in result.stdout
 
 
@@ -43,9 +44,25 @@ def test_watch_failure_still_builds_and_publishes(tmp_path):
     assert result.returncode == 0 and done == STEPS and "觀察池 結束碼 3" in result.stdout
 
 
+def test_perf_failure_still_builds_and_publishes(tmp_path):
+    result, done = _run(tmp_path, PERF_CODE=1)
+    assert result.returncode == 0 and done == STEPS and "績效 結束碼 1" in result.stdout
+    assert "建置網站 結束碼 0" in result.stdout and "上傳網站 結束碼 0" in result.stdout
+
+
+def test_watch_and_perf_failing_together_still_builds_and_publishes(tmp_path):
+    result, done = _run(tmp_path, WATCH_CODE=3, PERF_CODE=1)
+    assert result.returncode == 0 and done == STEPS
+
+
+def test_perf_runs_after_watch_and_before_build(tmp_path):
+    _, done = _run(tmp_path)
+    assert done.index("-m screener.cli watch") < done.index("-m screener.cli perf") < done.index("-m screener.cli web build")
+
+
 def test_build_failure_skips_publish(tmp_path):
     result, done = _run(tmp_path, BUILD_CODE=1)
-    assert result.returncode == 1 and done == STEPS[:2] and "這次不上傳" in result.stdout
+    assert result.returncode == 1 and done == STEPS[:3] and "這次不上傳" in result.stdout
 
 
 def test_publish_exit_code_is_the_script_exit_code(tmp_path):

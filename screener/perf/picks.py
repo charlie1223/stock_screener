@@ -73,18 +73,18 @@ def _qualify(record) -> tuple[str, str, str] | str | None:
 
 def _read_rows(folder: Path, final_csv: str) -> pd.DataFrame | str:
     path = folder / final_csv
-    if not path.is_file():
-        return f"名單 {final_csv} 讀不到"
-    try:
+    try:        # 檔名過長時 is_file() 會拋 OSError，符號連結循環時 resolve() 會拋錯：都當成讀不到
+        if not path.is_file():
+            return "名單 CSV 讀不到"
         outside = path.resolve().parent != folder.resolve()
     except (OSError, RuntimeError):
-        return f"名單 {final_csv} 讀不到"
+        return "名單 CSV 讀不到"
     if outside:
         return "files.final_csv 指到資料夾以外"
     try:
         frame = pd.read_csv(path, dtype=str, encoding="utf-8-sig", keep_default_na=False)
-    except Exception as exc:
-        return f"名單 {final_csv} 讀取失敗（{type(exc).__name__}）"
+    except (OSError, ValueError) as exc:    # 編碼、格式、空檔都是 ValueError 的子類別；其他例外是程式問題，往上拋
+        return f"名單 CSV 讀取失敗（{type(exc).__name__}）"
     missing = [column for column in REQUIRED_COLUMNS if column not in frame.columns]
     if missing:
         return f"名單 {final_csv} 缺欄位 {'、'.join(missing)}"

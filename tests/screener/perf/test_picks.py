@@ -248,3 +248,24 @@ def test_missing_or_malformed_notify_counts_as_false_without_warning(tmp_path):
         _put(tmp_path, day, "right", "093000", [_row("1001")], notify=_notify(False))
     result, warnings = picks.load_picks(tmp_path, LATE)
     assert warnings == [] and {p.stock_id for p in result} == {"1001"} and len(result) == 4
+
+
+def test_overlong_final_csv_name_is_a_broken_record(tmp_path):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+    write_json(tmp_path / "20261202" / "run_right_132000.json",
+               run_record("right", "132000", day="20261202", files={"final_csv": "a" * 300 + ".csv"}))
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["1001"]
+    assert len(warnings) == 1 and warnings[0].startswith("20261202/run_right_132000.json：")
+    assert str(tmp_path) not in warnings[0]
+
+
+def test_programming_error_while_reading_the_csv_is_raised(tmp_path, monkeypatch):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+
+    def broken(*args, **kwargs):
+        raise TypeError("read_csv() got an unexpected keyword argument")
+
+    monkeypatch.setattr(picks.pd, "read_csv", broken)
+    with pytest.raises(TypeError):
+        picks.load_picks(tmp_path, LATE)

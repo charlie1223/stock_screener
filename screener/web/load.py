@@ -18,6 +18,7 @@ from pathlib import Path
 
 from screener.reports.csv_report import SENTIMENT_FILE
 from screener.reports.market_env import ENV_CSV, ENV_JSON
+from screener.reports.performance import PERF_JSON
 from screener.reports.watch_pool import WATCH_JSON
 
 OK, MISSING, UNSUPPORTED, BROKEN = "ok", "missing", "unsupported", "broken"
@@ -25,6 +26,7 @@ MODES = ("left", "right")
 SIDE_LABELS = {"left": "左側", "right": "右側"}
 RUN_VERSION = 2              # 執行紀錄接受的 schema_version
 WATCH_VERSION = 3            # 觀察池接受的 schema_version（1、2 的舊檔一律不支援）
+PERF_VERSION = 1             # 績效檔接受的 schema_version
 RUN_FILE = re.compile(r"^run_(left|right)_(\d{6})\.json$")
 DAY_NAME = re.compile(r"^\d{8}$")
 
@@ -184,3 +186,10 @@ def load_history(output_root: Path, days: list[str]) -> tuple[Block, list[str]]:
             table = _read_csv(path, warnings, f"{day} 大盤歷史")
             return (Block(BROKEN) if table is None else Block(OK, table)), warnings
     return Block(MISSING), warnings
+
+
+def load_performance(output_root: Path, warnings: list[str] | None = None) -> Block:
+    """output_root/performance.json（績效追蹤的輸出，不在日期資料夾裡）。不存在、讀不到、版本不符都不丟例外；
+    讀不到與版本不符的原因寫進 warnings（只有檔名，不含路徑）。"""
+    sink = warnings if warnings is not None else []
+    return _versioned(Path(output_root) / PERF_JSON, PERF_VERSION, sink, "績效")

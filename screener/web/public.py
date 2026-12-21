@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from typing import Callable
 
+from screener.perf.returns import ENTRIES, LATEST, MISSING, OK as RETURN_OK, PENDING
 from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, Block, DayData
 
 STEP_KEYS = ("step", "name", "input", "output", "no_data")
@@ -44,6 +45,12 @@ POOL_TRUTH_KEYS = ("new_high_recent", "foreign_contrarian", "margin_contrarian",
                    "today_ok", "high_burst", "near_high", "price_suspect")
 EXCLUDED_KEYS = ("stock_id", "name", "market", "industry", "reasons")
 CANDIDATE_KEYS = ("stock_id", "name", "market", "industry", "pass_days")
+PERF_PARAM_KEYS = ("horizons", "cost_pct", "late_time", "min_sample")
+PERF_SUMMARY_KEYS = ("mode", "entry", "horizon", "count", "wins", "win_rate", "avg", "avg_net", "median", "best",
+                     "worst", "small_sample")
+PERF_PICK_KEYS = ("session_date", "mode", "stock_id", "stock_name", "market", "price", "run_time", "late",
+                  "next_open", "returns")
+PERF_STATUSES = (RETURN_OK, PENDING, MISSING)
 
 
 def _scalar(value):
@@ -173,6 +180,74 @@ def public_watch(block: Block) -> dict:
         "stale_markets": _texts(document.get("stale_markets")), "notes": _texts(document.get("notes")),
         "counts": _pick(document.get("counts"), WATCH_COUNT_KEYS), "pool": pool, "excluded": excluded,
         "candidates": _records(document.get("candidates"), CANDIDATE_KEYS),
+    }
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _number(value):
+    """有限的整數或小數（不含布林）；其他一律 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return None if isinstance(value, float) and (math.isnan(value) or math.isinf(value)) else value
+
+
+def _flag(value):
+    return value if isinstance(value, bool) else None
+
+
+PERF_FIELD_TYPES = {
+    "mode": lambda value: value if value in MODES else None, "entry": lambda value: value if value in ENTRIES else None,
+    "horizon": _integer, "count": _integer, "wins": _integer, "small_sample": _flag,
+    "session_date": _text, "stock_id": _text, "stock_name": _text, "market": _text, "run_time": _text, "late": _flag,
+}
+
+
+def _perf_fields(mapping, keys) -> dict:
+    """允許清單裡的鍵；文字、整數、布林各用自己的型別檢查，其餘當數字；型別不對的值是 None。"""
+    mapping = mapping if isinstance(mapping, dict) else {}
+    return {key: PERF_FIELD_TYPES.get(key, _number)(mapping.get(key)) for key in keys}
+
+
+def _perf_returns(value) -> dict:
+    """returns：只放行 pick、next_open 底下期間鍵（數字字串）與 latest 的 value、status；格式不對的格子丟掉。"""
+    value = value if isinstance(value, dict) else {}
+    result = {}
+    for entry in ENTRIES:
+        cells = value.get(entry) if isinstance(value.get(entry), dict) else {}
+        result[entry] = {}
+        for key, item in cells.items():
+            if not (key == LATEST or (isinstance(key, str) and key.isascii() and key.isdigit())):
+                continue
+            if isinstance(item, dict) and item.get("status") in PERF_STATUSES:
+                result[entry][key] = {"value": _number(item.get("value")), "status": item["status"]}
+    return result if any(result.values()) else {}
+
+
+def public_performance(block: Block) -> dict:
+    """績效頁：頂層時間、params 四個鍵、彙總與逐筆；不公開 warnings（可能含檔名與內部訊息）。"""
+    if block.status != OK:
+        return _status(block)
+    document = block.data
+    params = document.get("params") if isinstance(document.get("params"), dict) else {}
+    horizons = params.get("horizons")
+    summary = document.get("summary") if isinstance(document.get("summary"), list) else []
+    picks = []
+    for item in document.get("picks") if isinstance(document.get("picks"), list) else []:
+        if isinstance(item, dict):
+            row = _perf_fields(item, PERF_PICK_KEYS)
+            row["returns"] = _perf_returns(item.get("returns"))
+            picks.append(row)
+    return {
+        "status": OK, "generated_at": _text(document.get("generated_at")),
+        "data_through": _text(document.get("data_through")),
+        "params": {"horizons": [h for h in horizons if _integer(h) is not None] if isinstance(horizons, list) else [],
+                   "cost_pct": _number(params.get("cost_pct")), "late_time": _text(params.get("late_time")),
+                   "min_sample": _integer(params.get("min_sample"))},
+        "summary": [_perf_fields(item, PERF_SUMMARY_KEYS) for item in summary if isinstance(item, dict)],
+        "picks": picks,
     }
 
 

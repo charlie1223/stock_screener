@@ -490,3 +490,72 @@ def render_market(day: dict, history: dict, *, nav: dict, site: Site) -> str:
                  current="market", market=market, tabs=market_tabs(market, history, day["date"]) if ready else [],
                  foreign=foreign,
                  latest_foreign=foreign["rows"][-1] if foreign["status"] == "ok" and foreign["rows"] else None)
+
+
+# ---- 績效頁（績效追蹤設計文件第 9 節）：站台根目錄的 perf.html，不分日期，不在 PAGES 裡 ----
+
+PERF_ENTRIES = (("pick", "選股價"), ("next_open", "隔日開盤"))
+PERF_MODES = (("right", "右側"), ("left", "左側"))      # 右側在前
+PERF_DEFAULT_HORIZONS = (1, 3, 5, 10)
+PERF_STATUS_TEXT = {"pending": "未到", "missing": DASH}
+
+
+def _perf_horizons(perf: dict) -> list[int]:
+    horizons = perf["params"]["horizons"] or sorted({row["horizon"] for row in perf["summary"] if row["horizon"] is not None})
+    return list(horizons) or list(PERF_DEFAULT_HORIZONS)
+
+
+def _perf_summary_cell(row: dict | None) -> dict | None:
+    """彙總的一格：勝率與勝／筆數、平均、扣成本後平均；沒有這一列或筆數是 0 時回 None（顯示「—」）。"""
+    if row is None or not row["count"]:
+        return None
+    return {"rate": f"{number(row['win_rate'], 1)}%（{number(row['wins'])}／{number(row['count'])}）",
+            "avg": signed(row["avg"]), "avg_net": signed(row["avg_net"]),
+            "avg_cls": updown(row["avg"]), "net_cls": updown(row["avg_net"]), "small": bool(row["small_sample"])}
+
+
+def perf_summary_tables(perf: dict, horizons: list[int]) -> list[dict]:
+    index = {(row["mode"], row["entry"], row["horizon"]): row for row in perf["summary"]}
+    tables = []
+    for mode, mode_label in PERF_MODES:
+        rows = [{"label": entry_label, "cells": [_perf_summary_cell(index.get((mode, entry, horizon))) for horizon in horizons]}
+                for entry, entry_label in PERF_ENTRIES]
+        tables.append({"label": mode_label, "rows": rows,
+                       "small": any(cell and cell["small"] for row in rows for cell in row["cells"])})
+    return tables
+
+
+def _return_cell(returns: dict, entry: str, key: str) -> dict:
+    item = returns.get(entry, {}).get(key)
+    if item is None:
+        return {"text": DASH, "cls": "num"}
+    if item["status"] != "ok":
+        return {"text": PERF_STATUS_TEXT[item["status"]], "cls": "num"}
+    return {"text": signed(item["value"]), "cls": f"num {updown(item['value'])}".strip()}
+
+
+def perf_pick_table(perf: dict, entry: str, horizons: list[int]) -> list[dict]:
+    """逐筆清單的資料列，順序照 performance.json（日期新的在前）。"""
+    keys = [str(horizon) for horizon in horizons] + ["latest"]
+    rows = []
+    for pick in perf["picks"]:
+        entry_price = pick["price"] if entry == "pick" else pick["next_open"]
+        rows.append({"day": pick["session_date"] or DASH, "late": bool(pick["late"]),
+                     "mode": SIDE_LABELS.get(pick["mode"], DASH), "stock_id": pick["stock_id"],
+                     "name": pick["stock_name"] or "", "entry_price": number(entry_price, 2),
+                     "cells": [_return_cell(pick["returns"], entry, key) for key in keys]})
+    return rows
+
+
+def render_performance(perf: dict, *, site: Site) -> str:
+    """績效頁：說明、右側與左側的彙總表、兩種進場價各一張逐筆清單；不是 ok 的檔案顯示「還沒有績效資料」。"""
+    if perf["status"] != "ok":
+        return _page("perf.html", title="績效", root="", site=site, current="perf", usable=False)
+    horizons = _perf_horizons(perf)
+    cost = perf["params"]["cost_pct"]
+    return _page(
+        "perf.html", title="績效", root="", site=site, current="perf", usable=True, horizons=horizons,
+        data_through=perf["data_through"] or DASH, cost=DASH if cost is None else f"{cost:g}",
+        min_sample=perf["params"]["min_sample"], tables=perf_summary_tables(perf, horizons),
+        lists=[{"label": entry_label, "rows": perf_pick_table(perf, entry, horizons)} for entry, entry_label in PERF_ENTRIES],
+        has_picks=bool(perf["picks"]))

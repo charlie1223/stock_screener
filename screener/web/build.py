@@ -63,6 +63,12 @@ def _render_all(output_root: Path, days: list[str], site: render.Site,
         pages[folder + "market.html"] = render.render_market(data, history, nav=nav, site=site)
     latest_nav = {"prev": days[-2] if len(days) > 1 else None, "next": None}
     pages["index.html"] = render.render_overview(loaded[days[-1]], nav=latest_nav, site=site, root="")
+    perf_warnings: list[str] = []
+    performance = load.load_performance(output_root, perf_warnings)
+    for message in perf_warnings:
+        warn(message)
+    pages["perf.html"] = render.render_performance(
+        public.public_performance(performance), site=site)
     pages["days.html"] = render.render_days([render.day_summary(loaded[day]) for day in days], site=site)
     return pages
 

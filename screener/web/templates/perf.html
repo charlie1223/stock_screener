@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<h1>績效</h1>
+{% if not usable %}
+<p class="empty">還沒有績效資料</p>
+{% else %}
+<p class="muted">資料到 {{ data_through }}｜報酬未扣成本｜勝率以高於來回成本 {{ cost }}% 為勝｜不是投資建議</p>
+{% for table in tables %}
+<h2>{{ table.label }}</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>進場價</th>{% for h in horizons %}<th class="num">{{ h }} 日</th>{% endfor %}</tr></thead>
+<tbody>
+{% for row in table.rows %}
+<tr><td>{{ row.label }}</td>{% for cell in row.cells %}{% if cell %}<td class="num">{{ cell.rate }}<br>平均 <span class="{{ cell.avg_cls }}">{{ cell.avg }}</span><br>扣成本後平均 <span class="{{ cell.net_cls }}">{{ cell.avg_net }}</span></td>{% else %}<td class="num">—</td>{% endif %}{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% if table.small %}
+<p class="muted">筆數少於 {{ min_sample }}，勝率僅供參考</p>
+{% endif %}
+{% endfor %}
+{% for list in lists %}
+<h2>逐筆：{{ list.label }}</h2>
+{% if has_picks %}
+<div class="scroll">
+<table>
+<thead><tr><th>選股日</th><th>策略</th><th>代號</th><th>名稱</th><th class="num">{{ list.label }}</th>{% for h in horizons %}<th class="num">{{ h }} 日</th>{% endfor %}<th class="num">至今</th></tr></thead>
+<tbody>
+{% for row in list.rows %}
+<tr><td>{{ row.day }}{% if row.late %} <span class="tag">收盤後</span>{% endif %}</td><td>{{ row.mode }}</td><td>{% if row.stock_id %}{{ m.stock(row.stock_id, site) }}{% else %}—{% endif %}</td><td>{{ row.name or "—" }}</td><td class="num">{{ row.entry_price }}</td>{% for cell in row.cells %}<td class="{{ cell.cls }}">{{ cell.text }}</td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% else %}
+<p class="empty">還沒有選股紀錄</p>
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endblock %}

@@ -32,9 +32,7 @@ from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import SyncReport, sync as sync_store
 from screener.market import environment, index_status, sentiment
-from screener.perf import picks as perf_picks, returns as perf_returns
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
-from screener.reports import performance as perf_report
 from screener.reports import watch_pool as watch_report
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
@@ -416,6 +414,12 @@ def perf_command(*, generated_at: datetime, store_path: Path, output_root: Path)
     交易日的報酬，寫出 output_root/performance.json 與 performance.csv（每次覆寫）。
     不同步、不抓報價、不發通知、不寫資料庫；資料庫檔不存在時回 1，不會建立它。
     結束碼：0 完成（沒有任何選股也算完成）；1 資料庫不存在、計算失敗或寫檔失敗（舊檔保持原樣）。"""
+    try:
+        from screener.perf import picks as perf_picks, returns as perf_returns      # 延後載入：perf 壞了不影響其他子指令
+        from screener.reports import performance as perf_report
+    except Exception as exc:
+        print(f"⚠️  績效模組無法載入：{type(exc).__name__}: {exc}")
+        return EXIT_PERF_FAILED
     params = settings.PERF_PARAMS
     store_path = Path(store_path)
     if not store_path.is_file():

@@ -1195,7 +1195,7 @@ def test_perf_command_returns_1_and_keeps_old_files_when_it_fails(tmp_path, monk
     def boom(*args, **kwargs):
         raise KeyError("close")
 
-    monkeypatch.setattr(cli.perf_returns, "compute", boom)
+    monkeypatch.setattr("screener.perf.returns.compute", boom)
     assert _perf(db, out) == 1
     assert (out / "performance.json").read_bytes() == before
     assert "績效計算或寫檔失敗：KeyError: 'close'" in capsys.readouterr().out
@@ -1234,3 +1234,35 @@ def test_perf_help_lists_exit_codes():
     commands = next(a for a in cli._parser()._actions if a.dest == "command")
     text = commands.choices["perf"].format_help()
     assert "結束碼" in text and "寫檔失敗" in text
+
+
+def test_cli_loads_and_other_commands_work_even_if_perf_modules_cannot_be_imported(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    import sys
+    import screener.perf
+    from tests.screener.web.helpers import write_day
+    for name in ("screener.perf.picks", "screener.perf.returns", "screener.reports.performance"):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.delattr(screener.perf, "picks", raising=False)
+    monkeypatch.delattr(screener.perf, "returns", raising=False)
+    spec = importlib.util.spec_from_file_location("cli_without_perf", cli.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "cli_without_perf", fresh)      # dataclass 需要在 sys.modules 找得到所屬模組
+    spec.loader.exec_module(fresh)                     # 頂層不匯入 perf 模組，所以不會失敗
+    assert fresh._parser().parse_args(["run", "--mode", "left"]).command == "run"
+    assert fresh._parser().parse_args(["perf"]).command == "perf"
+    out = tmp_path / "out"
+    write_day(out, "20261201", left=False)
+    db = _perf_db(tmp_path / "m.db")
+    assert fresh.perf_command(generated_at=PERF_AT, store_path=db, output_root=out) == 1
+    assert "績效" in capsys.readouterr().out and not (out / "performance.json").exists()
+
+
+def test_cli_source_has_no_top_level_perf_imports():
+    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    names = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            names.append(node.module or "")
+            names += [f"{node.module}.{alias.name}" for alias in node.names]
+    assert not [name for name in names if "perf" in name or name == "screener.reports.performance"]

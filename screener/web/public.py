@@ -11,7 +11,6 @@ from __future__ import annotations
 import math
 from typing import Callable
 
-from screener.perf.returns import ENTRIES, LATEST, MISSING, OK as RETURN_OK, PENDING
 from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, Block, DayData
 
 STEP_KEYS = ("step", "name", "input", "output", "no_data")
@@ -50,7 +49,11 @@ PERF_SUMMARY_KEYS = ("mode", "entry", "horizon", "count", "wins", "win_rate", "a
                      "worst", "small_sample")
 PERF_PICK_KEYS = ("session_date", "mode", "stock_id", "stock_name", "market", "price", "run_time", "late",
                   "next_open", "returns")
-PERF_STATUSES = (RETURN_OK, PENDING, MISSING)
+# 績效檔裡的固定字：網站這一層不匯入 screener.perf（perf 壞了不能影響建置），這裡自己定義一份。
+# 值要與 screener/perf/returns.py 的 ENTRIES、LATEST、OK、PENDING、MISSING 一致，有測試核對。
+ENTRIES = ("pick", "next_open")
+LATEST = "latest"
+PERF_STATUSES = ("ok", "pending", "missing")
 
 
 def _scalar(value):

@@ -1266,3 +1266,20 @@ def test_cli_source_has_no_top_level_perf_imports():
             names.append(node.module or "")
             names += [f"{node.module}.{alias.name}" for alias in node.names]
     assert not [name for name in names if "perf" in name or name == "screener.reports.performance"]
+
+
+def test_perf_command_returns_1_and_keeps_old_files_when_load_picks_has_an_unexpected_error(tmp_path, monkeypatch, capsys):
+    from tests.screener.web.helpers import write_day
+    out = tmp_path / "out"
+    write_day(out, "20261201", left=False)
+    db = _perf_db(tmp_path / "m.db")
+    assert _perf(db, out) == 0
+    before = {name: (out / name).read_bytes() for name in ("performance.json", "performance.csv")}
+
+    def boom(*args, **kwargs):
+        raise TypeError("程式錯誤")
+
+    monkeypatch.setattr("screener.perf.picks._read_rows", boom)
+    assert _perf(db, out) == 1
+    assert {name: (out / name).read_bytes() for name in before} == before
+    assert "績效計算或寫檔失敗：TypeError" in capsys.readouterr().out

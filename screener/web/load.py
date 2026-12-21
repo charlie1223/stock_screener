@@ -18,7 +18,6 @@ from pathlib import Path
 
 from screener.reports.csv_report import SENTIMENT_FILE
 from screener.reports.market_env import ENV_CSV, ENV_JSON
-from screener.reports.performance import PERF_JSON
 from screener.reports.watch_pool import WATCH_JSON
 
 OK, MISSING, UNSUPPORTED, BROKEN = "ok", "missing", "unsupported", "broken"
@@ -26,7 +25,10 @@ MODES = ("left", "right")
 SIDE_LABELS = {"left": "左側", "right": "右側"}
 RUN_VERSION = 2              # 執行紀錄接受的 schema_version
 WATCH_VERSION = 3            # 觀察池接受的 schema_version（1、2 的舊檔一律不支援）
-PERF_VERSION = 1             # 績效檔接受的 schema_version
+# 績效檔的檔名與版本：網站這一層只讀輸出檔，不匯入 screener.perf 與 screener.reports.performance
+# （perf 壞了不能影響建置）。值要與 screener/reports/performance.py 的 PERF_JSON、SCHEMA_VERSION 一致，有測試核對。
+PERF_JSON = "performance.json"
+PERF_VERSION = 1
 RUN_FILE = re.compile(r"^run_(left|right)_(\d{6})\.json$")
 DAY_NAME = re.compile(r"^\d{8}$")
 

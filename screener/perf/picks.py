@@ -75,7 +75,11 @@ def _read_rows(folder: Path, final_csv: str) -> pd.DataFrame | str:
     path = folder / final_csv
     if not path.is_file():
         return f"名單 {final_csv} 讀不到"
-    if path.resolve().parent != folder.resolve():
+    try:
+        outside = path.resolve().parent != folder.resolve()
+    except (OSError, RuntimeError):
+        return f"名單 {final_csv} 讀不到"
+    if outside:
         return "files.final_csv 指到資料夾以外"
     try:
         frame = pd.read_csv(path, dtype=str, encoding="utf-8-sig", keep_default_na=False)
@@ -99,10 +103,7 @@ def load_picks(output_root: Path, late_time: str) -> tuple[list[Pick], list[str]
     for folder in sorted(path for path in root.iterdir() if path.is_dir() and DAY_FOLDER.fullmatch(path.name)):
         for run_file in sorted(path for path in folder.iterdir() if RUN_FILE.fullmatch(path.name)):
             label = f"{folder.name}/{run_file.name}"
-            try:
-                _consider(folder, run_file, label, chosen, warnings)
-            except Exception as exc:      # 單一份紀錄出任何意外都只記一條警告，不含例外訊息與路徑
-                warnings.append(f"{label}：讀取失敗（{type(exc).__name__}）")
+            _consider(folder, run_file, label, chosen, warnings)     # 已知的壞檔在裡面處理成警告；沒預料到的例外往上拋
     result: list[Pick] = []
     for (session_date, mode), ((_, as_of), frame) in sorted(chosen.items()):
         run_time = as_of[11:16]

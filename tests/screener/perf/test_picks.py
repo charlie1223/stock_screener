@@ -1,6 +1,8 @@
 """picks.load_picks：從 output_root 的執行紀錄與名單 CSV 整理出每天每側的選股（設計文件第 4 節）。"""
 import json
 
+import pytest
+
 from screener.perf import picks
 from tests.screener.web.helpers import (LEFT_HEADER, RIGHT_HEADER, final_row, run_record, write_csv, write_day,
                                         write_json)
@@ -157,20 +159,31 @@ def test_deeply_nested_json_is_a_warning_and_others_still_load(tmp_path):
     assert len(warnings) == 1 and warnings[0].startswith("20261202/run_right_132000.json：")
 
 
-def test_unexpected_exception_in_one_record_is_one_warning_without_message(tmp_path, monkeypatch):
+def test_unexpected_exception_propagates_instead_of_becoming_a_warning(tmp_path, monkeypatch):
     _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
-    _put(tmp_path, "20261202", "right", "132000", [_row("1002")])
-    original = picks._read_rows
 
     def boom(folder, name):
-        if folder.name == "20261201":
-            raise ValueError("/Users/secret/path")
-        return original(folder, name)
+        raise ValueError("程式錯誤")
 
     monkeypatch.setattr(picks, "_read_rows", boom)
+    with pytest.raises(ValueError):
+        picks.load_picks(tmp_path, LATE)
+
+
+def test_known_bad_record_kinds_never_raise(tmp_path):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+    _put(tmp_path, "20261202", "right", "132000", [_row("1002")], files=None)
+    for day, name in (("20261203", ".."), ("20261204", "")):
+        write_json(tmp_path / day / "run_right_132000.json",
+                   run_record("right", "132000", day=day, files={"final_csv": name}))
+    _put(tmp_path, "20261207", "right", "132000", [_row("1005")], notify=["x"])
+    folder = _put(tmp_path, "20261208", "right", "132000", [_row("1006")])
+    (folder / "screener_right_132000.csv").write_bytes(b"\xff\xfe\x00bad")
+    folder = tmp_path / "20261209"
+    (folder / "run_left_131500.json").mkdir(parents=True)
     result, warnings = picks.load_picks(tmp_path, LATE)
-    assert [p.stock_id for p in result] == ["1002"]
-    assert warnings == ["20261201/run_right_132000.json：讀取失敗（ValueError）"]
+    assert {p.stock_id for p in result} == {"1001", "1005"}
+    assert len(warnings) == 5 and all(str(tmp_path) not in w for w in warnings)
 
 
 def test_final_csv_symlink_pointing_outside_the_folder_is_a_broken_record(tmp_path):

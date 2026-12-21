@@ -4,8 +4,9 @@
     venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
     venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--notify]
     venv/bin/python -m screener.cli sync
+    venv/bin/python -m screener.cli perf
 
-全專案只有 main() 讀取現在時間；run()、market_command()、watch_command() 與 sync_command() 的時間一律由參數傳入。
+全專案只有 main() 讀取現在時間；run()、market_command()、watch_command()、sync_command() 與 perf_command() 的時間一律由參數傳入。
 .env 只在 main() 載入（做法同 src/main.py:18-19），匯入本模組或直接呼叫 run() 都不會載入。
 輸出只寫到 output_root（預設 config.settings.DATA_OUTPUT_V2_DIR）與資料庫（預設 DATA_STORE_PATH）。
 """
@@ -31,7 +32,9 @@ from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import SyncReport, sync as sync_store
 from screener.market import environment, index_status, sentiment
+from screener.perf import picks as perf_picks, returns as perf_returns
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
+from screener.reports import performance as perf_report
 from screener.reports import watch_pool as watch_report
 from screener.strategies import left, right
 from screener.strategies.runner import run_strategy
@@ -52,6 +55,7 @@ EXIT_QUOTES_FAILED = 4
 EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步有錯誤或缺最近一個交易日的資料
 EXIT_MARKET_ENV_FAILED = 1    # 只用於 market 子指令：大盤環境計算失敗或檔案寫入失敗
 EXIT_WATCH_FAILED = 1         # 只用於 watch 子指令：觀察池計算失敗或檔案寫入失敗
+EXIT_PERF_FAILED = 1          # 只用於 perf 子指令：資料庫不存在、計算失敗或檔案寫入失敗
 
 MARKET_OPEN = time(9, 0)
 MARKET_CLOSE = time(13, 30)   # 報價不是當天的（整日資料）時，MarketContext 以交易日的這個時間作為盤中時間
@@ -407,6 +411,50 @@ def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
     return EXIT_SYNC_ERRORS if report.errors else EXIT_OK
 
 
+def perf_command(*, generated_at: datetime, store_path: Path, output_root: Path) -> int:
+    """績效追蹤（績效追蹤設計文件第 8.4 節）：讀 output_root 的歷史選股與本機資料庫，算每筆選股之後 1／3／5／10 個
+    交易日的報酬，寫出 output_root/performance.json 與 performance.csv（每次覆寫）。
+    不同步、不抓報價、不發通知、不寫資料庫；資料庫檔不存在時回 1，不會建立它。
+    結束碼：0 完成（沒有任何選股也算完成）；1 資料庫不存在、計算失敗或寫檔失敗（舊檔保持原樣）。"""
+    params = settings.PERF_PARAMS
+    store_path = Path(store_path)
+    if not store_path.is_file():
+        print(f"⚠️  找不到本機資料庫 {store_path}，無法計算績效")
+        return EXIT_PERF_FAILED
+    try:
+        picks, warnings = perf_picks.load_picks(Path(output_root), params["perf_late_time"])
+        store = Store(store_path)
+        try:
+            calendar = store.dates("daily_bars")
+            if picks:
+                start, stock_ids = min(pick.session_date for pick in picks), {pick.stock_id for pick in picks}
+                bars = store.read("daily_bars", start=start, stock_ids=stock_ids)
+                events = store.read("price_events", start=start, stock_ids=stock_ids)
+            else:
+                bars, events = pd.DataFrame(columns=["date", "stock_id", "open", "close"]), pd.DataFrame(
+                    columns=["date", "stock_id", "prev_close", "ref_price"])
+        finally:
+            store.close()
+        rows = perf_returns.compute(picks, bars, events, calendar, params["perf_horizons"])
+        summary = perf_returns.summarize(rows, params["perf_horizons"], params["perf_cost_pct"],
+                                         params["perf_min_sample"])
+        document = perf_report.to_document(rows, summary, generated_at=f"{generated_at:%Y-%m-%d %H:%M}",
+                                           data_through=calendar[-1] if calendar else None, params=params,
+                                           warnings=warnings)
+        text = perf_report.render_console(document)
+        json_path, csv_path = perf_report.write_performance(document, Path(output_root))
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}"
+        logger.warning("績效計算或寫檔失敗：%s", reason, exc_info=exc)
+        print(f"⚠️  績效計算或寫檔失敗：{reason}")
+        return EXIT_PERF_FAILED
+    print(text)
+    for message in warnings:
+        print(f"⚠️  {message}")
+    print(f"\n績效已儲存至: {json_path}、{csv_path}")
+    return EXIT_OK
+
+
 def web_command(action: str, *, generated_at: datetime, port: int = 8000, output_root: Path | None = None,
                 site_dir: Path | None = None, env=None) -> int:
     """網頁版（網頁設計文件第 9 節）：build 讀 output_root 寫出網站；serve 在 127.0.0.1 預覽；publish 上傳。
@@ -449,6 +497,9 @@ def _parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--notify", action="store_true", help=f"發送 Discord 摘要（網址取自環境變數 {WEBHOOK_ENV}）")
     sync_help = "只補齊本機資料庫。只補執行當天之前各交易日的資料，收盤後執行也不會抓當天的日K。"
     commands.add_parser("sync", help=sync_help, description=sync_help)
+    perf_help = "績效追蹤：算歷史選股之後 1、3、5、10 個交易日的報酬與勝率（只讀本機資料庫與 data/output_v2/，不連網）"
+    commands.add_parser("perf", help=perf_help,
+                        description=f"{perf_help}。結束碼：0 完成；1 資料庫不存在、計算失敗或寫檔失敗（舊檔保持原樣）")
     web_help = "網頁版：把 data/output_v2/ 已經寫好的輸出做成靜態網站（不重算、不讀資料庫）"
     web_parser = commands.add_parser("web", help=web_help, description=web_help)
     web_actions = web_parser.add_subparsers(dest="web_action", required=True)
@@ -474,6 +525,9 @@ def main(argv=None) -> int:
     as_of = datetime.now()
     if args.command == "web":
         return web_command(args.web_action, generated_at=as_of, port=getattr(args, "port", 8000))
+    if args.command == "perf":
+        return perf_command(generated_at=as_of, store_path=settings.DATA_STORE_PATH,
+                            output_root=settings.DATA_OUTPUT_V2_DIR)
     client = HttpClient()
     if args.command == "sync":
         return sync_command(as_of=as_of, store_path=settings.DATA_STORE_PATH, client=client)

@@ -1129,3 +1129,108 @@ def test_watch_command_returns_1_without_files_or_notification_when_writing_fail
     assert _watch(sample_db, out, FakeClient(sample_quotes), notify=True) == cli.EXIT_WATCH_FAILED
     assert _files(out) == [] and no_watch_notify == []
     assert "觀察池計算或寫檔失敗：OSError: 磁碟已滿" in capsys.readouterr().out
+
+
+PERF_AT = datetime(2026, 12, 21, 13, 31)
+PERF_DAYS = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04"]
+
+
+def _perf_db(path, *, with_bars=True):
+    store = Store(path)
+    if with_bars:
+        rows = [[day, stock_id, "TWSE", price, price, price, price, 1.0, 1.0]
+                for day, price in zip(PERF_DAYS, (100.0, 102.0, 104.0, 110.0)) for stock_id in ("2222",)]
+        rows += [[day, "9999", "TWSE", 5.0, 5.0, 5.0, 5.0, 1.0, 1.0] for day in PERF_DAYS]
+        store.upsert("daily_bars", pd.DataFrame(rows, columns=["date", "stock_id", "market", "open", "high", "low",
+                                                               "close", "volume", "value"]))
+    store.close()
+    return path
+
+
+def _perf(db, out, **kwargs):
+    return cli.perf_command(generated_at=PERF_AT, store_path=db, output_root=out, **kwargs)
+
+
+def test_perf_command_writes_both_files_and_prints_the_table(tmp_path, capsys):
+    from tests.screener.web.helpers import write_day
+    out = tmp_path / "out"
+    write_day(out, "20261201", left=False)
+    db = _perf_db(tmp_path / "m.db")
+    assert _perf(db, out) == 0
+    document = json.loads((out / "performance.json").read_text(encoding="utf-8"))
+    assert document["generated_at"] == "2026-12-21 13:31" and document["data_through"] == "2026-12-04"
+    assert [row["stock_id"] for row in document["picks"]] == ["2222", "3333"]
+    first = document["picks"][0]
+    assert first["price"] == 88.0 and first["next_open"] == 102.0
+    assert first["returns"]["next_open"]["1"] == {"value": 0.0, "status": "ok"}
+    assert first["returns"]["pick"]["1"] == {"value": 15.91, "status": "ok"}
+    assert (out / "performance.csv").is_file()
+    printed = capsys.readouterr().out
+    assert "績效追蹤" in printed and "績效已儲存至" in printed
+    assert sorted(path.name for path in db.parent.iterdir()) == ["m.db", "out"]
+
+
+def test_perf_command_without_picks_still_writes_empty_files(tmp_path):
+    out = tmp_path / "out"
+    db = _perf_db(tmp_path / "m.db", with_bars=False)
+    assert _perf(db, out) == 0
+    document = json.loads((out / "performance.json").read_text(encoding="utf-8"))
+    assert document["picks"] == [] and document["data_through"] is None and len(document["summary"]) == 16
+    assert len((out / "performance.csv").read_text(encoding="utf-8-sig").splitlines()) == 1
+
+
+def test_perf_command_returns_1_and_creates_no_database_when_it_is_missing(tmp_path, capsys):
+    db = tmp_path / "nope.db"
+    assert _perf(db, tmp_path / "out") == cli.EXIT_PERF_FAILED == 1
+    assert not db.exists() and not (tmp_path / "out").exists()
+    assert "找不到本機資料庫" in capsys.readouterr().out
+
+
+def test_perf_command_returns_1_and_keeps_old_files_when_it_fails(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "out"
+    db = _perf_db(tmp_path / "m.db")
+    assert _perf(db, out) == 0
+    before = (out / "performance.json").read_bytes()
+
+    def boom(*args, **kwargs):
+        raise KeyError("close")
+
+    monkeypatch.setattr(cli.perf_returns, "compute", boom)
+    assert _perf(db, out) == 1
+    assert (out / "performance.json").read_bytes() == before
+    assert "績效計算或寫檔失敗：KeyError: 'close'" in capsys.readouterr().out
+
+
+def test_perf_command_does_not_write_to_the_database(tmp_path):
+    from tests.screener.web.helpers import write_day
+    out = tmp_path / "out"
+    write_day(out, "20261201")
+    db = _perf_db(tmp_path / "m.db")
+    store = Store(db)
+    before = {table: len(store.read(table)) for table in ("daily_bars", "price_events")}
+    store.close()
+    assert _perf(db, out) == 0
+    store = Store(db)
+    assert {table: len(store.read(table)) for table in before} == before
+    store.close()
+
+
+def test_main_perf_subcommand_never_builds_an_http_client(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli, "load_dotenv", lambda *args, **kwargs: None)
+
+    def refuse():
+        raise AssertionError("perf 子指令不應建立 HttpClient")
+
+    monkeypatch.setattr(cli, "HttpClient", refuse)
+    monkeypatch.setattr(cli, "perf_command", lambda **kwargs: calls.append(kwargs) or 0)
+    assert cli.main(["perf"]) == 0
+    ((kwargs,),) = [calls]
+    assert kwargs["store_path"] == cli.settings.DATA_STORE_PATH and kwargs["output_root"] == cli.settings.DATA_OUTPUT_V2_DIR
+    assert isinstance(kwargs["generated_at"], datetime)
+
+
+def test_perf_help_lists_exit_codes():
+    commands = next(a for a in cli._parser()._actions if a.dest == "command")
+    text = commands.choices["perf"].format_help()
+    assert "結束碼" in text and "寫檔失敗" in text

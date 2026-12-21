@@ -46,17 +46,15 @@ def _text(value) -> str:
     return "" if pd.isna(value) else str(value).strip()
 
 
-def _qualify(record) -> tuple[str, str, str] | str:
-    """合格時回傳（as_of, session_date, mode），否則回傳不合格的原因。"""
+def _qualify(record) -> tuple[str, str, str] | str | None:
+    """合格時回傳（as_of, session_date, mode）；依規則本來就不採用時回傳 None（安靜略過）；壞檔回傳原因（出警告）。"""
     if not isinstance(record, dict):
         return "不是 JSON 物件"
-    if record.get("schema_version") != SCHEMA_VERSION:
-        return f"schema_version 不是 {SCHEMA_VERSION}"
-    if record.get("stale_quotes") is not False:
-        return "stale_quotes 不是 false"
+    if record.get("schema_version") != SCHEMA_VERSION or record.get("stale_quotes") is not False:
+        return None
     exit_code = record.get("exit_code")
     if isinstance(exit_code, bool) or exit_code not in OK_EXIT_CODES:
-        return f"exit_code {exit_code} 沒有選股結果"
+        return None
     mode, session_date, as_of = record.get("mode"), record.get("session_date"), record.get("as_of")
     if mode not in MODES:
         return "mode 不是 left 或 right"
@@ -101,6 +99,8 @@ def load_picks(output_root: Path, late_time: str) -> tuple[list[Pick], list[str]
                 warnings.append(f"{label}：讀取失敗（{type(exc).__name__}）")
                 continue
             verdict = _qualify(record)
+            if verdict is None:
+                continue
             if isinstance(verdict, str):
                 warnings.append(f"{label}：{verdict}")
                 continue

@@ -56,10 +56,16 @@ def test_late_run_is_marked_when_it_is_the_only_one(tmp_path):
         ("2222", "13:30", True), ("3333", "14:25", True), ("4444", "13:29", False)]
 
 
-def test_unqualified_runs_are_skipped_with_warnings(tmp_path):
+def test_runs_excluded_by_rule_are_skipped_silently(tmp_path):
     _put(tmp_path, "20261201", "right", "132000", [_row("1001")], stale_quotes=True)
     _put(tmp_path, "20261202", "right", "132000", [_row("1002")], schema_version=1)
     _put(tmp_path, "20261203", "right", "132000", [_row("1003")], exit_code=4)
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert result == []
+    assert warnings == []
+
+
+def test_broken_runs_are_skipped_with_warnings(tmp_path):
     _put(tmp_path, "20261204", "right", "132000", [_row("1004")], files={"final_csv": "../x.csv"})
     _put(tmp_path, "20261207", "right", "132000", [_row("1005")], record_mode="both")
     _put(tmp_path, "20261208", "right", "132000", [_row("1006")], session_date="12/08")
@@ -67,10 +73,7 @@ def test_unqualified_runs_are_skipped_with_warnings(tmp_path):
     (folder / "screener_right_132000.csv").unlink()
     result, warnings = picks.load_picks(tmp_path, LATE)
     assert result == []
-    assert len(warnings) == 7
-    assert "20261201/run_right_132000.json：stale_quotes 不是 false" in warnings
-    assert "20261202/run_right_132000.json：schema_version 不是 2" in warnings
-    assert "20261203/run_right_132000.json：exit_code 4 沒有選股結果" in warnings
+    assert len(warnings) == 4
     assert any(w.startswith("20261204/run_right_132000.json：") and "final_csv" in w for w in warnings)
     assert any(w.startswith("20261209/run_right_132000.json：") and "名單" in w for w in warnings)
 
@@ -109,7 +112,7 @@ def test_price_that_is_not_positive_becomes_none(tmp_path):
 
 
 def test_warnings_do_not_contain_paths(tmp_path):
-    _put(tmp_path, "20261204", "right", "132000", [_row("2222")], stale_quotes=True)
+    _put(tmp_path, "20261204", "right", "132000", [_row("2222")], files={"final_csv": "../x.csv"})
     _, warnings = picks.load_picks(tmp_path, LATE)
     assert warnings and all(str(tmp_path) not in w and "/Users" not in w for w in warnings)
 

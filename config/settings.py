@@ -250,3 +250,11 @@ WEB_PARAMS = {
     "web_site_dir": PROJECT_ROOT / "data" / "site",   # 產生的網站（不進版本庫）
     "web_top_n": 5,                          # 總覽每側列幾檔
 }
+
+# 績效追蹤（績效追蹤設計文件第 7 節）：只給 screener/perf/ 與 perf 子指令使用，不屬於選股門檻
+PERF_PARAMS = {
+    "perf_horizons": (1, 3, 5, 10),   # 看選股日之後第幾個交易日的收盤
+    "perf_cost_pct": 0.585,           # 來回交易成本（%）：手續費 0.1425% × 2 ＋ 證交稅 0.3%
+    "perf_late_time": "13:30",        # 執行時間在這之後的紀錄標成「收盤後補跑」
+    "perf_min_sample": 20,            # 筆數少於這個數字時，網頁與終端機都提醒樣本太少
+}

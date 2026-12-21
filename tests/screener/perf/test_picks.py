@@ -16,7 +16,7 @@ def _put(root, day, mode, stamp, rows, **overrides):
     record_mode = overrides.pop("record_mode", mode)
     record = {**run_record(mode, stamp, day=day, **overrides), "mode": record_mode}
     write_json(folder / f"run_{mode}_{stamp}.json", record)
-    name = record["files"]["final_csv"]
+    name = record["files"]["final_csv"] if isinstance(record["files"], dict) else None
     if isinstance(name, str) and "/" not in name and "\\" not in name:
         write_csv(folder / name, header, rows)
     return folder
@@ -136,3 +136,102 @@ def test_unreadable_csv_lets_a_later_qualified_run_take_over(tmp_path):
     result, warnings = picks.load_picks(tmp_path, LATE)
     assert [(p.stock_id, p.run_time, p.late) for p in result] == [("3333", "13:40", True)]
     assert len(warnings) == 1 and warnings[0].startswith("20261204/run_right_132000.json：名單")
+
+
+def test_files_of_the_wrong_type_is_a_broken_record_not_an_exception(tmp_path):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+    _put(tmp_path, "20261202", "right", "132000", [_row("1002")], files=["a.csv"])
+    _put(tmp_path, "20261203", "right", "132000", [_row("1003")], files="a.csv")
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["1001"]
+    assert len(warnings) == 2 and all("：" in w and str(tmp_path) not in w for w in warnings)
+
+
+def test_deeply_nested_json_is_a_warning_and_others_still_load(tmp_path):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+    deep = tmp_path / "20261202"
+    deep.mkdir()
+    (deep / "run_right_132000.json").write_text("[" * 100000, encoding="utf-8")
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["1001"]
+    assert len(warnings) == 1 and warnings[0].startswith("20261202/run_right_132000.json：")
+
+
+def test_unexpected_exception_in_one_record_is_one_warning_without_message(tmp_path, monkeypatch):
+    _put(tmp_path, "20261201", "right", "132000", [_row("1001")])
+    _put(tmp_path, "20261202", "right", "132000", [_row("1002")])
+    original = picks._read_rows
+
+    def boom(folder, name):
+        if folder.name == "20261201":
+            raise ValueError("/Users/secret/path")
+        return original(folder, name)
+
+    monkeypatch.setattr(picks, "_read_rows", boom)
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["1002"]
+    assert warnings == ["20261201/run_right_132000.json：讀取失敗（ValueError）"]
+
+
+def test_final_csv_symlink_pointing_outside_the_folder_is_a_broken_record(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write_csv(outside / "other.csv", RIGHT_HEADER, [{**{c: "" for c in RIGHT_HEADER}, "stock_id": "9999",
+                                                     "stock_name": "外部", "market": "TWSE", "price": "5"}])
+    root = tmp_path / "root"
+    folder = _put(root, "20261204", "right", "132000", [_row("2222")])
+    (folder / "screener_right_132000.csv").unlink()
+    (folder / "screener_right_132000.csv").symlink_to(outside / "other.csv")
+    result, warnings = picks.load_picks(root, LATE)
+    assert result == [] and len(warnings) == 1 and "final_csv" in warnings[0] and str(tmp_path) not in warnings[0]
+
+
+def test_symlink_inside_the_same_folder_is_fine(tmp_path):
+    folder = _put(tmp_path, "20261204", "right", "132000", [_row("2222")])
+    (folder / "real.csv").write_text((folder / "screener_right_132000.csv").read_text(encoding="utf-8-sig"),
+                                     encoding="utf-8-sig")
+    (folder / "screener_right_132000.csv").unlink()
+    (folder / "screener_right_132000.csv").symlink_to(folder / "real.csv")
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["2222"] and warnings == []
+
+
+def _notify(requested):
+    return {"requested": requested, "sent": False}
+
+
+def test_scheduled_run_beats_an_earlier_manual_run(tmp_path):
+    _put(tmp_path, "20261204", "right", "093000", [_row("1001")], notify=_notify(False))
+    _put(tmp_path, "20261204", "right", "132000", [_row("2222")], notify=_notify(True))
+    result, _ = picks.load_picks(tmp_path, LATE)
+    assert [(p.stock_id, p.run_time) for p in result] == [("2222", "13:20")]
+
+
+def test_earliest_of_several_notifying_runs_wins(tmp_path):
+    _put(tmp_path, "20261204", "right", "134000", [_row("3333")], notify=_notify(True))
+    _put(tmp_path, "20261204", "right", "132000", [_row("2222")], notify=_notify(True))
+    _put(tmp_path, "20261204", "right", "093000", [_row("1001")], notify=_notify(False))
+    result, _ = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["2222"]
+
+
+def test_earliest_wins_when_none_requested_notify(tmp_path):
+    _put(tmp_path, "20261204", "right", "132000", [_row("2222")], notify=_notify(False))
+    _put(tmp_path, "20261204", "right", "093000", [_row("1001")], notify=_notify(False))
+    result, _ = picks.load_picks(tmp_path, LATE)
+    assert [p.stock_id for p in result] == ["1001"]
+
+
+def test_missing_or_malformed_notify_counts_as_false_without_warning(tmp_path):
+    for index, notify in enumerate((None, "yes", ["x"], {"requested": "true"})):
+        day = f"2026120{index + 1}"
+        record_args = {} if notify is None else {"notify": notify}
+        folder = _put(tmp_path, day, "right", "132000", [_row("2222")], **record_args)
+        if notify is None:
+            path = folder / "run_right_132000.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data.pop("notify", None)
+            path.write_text(json.dumps(data), encoding="utf-8")
+        _put(tmp_path, day, "right", "093000", [_row("1001")], notify=_notify(False))
+    result, warnings = picks.load_picks(tmp_path, LATE)
+    assert warnings == [] and {p.stock_id for p in result} == {"1001"} and len(result) == 4

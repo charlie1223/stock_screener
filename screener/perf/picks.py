@@ -62,7 +62,10 @@ def _qualify(record) -> tuple[str, str, str] | str | None:
         return "session_date 格式不符"
     if not isinstance(as_of, str) or len(as_of) < 16 or not re.fullmatch(r"\d{2}:\d{2}", as_of[11:16]):
         return "as_of 格式不符"
-    final_csv = (record.get("files") or {}).get("final_csv")
+    files = record.get("files")
+    if not isinstance(files, dict):
+        return "files 不是物件"
+    final_csv = files.get("final_csv")
     if not isinstance(final_csv, str) or not final_csv or "/" in final_csv or "\\" in final_csv:
         return "files.final_csv 不是單純的檔名"
     return as_of, session_date, mode
@@ -72,6 +75,8 @@ def _read_rows(folder: Path, final_csv: str) -> pd.DataFrame | str:
     path = folder / final_csv
     if not path.is_file():
         return f"名單 {final_csv} 讀不到"
+    if path.resolve().parent != folder.resolve():
+        return "files.final_csv 指到資料夾以外"
     try:
         frame = pd.read_csv(path, dtype=str, encoding="utf-8-sig", keep_default_na=False)
     except Exception as exc:
@@ -84,37 +89,22 @@ def _read_rows(folder: Path, final_csv: str) -> pd.DataFrame | str:
 
 def load_picks(output_root: Path, late_time: str) -> tuple[list[Pick], list[str]]:
     """回傳（選股清單，警告訊息）。清單依 session_date、mode、CSV 裡的順序排列。output_root 不存在時回傳空清單。
-    同一個 session_date、同一個 mode 有多份合格紀錄時只取 as_of 最早的；as_of 的時間在 late_time 或之後標 late。"""
+    同一個 session_date、同一個 mode 有多份合格紀錄時，優先取 notify.requested 為 true（排程跑的）之中 as_of 最早的，
+    沒有任何一份是 true 才取全部之中 as_of 最早的；as_of 的時間在 late_time 或之後標 late。"""
     root = Path(output_root)
     warnings: list[str] = []
     if not root.is_dir():
         return [], warnings
-    chosen: dict[tuple[str, str], tuple[str, pd.DataFrame]] = {}      # (session_date, mode) → (as_of, 名單)
+    chosen: dict[tuple[str, str], tuple[tuple[int, str], pd.DataFrame]] = {}   # (session_date, mode) → ((排序鍵), 名單)
     for folder in sorted(path for path in root.iterdir() if path.is_dir() and DAY_FOLDER.fullmatch(path.name)):
         for run_file in sorted(path for path in folder.iterdir() if RUN_FILE.fullmatch(path.name)):
             label = f"{folder.name}/{run_file.name}"
             try:
-                record = json.loads(run_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
+                _consider(folder, run_file, label, chosen, warnings)
+            except Exception as exc:      # 單一份紀錄出任何意外都只記一條警告，不含例外訊息與路徑
                 warnings.append(f"{label}：讀取失敗（{type(exc).__name__}）")
-                continue
-            verdict = _qualify(record)
-            if verdict is None:
-                continue
-            if isinstance(verdict, str):
-                warnings.append(f"{label}：{verdict}")
-                continue
-            as_of, session_date, mode = verdict
-            key = (session_date, mode)
-            if key in chosen and as_of >= chosen[key][0]:
-                continue
-            frame = _read_rows(folder, record["files"]["final_csv"])     # 名單讀不到也算不合格，讓較晚的合格紀錄遞補
-            if isinstance(frame, str):
-                warnings.append(f"{label}：{frame}")
-                continue
-            chosen[key] = (as_of, frame)
     result: list[Pick] = []
-    for (session_date, mode), (as_of, frame) in sorted(chosen.items()):
+    for (session_date, mode), ((_, as_of), frame) in sorted(chosen.items()):
         run_time = as_of[11:16]
         for row in frame.to_dict("records"):
             stock_id = _text(row["stock_id"])
@@ -123,3 +113,30 @@ def load_picks(output_root: Path, late_time: str) -> tuple[list[Pick], list[str]
             result.append(Pick(session_date, mode, stock_id, _text(row["stock_name"]), _text(row["market"]),
                                _positive_price(row["price"]), run_time, run_time >= late_time))
     return result, warnings
+
+
+def _consider(folder: Path, run_file: Path, label: str, chosen: dict, warnings: list[str]) -> None:
+    """處理一份執行紀錄：合格且比已選的優先就換上去。優先序：notify.requested 為 true 的先，再比 as_of 早的先。"""
+    try:
+        record = json.loads(run_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        warnings.append(f"{label}：讀取失敗（{type(exc).__name__}）")
+        return
+    verdict = _qualify(record)
+    if verdict is None:
+        return
+    if isinstance(verdict, str):
+        warnings.append(f"{label}：{verdict}")
+        return
+    as_of, session_date, mode = verdict
+    notify = record.get("notify")
+    requested = isinstance(notify, dict) and notify.get("requested") is True
+    rank = (0 if requested else 1, as_of)
+    key = (session_date, mode)
+    if key in chosen and rank >= chosen[key][0]:
+        return
+    frame = _read_rows(folder, record["files"]["final_csv"])     # 名單讀不到也算不合格，讓其他合格紀錄遞補
+    if isinstance(frame, str):
+        warnings.append(f"{label}：{frame}")
+        return
+    chosen[key] = (rank, frame)

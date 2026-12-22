@@ -327,11 +327,9 @@ SIGNAL_ROW_TYPES = {
 }
 
 
-def _signal_row(item) -> dict | None:
-    """一檔的公開欄位；代號、燈號、條件狀態或進場日不對時回 None（整列丟掉）。
+def _signal_row(item: dict) -> dict | None:
+    """一檔的公開欄位（kind 已由呼叫端檢查）；代號、燈號、條件狀態或進場日不對時回 None（整列丟掉）。
     進場日只有觀察池類可以是空的（真正的入池日看不到），其他不合格的值不能當成空的，否則會顯示成錯的意思。"""
-    if not isinstance(item, dict) or item.get("kind") not in KINDS:
-        return None
     row = {key: check(item.get(key)) for key, check in SIGNAL_ROW_TYPES.items()}
     row["conditions"] = None if row["level"] == "suspect" else _signal_conditions(item.get("conditions"))
     entry_missing = row["entry_date"] is None and (item["kind"] == "chase" or item.get("entry_date") is not None)
@@ -341,32 +339,38 @@ def _signal_row(item) -> dict | None:
 
 
 def public_signals(block: Block) -> dict:
-    """持有燈號：資料日、報價狀態、檔數與兩類的列；不公開 params 與 generated_at。
+    """持有燈號：資料日、報價狀態、兩類的列、各燈號檔數與被丟掉的檔數（other 是連類別都不認得的）。
+    檔數由留下的列重新算，不用檔案裡的 counts，摘要才會和頁面列出的一致；不公開 params 與 generated_at。
     報價狀態不認得、rows 不是清單、或有列但沒有一列合格時是 broken（不能顯示成「沒有追蹤中的股票」）。"""
     if block.status != OK:
         return _status(block)
     document = block.data
-    items, counts = document.get("rows"), document.get("counts")
+    items = document.get("rows")
+    if document.get("quote_state") not in QUOTE_STATES or not isinstance(items, list):
+        return {"status": BROKEN, "version": None}
     rows = {kind: [] for kind in KINDS}
-    if document.get("quote_state") in QUOTE_STATES and isinstance(items, list):
-        for item in items:
-            row = _signal_row(item)
-            if row is not None:
-                rows[item["kind"]].append(row)
-        if not items or any(rows.values()):
-            counts = counts if isinstance(counts, dict) else {}
-            by_kind = {kind: counts.get(kind) if isinstance(counts.get(kind), dict) else {} for kind in KINDS}
-            return {"status": OK, "session_date": _date(document.get("session_date")),
-                    "quote_state": document["quote_state"],
-                    "counts": {kind: {level: _integer(by_kind[kind].get(level)) for level in LEVELS} for kind in KINDS},
-                    **rows}
-    return {"status": BROKEN, "version": None}
+    dropped = dict.fromkeys((*KINDS, "other"), 0)
+    for item in items:
+        kind = item.get("kind") if isinstance(item, dict) and item.get("kind") in KINDS else "other"
+        row = None if kind == "other" else _signal_row(item)
+        if row is None:
+            dropped[kind] += 1
+        else:
+            rows[kind].append(row)
+    if items and not any(rows.values()):
+        return {"status": BROKEN, "version": None}
+    counts = {kind: {level: sum(row["level"] == level for row in rows[kind]) for level in LEVELS} for kind in KINDS}
+    return {"status": OK, "session_date": _date(document.get("session_date")), "quote_state": document["quote_state"],
+            "counts": counts, "dropped": dropped, **rows}
 
 
 def _day_signals(block: Block, warn: Callable[[str], None], label: str) -> dict:
+    """某一天的持有燈號；內容不合格或有列被丟掉時印一行警告（只有檔數，沒有內容）。"""
     result = public_signals(block)
     if block.status == OK and result["status"] == BROKEN:
         warn(f"{label}：內容不合格，顯示為沒有燈號資料")
+    elif result["status"] == OK and (total := sum(result["dropped"].values())):
+        warn(f"{label}：{total} 檔資料不合格，未列出")
     return result
 
 

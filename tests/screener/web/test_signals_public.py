@@ -92,9 +92,17 @@ def test_other_fields_are_type_checked():
     broken = conditions()
     broken["swing"].update(date="<b>", value="abc")
     assert _one(conditions=broken)["conditions"]["swing"] == {"state": "ok", "date": None, "value": None}
-    result = _public(signals_document([], session_date="/Users/x", counts={"chase": {"hold": "3"}, "pool": 1}))
-    assert result["session_date"] is None
-    assert result["counts"] == {kind: dict.fromkeys(public.LEVELS) for kind in public.KINDS}
+    assert _public(signals_document([], session_date="/Users/x"))["session_date"] is None
+
+
+def test_counts_come_from_the_kept_rows_and_dropped_rows_are_counted():
+    rows = [signal_row("1", level="exit", conditions=None), signal_row("2"), signal_row("3", "pool", "sell"),
+            signal_row("4", "pool", "watch"), signal_row("5", "other"), 7]
+    result = _public({**signals_document(), "rows": rows, "counts": {"chase": {"exit": 99}, "pool": 1}})
+    zero = dict.fromkeys(public.LEVELS, 0)
+    assert result["counts"] == {"chase": {**zero, "hold": 1}, "pool": {**zero, "watch": 1}}
+    assert result["dropped"] == {"chase": 1, "pool": 1, "other": 2}
+    assert _public(signals_document())["dropped"] == {"chase": 0, "pool": 0, "other": 0}
 
 
 @pytest.mark.parametrize("overrides", [

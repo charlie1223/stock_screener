@@ -107,3 +107,17 @@ def test_missing_values_never_print_none_or_nan():
 
 def test_names_are_escaped():
     assert "&lt;b&gt;" in _html(signals_document([signal_row(name="<b>")]))
+
+
+def test_dropped_rows_are_stated_instead_of_an_empty_section():
+    html = _html(signals_document([signal_row(level="exit", conditions=None), signal_row("4444", "pool")]))
+    chase = html[html.index("<h2>右側選股</h2>"):html.index("<h2>觀察池</h2>")]
+    assert "另有 1 檔資料不合格，未列出" in chase and html.count("未列出") == 1
+    assert "這一類目前沒有股票" not in html
+    assert "右側選股：該出場 0、留意 0、續抱 0、資料異常 0" in html
+    assert "未列出" not in _html()
+
+
+def test_dropped_rows_of_unknown_kind_are_stated_once():
+    html = _html(signals_document([signal_row(kind="x"), signal_row("4444", "pool")]))
+    assert html.count("另有 1 檔資料不合格，未列出") == 1 and "這一類目前沒有股票" in html

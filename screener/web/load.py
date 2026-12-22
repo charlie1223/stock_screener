@@ -107,7 +107,7 @@ def _versioned(path: Path, expected: int, warnings: list[str], label: str) -> Bl
         return Block(BROKEN)
     version = data.get("schema_version")
     if version != expected:
-        warnings.append(f"{label}：{path.name} 的格式版本 {version} 不支援")
+        warnings.append(f"{label}：{path.name} 的格式版本 {version!r} 不支援")    # !r：檔案裡的怪字元印得出來
         return Block(UNSUPPORTED, version=version)
     return Block(OK, data)
 

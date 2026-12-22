@@ -33,10 +33,16 @@
 </ul>
 {% endif %}
 </article>
-{% else %}
+{% endfor %}
+{% if section.dropped %}
+<p class="notice">另有 {{ section.dropped }} 檔資料不合格，未列出</p>
+{% elif not section.cards %}
 <p class="empty">這一類目前沒有股票</p>
+{% endif %}
 {% endfor %}
-{% endfor %}
+{% if dropped_other %}
+<p class="notice">另有 {{ dropped_other }} 檔資料不合格，未列出</p>
+{% endif %}
 {% endif %}
 {% endif %}
 {% endblock %}

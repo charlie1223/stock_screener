@@ -24,14 +24,19 @@ ROBOTS = "User-agent: *\nDisallow: /\n"
 HEADERS = "/*\n  X-Robots-Tag: noindex\n"
 
 
+def _sensitive_words(text: str) -> list[str]:
+    lowered = text.lower()
+    return [word for word in SENSITIVE if word.lower() in lowered]
+
+
 def find_sensitive(root: Path) -> list[tuple[str, str]]:
     """root 底下每個檔案含有哪些敏感字串：[(相對路徑, 字串)]，依路徑排序。"""
     root = Path(root)
     hits = []
     for path in sorted(root.rglob("*")):
         if path.is_file():
-            text = path.read_bytes().decode("utf-8", errors="replace").lower()
-            hits += [(path.relative_to(root).as_posix(), word) for word in SENSITIVE if word.lower() in text]
+            text = path.read_bytes().decode("utf-8", errors="replace")
+            hits += [(path.relative_to(root).as_posix(), word) for word in _sensitive_words(text)]
     return hits
 
 
@@ -50,12 +55,17 @@ def _render_performance(output_root: Path, site: render.Site, warn: Callable[[st
 
 def _render_signals(output_root: Path, days: list[str], site: render.Site, warn: Callable[[str], None]) -> str:
     """持有燈號頁：只用最新一天的燈號，沒有就顯示「今天沒有燈號資料」，不往回找。失敗的處理同 _render_performance。
-    讀檔與內容的警告在 _render_all 讀那一天時已經印過，這裡不重複印。"""
+    讀檔與內容的警告在 _render_all 讀那一天時已經印過，這裡不重複印。
+    寫檔與敏感字串掃描失敗會讓整個網站不更新，所以在這裡先檢查同樣的條件，壞內容只影響這一頁。"""
     try:
-        return render.render_signals(public.public_signals(load.load_signals(output_root, days[-1])), site=site)
+        html = render.render_signals(public.public_signals(load.load_signals(output_root, days[-1])), site=site)
+        html.encode("utf-8")
+        if not _sensitive_words(html):
+            return html
+        warn("持有燈號：內容含有不該公開的字串，顯示為今天沒有燈號資料")
     except Exception as exc:
         warn(f"持有燈號：這一頁無法產生（{type(exc).__name__}），顯示為今天沒有燈號資料")
-        return render.render_signals({"status": "broken", "version": None}, site=site)
+    return render.render_signals({"status": "broken", "version": None}, site=site)
 
 
 def _render_all(output_root: Path, days: list[str], site: render.Site,

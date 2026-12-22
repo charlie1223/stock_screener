@@ -19,6 +19,9 @@
 </div>
 <section id="tab-pool">
 {% if cards %}
+{% if has_lights %}
+<p class="muted">燈號用來控制虧損，歷史上照燈號出場的平均報酬低於抱著不動；說明見<a href="{{ root }}signals.html">持有燈號頁</a>。</p>
+{% endif %}
 <form id="pool-controls" class="controls">
 <label><input type="checkbox" name="onlynew"> 只看新進</label>
 <label><input type="checkbox" name="onlyok"> 只看今天成立</label>

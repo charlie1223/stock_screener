@@ -365,6 +365,7 @@ def render_watch(day: dict, *, nav: dict, site: Site) -> str:
     lights = {row["stock_id"]: LEVEL_TEXT[row["level"]] for row in day["signals"].get("pool", [])}
     return _page("watch.html", title=f"{date_label(day['date'])} 觀察池", root=DAY_ROOT, site=site, day=day, nav=nav,
                  current="watch", watch=watch, positions=POSITIONS, sorts=POOL_SORTS, suspect=SUSPECT_REASON,
+                 has_lights=day["signals"]["status"] == "ok",
                  cards=[pool_card(row, lights.get(row["stock_id"])) for row in watch["pool"]] if ok else [],
                  failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
                  stale=[MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if ok else [])
@@ -645,7 +646,9 @@ def render_signals(signals: dict, *, site: Site) -> str:
         "label": label, "names": names,
         "summary": "、".join(f"{text} {number(signals['counts'][kind][level])}" for level, text in LEVEL_TEXT.items()),
         "cards": [signal_card(row, signals["session_date"]) for row in signals[kind]],
+        "dropped": signals["dropped"][kind],
     } for kind, label, names in SIGNAL_SECTIONS]
     return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=True,
                  session_date=signals["session_date"] or DASH, quote_state=QUOTE_STATE_TEXT[signals["quote_state"]],
-                 sections=sections, has_rows=any(section["cards"] for section in sections))
+                 sections=sections, has_rows=any(section["cards"] for section in sections),
+                 dropped_other=signals["dropped"]["other"])

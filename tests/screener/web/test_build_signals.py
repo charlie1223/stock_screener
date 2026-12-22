@@ -4,9 +4,13 @@ import re
 
 import pytest
 
-from screener.web import build, render
+from screener.web import build, public, render
+from tests.screener.web.helpers import watch_document, write_json
 from tests.screener.web.signals_helpers import signal_row, signals_document
 from tests.screener.web.test_build import _build, _two_days
+
+
+LIGHT_LINE = '<p>燈號：{}｜<a href="../../signals.html">持有燈號頁（最新）</a></p>'
 
 
 def _site(tmp_path, latest=None, previous=None):
@@ -79,8 +83,73 @@ def test_nothing_sensitive_reaches_the_site(tmp_path):
 
 def test_watch_card_uses_the_signals_of_that_day(tmp_path):
     site, _ = _site(tmp_path, signals_document())
-    assert '<p>燈號：<a href="../../signals.html">留意</a></p>' in _read(site, "d/20261204/watch.html")
+    assert LIGHT_LINE.format("留意") in _read(site, "d/20261204/watch.html")
     assert "燈號：" not in _read(site, "d/20261203/watch.html")
+
+
+def test_card_of_an_older_day_says_the_link_goes_to_the_latest_page(tmp_path):
+    older = signals_document([signal_row("4444", "pool", "watch")])
+    site, _ = _site(tmp_path, signals_document([signal_row("4444", "pool")]), older)
+    assert LIGHT_LINE.format("留意") in _read(site, "d/20261203/watch.html")        # 那一天的燈號
+    assert LIGHT_LINE.format("續抱") in _read(site, "d/20261204/watch.html")
+
+
+STALE_NOTE = "上櫃日K過期，這個市場的股票不計入"
+STALE_LINES = f'<p class="notice">{STALE_NOTE}</p>\n<p class="notice">日K過期的市場：上櫃</p>'
+
+
+def _site_with_watch(tmp_path, latest, previous=None, signals=None):
+    """latest／previous 是那一天的 watch_pool.json（None＝刪掉）；燈號只有最新一天有。"""
+    output, site, messages = _two_days(tmp_path), tmp_path / "site", []
+    write_json(output / "20261204" / "signals.json", signals or signals_document())
+    for day, document in (("20261203", previous), ("20261204", latest)):
+        path = output / day / "watch_pool.json"
+        path.unlink()
+        if document is not None:
+            write_json(path, document)
+    assert _build(output, site, messages) == 0
+    return site
+
+
+def test_stale_market_of_the_latest_day_is_stated_in_the_pool_section(tmp_path):
+    site = _site_with_watch(tmp_path, watch_document(stale_markets=["TPEX"], notes=[STALE_NOTE]))
+    html = _read(site, "signals.html")
+    assert STALE_LINES in html[html.index("<h2>觀察池</h2>"):] and html.count("日K過期的市場") == 1
+    assert STALE_LINES in _read(site, "d/20261204/watch.html")                      # 和觀察池頁同樣的句子
+
+
+def test_stale_market_is_stated_even_when_no_stock_is_listed(tmp_path):
+    site = _site_with_watch(tmp_path, watch_document([], stale_markets=["TPEX"], notes=[STALE_NOTE]),
+                            signals=signals_document([]))
+    html = _read(site, "signals.html")
+    assert "目前沒有追蹤中的股票" in html and STALE_LINES in html
+
+
+def test_no_stale_notice_without_a_stale_market(tmp_path):
+    """前一天過期不算；沒有過期市場時，其他提示也不搬過來。"""
+    site = _site_with_watch(tmp_path, watch_document(notes=["沒有參考交易日（資料庫沒有日K）"]),
+                            watch_document(stale_markets=["TPEX"], notes=[STALE_NOTE]))
+    html = _read(site, "signals.html")
+    assert "公司2222" in html and "日K" not in html
+
+
+@pytest.mark.parametrize("latest", [None, {"schema_version": 3, "stale_markets": ["TPEX"]}], ids=["missing", "broken"])
+def test_signals_page_works_without_a_usable_watch_file(tmp_path, latest):
+    html = _read(_site_with_watch(tmp_path, latest), "signals.html")
+    assert "公司2222" in html and "日K過期" not in html
+
+
+def test_unexpected_shape_in_one_day_only_drops_the_signals_of_that_day(tmp_path, monkeypatch):
+    def boom(block):
+        raise KeyError("/Users/someone/secret")
+
+    monkeypatch.setattr(public, "public_signals", boom)
+    site, messages = _site(tmp_path, signals_document())
+    assert "今天沒有燈號資料" in _read(site, "signals.html")
+    html = _read(site, "d/20261204/watch.html")
+    assert "丁公司" in html and "燈號：" not in html
+    assert any("20261204 持有燈號" in message and "KeyError" in message for message in messages)
+    assert not any("secret" in message for message in messages)
 
 
 def test_dropped_rows_are_stated_on_the_page_and_in_one_warning(tmp_path):

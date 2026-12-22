@@ -1,4 +1,6 @@
 """績效頁：說明、彙總表、逐筆清單、各種狀態與缺資料、跳脫。"""
+import re
+
 from screener.web import public, render
 from screener.web.load import Block
 from tests.screener.web.perf_helpers import (cell, exited, perf_document, pick_row, returns, signal,
@@ -130,6 +132,8 @@ def test_missing_cost_does_not_print_none():
 # ---- 照燈號出場（持有燈號設計文件第 10 節） ----
 NOTE = "剛開始累積時，已有結果的多半是較早觸發出場的，會偏向虧損；筆數少於 20 僅供參考。"
 NO_RESULT = "還沒有照燈號出場的結果"
+SAME_DAY_NOTE = "選出當天收盤就成立「該出場」的，以隔日開盤買進時會在同一個開盤賣出，報酬記為 0%，仍計入筆數。"
+HOLD_NOTE = "抱著不動最多算到第 60 個交易日收盤，未滿的算到最新收盤。"
 
 
 def _section(html):
@@ -153,6 +157,22 @@ def test_signal_section_without_results():
     for broken in (None, "x"):
         section = _section(_html(perf_document(signal_summary=broken)))
         assert NO_RESULT in section and "None" not in section and "筆、" not in section
+
+
+def test_signal_section_always_explains_how_it_is_counted():
+    for summary in (signal_summary(), signal_summary(0), None):
+        section = _section(_html(perf_document(signal_summary=summary)))
+        assert [section.count(note) for note in (NOTE, SAME_DAY_NOTE, HOLD_NOTE)] == [1, 1, 1]
+
+
+def test_signal_section_columns_match_their_values():
+    """每個表頭底下是自己的數字（最佳、最差不能對調）。"""
+    first = _section(_html()).split("</thead>")[0:2]
+    headers = re.findall(r"<th(?: [^>]*)?>(.*?)</th>", first[0])
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", first[1].split("</tr>")[0])
+    assert dict(zip(headers, cells, strict=True)) == {
+        "進場價": "選股價", "筆數": "4", "勝率": "25.0%（1／4）", "平均": "-2.25%", "扣成本": "-2.84%", "中位數": "-3.50%",
+        "最佳": "+8.25%", "最差": "-9.75%", "同一批抱著不動的平均": "+5.15%"}
 
 
 def test_signal_section_with_one_empty_entry():

@@ -358,6 +358,11 @@ def pool_card(row: dict, signal: str | None = None) -> dict:
     }
 
 
+def _stale_labels(watch: dict) -> list[str]:
+    """日K過期、整個市場不計入的市場名稱；觀察池資料不能用時是空的。"""
+    return [MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if watch["status"] == "ok" else []
+
+
 def render_watch(day: dict, *, nav: dict, site: Site) -> str:
     """觀察池頁（設計文件 6.4）：摘要、池子（卡片＋篩選排序）、候選、剔除。"""
     watch = day["watch"]
@@ -368,7 +373,7 @@ def render_watch(day: dict, *, nav: dict, site: Site) -> str:
                  has_lights=day["signals"]["status"] == "ok",
                  cards=[pool_card(row, lights.get(row["stock_id"])) for row in watch["pool"]] if ok else [],
                  failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
-                 stale=[MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if ok else [])
+                 stale=_stale_labels(watch))
 
 
 # ---- 大盤頁（設計文件 6.5）。只呈現數字：不加燈號、顏色判定或結論文字 ----
@@ -599,10 +604,10 @@ def render_performance(perf: dict, *, site: Site) -> str:
 # ---- 持有燈號頁（持有燈號設計文件第 13 節）：站台根目錄的 signals.html，內容是最新一天的燈號，不在 PAGES 裡 ----
 
 QUOTE_STATE_TEXT = {"official": "正式日線", "after_close": "收盤後報價", "intraday": "盤中暫定", "stale": "沿用前一份報價"}
-# 觀察池類的進場日是入池日，不是買點，所以欄名不同
+# 觀察池類的進場日是入池日，不是買點，所以欄名不同；價格是還原價，和看盤軟體的收盤可能不同，欄名要寫出來
 SIGNAL_SECTIONS = (
     ("chase", "右側選股", {"date": "進場日", "price": "進場價", "since": "進場以來"}),
-    ("pool", "觀察池", {"date": "入池日", "price": "入池日收盤", "since": "入池以來"}),
+    ("pool", "觀察池", {"date": "入池日", "price": "入池日收盤（還原）", "since": "入池以來"}),
 )
 CONDITION_LABELS = (("ma", "20 日線"), ("swing", "前低"), ("burst", "大量區"))
 CONDITION_TEXT = {"broken": "破", "ok": "沒破", "unknown": "無法判斷"}
@@ -638,12 +643,15 @@ def signal_card(row: dict, session_date: str | None) -> dict:
     }
 
 
-def render_signals(signals: dict, *, site: Site) -> str:
-    """持有燈號頁：固定說明、兩類的檔數摘要、每一檔一張卡片；不是 ok 時顯示「今天沒有燈號資料」。"""
+def render_signals(signals: dict, *, site: Site, watch: dict | None = None) -> str:
+    """持有燈號頁：固定說明、兩類的檔數摘要、每一檔一張卡片；不是 ok 時顯示「今天沒有燈號資料」。
+    watch 是同一天的觀察池（public_watch 的輸出）：有市場日K過期時，那個市場的池中股票不會出現在燈號裡，
+    在觀察池區塊放和觀察池頁相同的提示。"""
     if signals["status"] != "ok":
         return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=False)
+    stale = _stale_labels(watch) if watch else []
     sections = [{
-        "label": label, "names": names,
+        "kind": kind, "label": label, "names": names,
         "summary": "、".join(f"{text} {number(signals['counts'][kind][level])}" for level, text in LEVEL_TEXT.items()),
         "cards": [signal_card(row, signals["session_date"]) for row in signals[kind]],
         "dropped": signals["dropped"][kind],
@@ -651,4 +659,4 @@ def render_signals(signals: dict, *, site: Site) -> str:
     return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=True,
                  session_date=signals["session_date"] or DASH, quote_state=QUOTE_STATE_TEXT[signals["quote_state"]],
                  sections=sections, has_rows=any(section["cards"] for section in sections),
-                 dropped_other=signals["dropped"]["other"])
+                 dropped_other=signals["dropped"]["other"], stale=stale, notes=watch["notes"] if stale else [])

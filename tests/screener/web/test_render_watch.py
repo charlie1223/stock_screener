@@ -128,7 +128,7 @@ def test_signal_line_matches_the_pool_row_of_that_day(tmp_path):
                                                           signal_row("8888")]))
     html = _render(tmp_path)
     assert html.count("燈號：") == 1                 # 8888 只在右側選股那一類，不算
-    assert '<p>燈號：<a href="../../signals.html">續抱</a></p>' in html.split('/8888"')[0]
+    assert '<p>燈號：續抱｜<a href="../../signals.html">持有燈號頁（最新）</a></p>' in html.split('/8888"')[0]
 
 
 def test_no_signal_line_without_signals(tmp_path):

@@ -393,7 +393,8 @@ def public_day(day: DayData, warn: Callable[[str], None] = lambda message: None)
         "market_env": _guard(public_env, day.market_env, warn, f"{day.day} 大盤環境"),
         "foreign": _guard(lambda block: public_table(block, FOREIGN_COLUMNS), day.foreign, warn, f"{day.day} 外資氛圍"),
         "watch": _guard(public_watch, day.watch, warn, f"{day.day} 觀察池"),
-        "signals": _day_signals(day.signals, warn, f"{day.day} 持有燈號"),
+        "signals": _guard(lambda block: _day_signals(block, warn, f"{day.day} 持有燈號"), day.signals, warn,
+                          f"{day.day} 持有燈號"),
     }
 
 

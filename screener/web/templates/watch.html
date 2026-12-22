@@ -6,12 +6,7 @@
 {{ m.unavailable(watch, "觀察池") }}
 {% else %}
 <p>參考日 {{ watch.reference_day or "—" }}｜池子 {{ watch.counts.pool | number }} 檔｜新進 {{ watch.counts.new | number }}｜剔除 {{ watch.counts.excluded | number }}｜候選 {{ watch.counts.candidates | number }}｜今天不成立 {{ failing }}</p>
-{% for note in watch.notes %}
-<p class="notice">{{ note }}</p>
-{% endfor %}
-{% if stale %}
-<p class="notice">日K過期的市場：{{ stale | join("、") }}</p>
-{% endif %}
+{{ m.watch_notices(watch.notes, stale) }}
 <div class="tabs" data-tabs>
 <button type="button" data-tab="tab-pool">池子（{{ watch.pool | length }}）</button>
 <button type="button" data-tab="tab-candidates">候選（{{ watch.candidates | length }}）</button>
@@ -39,7 +34,7 @@
 <h3>{{ m.stock(row.stock_id, site) }} {{ row.name or "" }} <span class="muted">{{ card.market }}｜{{ row.industry or "—" }}</span></h3>
 <p>入池 {{ row.entry_date or "—" }}（{{ row.pool_days | number }}{% if row.pool_days_capped %}+{% endif %} 天）{% if row.is_new %} <span class="tag new">新進</span>{% endif %}</p>
 {% if card.signal %}
-<p>燈號：<a href="{{ root }}signals.html">{{ card.signal }}</a></p>
+<p>燈號：{{ card.signal }}｜<a href="{{ root }}signals.html">持有燈號頁（最新）</a></p>
 {% endif %}
 <p>A：{{ row.a_reason or "—" }}｜乖離 240 日線 {{ row.ma_gap_pct | signed(1) }}{% if row.new_high_recent %}｜近期創一年新高{% elif row.new_high_recent is none %}｜近期創一年新高資料不足{% endif %}</p>
 <p>B1：{{ card.b1 }}{% for flag in card.flags %} <span class="tag">{{ flag }}</span>{% endfor %}</p>

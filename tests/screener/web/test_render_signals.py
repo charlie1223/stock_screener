@@ -62,15 +62,21 @@ def test_provisional_only_where_marked():
 
 def test_pool_card_labels_and_older_bar_date():
     card = _card(_html(), "5555")
-    assert "入池日 2026-11-24" in card and "入池日收盤 40.00" in card and "入池以來" in card
+    assert "入池日 2026-11-24" in card and "入池日收盤（還原） 40.00" in card and "入池以來" in card
     assert f"最新價 42.02（{PREV} 的日線）" in card
     assert "的日線" not in _card(_html(), "4444")
 
 
 def test_member_without_visible_entry_date():
     card = _card(_html(), "6666")
-    assert "入池日 60 個交易日以上" in card and "入池日收盤 —" in card and "已過" not in card
+    assert "入池日 60 個交易日以上" in card and "入池日收盤（還原） —" in card and "已過" not in card
     assert "前低：無法判斷" in card and "大量區：無法判斷" in card
+
+
+def test_missing_return_shows_a_dash():
+    """資料異常的列沒有報酬。"""
+    card = _card(_html(signals_document([signal_row("7777", level="suspect", return_pct=None)])), "7777")
+    assert '進場以來 <span class="">—</span>' in card and "%</span>" not in card
 
 
 def test_no_burst_bar_is_explained_and_suspect_has_no_conditions():

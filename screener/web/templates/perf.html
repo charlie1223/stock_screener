@@ -41,6 +41,8 @@
 <p class="muted">還沒有結果 {{ signal.counts.pending }} 筆、前一段未結束又選出 {{ signal.counts.repeat }} 筆、資料異常 {{ signal.counts.suspect }} 筆</p>
 {% endif %}
 <p class="muted">剛開始累積時，已有結果的多半是較早觸發出場的，會偏向虧損；筆數少於 20 僅供參考。</p>
+<p class="muted">選出當天收盤就成立「該出場」的，以隔日開盤買進時會在同一個開盤賣出，報酬記為 0%，仍計入筆數。</p>
+<p class="muted">抱著不動最多算到第 60 個交易日收盤，未滿的算到最新收盤。</p>
 {% for list in lists %}
 <h2>逐筆：{{ list.label }}</h2>
 {% if has_picks %}

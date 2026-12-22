@@ -53,12 +53,15 @@ def _render_performance(output_root: Path, site: render.Site, warn: Callable[[st
         return render.render_performance({"status": "broken", "version": None}, site=site)
 
 
-def _render_signals(output_root: Path, days: list[str], site: render.Site, warn: Callable[[str], None]) -> str:
+def _render_signals(output_root: Path, days: list[str], watch: dict, site: render.Site,
+                    warn: Callable[[str], None]) -> str:
     """持有燈號頁：只用最新一天的燈號，沒有就顯示「今天沒有燈號資料」，不往回找。失敗的處理同 _render_performance。
+    watch 是同一天已經轉換好的觀察池，只用來標出日K過期的市場。
     讀檔與內容的警告在 _render_all 讀那一天時已經印過，這裡不重複印。
     寫檔與敏感字串掃描失敗會讓整個網站不更新，所以在這裡先檢查同樣的條件，壞內容只影響這一頁。"""
     try:
-        html = render.render_signals(public.public_signals(load.load_signals(output_root, days[-1])), site=site)
+        html = render.render_signals(public.public_signals(load.load_signals(output_root, days[-1])), site=site,
+                                     watch=watch)
         html.encode("utf-8")
         if not _sensitive_words(html):
             return html
@@ -97,7 +100,7 @@ def _render_all(output_root: Path, days: list[str], site: render.Site,
     latest_nav = {"prev": days[-2] if len(days) > 1 else None, "next": None}
     pages["index.html"] = render.render_overview(loaded[days[-1]], nav=latest_nav, site=site, root="")
     pages["perf.html"] = _render_performance(output_root, site, warn)
-    pages["signals.html"] = _render_signals(output_root, days, site, warn)
+    pages["signals.html"] = _render_signals(output_root, days, loaded[days[-1]]["watch"], site, warn)
     pages["days.html"] = render.render_days([render.day_summary(loaded[day]) for day in days], site=site)
     return pages
 

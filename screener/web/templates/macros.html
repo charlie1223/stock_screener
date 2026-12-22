@@ -11,3 +11,13 @@
 <p class="empty">{{ what }}的檔案無法讀取</p>
 {% endif %}
 {%- endmacro %}
+
+{# 觀察池的提示與日K過期的市場；觀察池頁與持有燈號頁共用 #}
+{% macro watch_notices(notes, stale) -%}
+{% for note in notes %}
+<p class="notice">{{ note }}</p>
+{% endfor %}
+{% if stale %}
+<p class="notice">日K過期的市場：{{ stale | join("、") }}</p>
+{% endif %}
+{%- endmacro %}

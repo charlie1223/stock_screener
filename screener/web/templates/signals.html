@@ -13,9 +13,15 @@
 {% endfor %}
 {% if not has_rows %}
 <p class="empty">目前沒有追蹤中的股票</p>
+{% if stale %}
+{{ m.watch_notices(notes, stale) }}
+{% endif %}
 {% else %}
 {% for section in sections %}
 <h2>{{ section.label }}</h2>
+{% if stale and section.kind == "pool" %}
+{{ m.watch_notices(notes, stale) }}
+{% endif %}
 {% for card in section.cards %}
 <article class="card">
 <h3>{{ m.stock(card.stock_id, site) }} {{ card.name }} <span class="muted">{{ card.market }}</span></h3>

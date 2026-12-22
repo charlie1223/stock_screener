@@ -258,3 +258,18 @@ PERF_PARAMS = {
     "perf_late_time": "13:30",        # 執行時間在這之後的紀錄標成「收盤後」
     "perf_min_sample": 20,            # 筆數少於這個數字時，網頁與終端機都提醒樣本太少
 }
+
+# 持有燈號（持有燈號設計文件第 11 節）：只給 screener/signals/ 使用，不屬於選股門檻。
+# 資料異常的 11% 門檻沿用 SCREENING_PARAMS 的 watch_max_daily_move
+SIGNAL_PARAMS = {
+    "signal_ma_days": 20,            # 破均線：20 日簡單均線
+    "signal_swing_window": 5,        # 破前低：波段低點前後各 5 根
+    "signal_burst_window": 60,       # 破大量區：近 60 個交易日內量最大的一根
+    "signal_burst_avg_days": 60,     # ……它當天的 60 日均量
+    "signal_burst_ratio": 2.0,       # ……量不低於均量的 2 倍才算大量 K
+    "signal_track_days": 60,         # 追強勢類追蹤 60 個交易日
+    "signal_chase_exit_breaks": 2,   # 追強勢類：至少 2 個條件成立＝該出場
+    "signal_pool_watch_breaks": 2,   # 觀察池類：至少 2 個條件成立＝留意
+    "signal_pool_removed_days": 5,   # 出池後繼續列出 5 個交易日
+    "signal_guard_before_days": 120, # 資料異常檢查：進場日前 120 個交易日起
+}

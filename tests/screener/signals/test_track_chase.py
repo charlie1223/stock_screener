@@ -1,4 +1,5 @@
 """追強勢類（右側選股）的分段與燈號。規則見持有燈號設計文件第 5.1、6.2、6.3、7 節。"""
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -198,9 +199,88 @@ def test_repick_after_window_starts_new_episode():
     bars = rising(n=100)
     dates = _dates(bars)
     same = _episodes([make_pick(dates[20]), make_pick(dates[80])], bars)       # 第 60 天還在同一段
-    assert [e.repicked_dates for e in same] == [(dates[80],)]
+    assert [(e.pick.session_date, e.repicked_dates) for e in same] == [(dates[20], (dates[80],)), (dates[80], ())]
     split = _episodes([make_pick(dates[20]), make_pick(dates[81])], bars)
     assert [(e.pick.session_date, e.end) for e in split] == [(dates[20], "expired"), (dates[81], "open")]
+
+
+@pytest.mark.parametrize("last_repick", [59, 60])
+def test_expired_with_repick_continues_from_last_repick(last_repick):
+    bars = rising(n=100)
+    start = 99 - 60                                         # 日曆最後一天是第 60 天，今天是第 61 天
+    dates = _dates(bars)[start:]                            # dates[k]＝第 k 天
+    picks = [make_pick(dates[0], price=120.0), make_pick(dates[30], price=134.0),
+             make_pick(dates[last_repick], price=139.0)]
+    old, new = _episodes(picks, bars)
+    assert (old.pick, old.end, old.repicked_dates) == (picks[0], "expired", (dates[30], dates[last_repick]))
+    assert (new.pick, new.end, new.trigger_date, new.repicked_dates) == (picks[2], "open", None, ())
+    row = _only(run_build(bars, picks=picks))
+    assert (row["entry_date"], row["entry_price"]) == (dates[last_repick], 139.0)
+    assert (row["days_held"], row["level"], row["repicked_dates"]) == (61 - last_repick, HOLD, ())
+
+
+def test_expired_without_repick_ends():
+    bars = rising(n=100)
+    picks = [make_pick(_dates(bars)[39])]
+    assert [e.end for e in _episodes(picks, bars)] == ["expired"]
+    assert run_build(bars, picks=picks)["rows"] == []
+
+
+def test_open_episode_does_not_continue():
+    bars = rising(n=100)
+    dates = _dates(bars)
+    picks = [make_pick(dates[40]), make_pick(dates[98])]    # 日曆最後一天是第 59 天，今天是第 60 天
+    episode, = _episodes(picks, bars)
+    assert (episode.end, episode.repicked_dates) == ("open", (dates[98],))
+    row = _only(run_build(bars, picks=picks))
+    assert (row["entry_date"], row["days_held"]) == (dates[40], 60)
+
+
+def test_exited_episode_does_not_continue():
+    bars = rising([BELOW_TWO] + [140 + 0.5 * i for i in range(70)])
+    dates = _dates(bars)                                    # 第 80 天觸發，之後早已超過 60 個交易日
+    episode, = _episodes([make_pick(dates[70]), make_pick(dates[75])], bars)
+    assert (episode.end, episode.trigger_date, episode.repicked_dates) == ("exit", dates[80], (dates[75],))
+
+
+def test_continuation_chain():
+    bars = rising(n=150)
+    dates = _dates(bars)
+    picks = [make_pick(dates[i]) for i in (10, 50, 90, 120)]
+    assert [(e.pick.session_date, e.end, e.repicked_dates) for e in _episodes(picks, bars)] == [
+        (dates[10], "expired", (dates[50],)), (dates[50], "expired", (dates[90],)),     # 第 90 天在第二段之內
+        (dates[90], "open", (dates[120],))]
+
+
+def test_continued_episode_can_exit():
+    bars = rising([BELOW_TWO], n=100)                       # 第 100 天破兩項：舊段第 90 天已期滿
+    dates = _dates(bars)
+    old, new = _episodes([make_pick(dates[30]), make_pick(dates[85])], bars)
+    assert (old.end, new.pick.session_date, new.end, new.trigger_date) == ("expired", dates[85], "exit", dates[100])
+
+
+def test_episodes_do_not_use_future_bars():
+    """在任一天截斷日線：那天以前已結束的段和完整計算相同，另外最多只有一段進行中，段首也相同。"""
+    rng = np.random.default_rng(7)
+    ends, continued = set(), 0
+    for _ in range(12):
+        bars = make_bars(100 * np.cumprod(1 + rng.normal(0.004, 0.012, 260)))
+        dates = _dates(bars)
+        picks = [make_pick(dates[i]) for i in sorted(rng.choice(np.arange(60, 260), 12, replace=False))]
+        full = _episodes(picks, bars)
+        ends |= {e.end for e in full}
+        continued += sum(new.pick.session_date in old.repicked_dates for old, new in zip(full, full[1:]))
+        for cut in range(60, 260):
+            today = dates[cut]
+            closed = [e for e in full if e.end != "open" and today >= (
+                e.trigger_date or dates[dates.index(e.pick.session_date) + 60])]
+            seen = _episodes([p for p in picks if p.session_date <= today], bars.iloc[:cut + 1])
+            assert seen[:len(closed)] == closed
+            for current in seen[len(closed):]:
+                expected = full[len(closed)]
+                assert len(seen) == len(closed) + 1 and (current.pick, current.end) == (expected.pick, "open")
+                assert current.repicked_dates == tuple(d for d in expected.repicked_dates if d <= today)
+    assert ends == {"exit", "expired", "open"} and continued > 0
 
 
 def test_episodes_sorted_by_date_then_stock():

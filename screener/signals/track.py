@@ -88,6 +88,8 @@ def _stock_episodes(picks: list[Pick], bars: pd.DataFrame | None, calendar: list
         end = "exit" if trigger else "expired" if has_bars and last_day is not None else "open"
         episodes.append(Episode(first, tuple(repicked), trigger, end,
                                 has_bars and _is_suspect(bars, first.session_date, params, max_move_pct)))
+        if end == "expired" and repicked:
+            i -= 1      # 到期後接續：下一段從這一段最後一次又被選出的那筆開始
     return episodes
 
 

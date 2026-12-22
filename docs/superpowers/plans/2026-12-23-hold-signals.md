@@ -366,6 +366,7 @@ def summarize_signal(rows: list[dict], cost_pct: float, min_sample: int) -> dict
 - `test_expired_uses_day_60_close`、`test_pending_before_60_days`。
 - `test_hold_is_capped_at_60_days`：有 80 天資料 → `hold` 用第 60 天收盤，不是第 80 天。
 - `test_repeat_and_suspect_and_left`：各自的 `status`。
+- `test_continuation_head_is_not_repeat`：期滿後接續的那一筆選股 → `status` 照新的一段算（`exited`／`expired`／`pending`），不是 `repeat`；同一段內其他又被選出的仍是 `repeat`。
 - `test_event_factor_applied`：出場前有除息 → 報酬和既有 `_return` 的算法一致（手算值）。
 - `test_summarize_signal_counts_and_small_sample`：3 筆（+10、−5、`pending`）→ `count == 2`、`wins == 1`、`avg == 2.5`、`pending == 1`、`small_sample is True`。
 - `test_existing_horizon_numbers_unchanged`：同一組輸入，`compute(...)` 有沒有傳 `signals`，每列的 `returns` 完全相同。

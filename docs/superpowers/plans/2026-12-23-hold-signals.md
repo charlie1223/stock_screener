@@ -219,12 +219,12 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
 - `trigger_date` 只在段首日（含）到第 60 個交易日（含）之間找，門檻 `signal_chase_exit_breaks`。
 - `Episode.suspect`：段首往前 `signal_guard_before_days` 列到最後一列的還原收盤，用 `suspect()` 檢查。沒有日線的代號 → `end="open"`、`trigger_date=None`、`suspect=False`。
 - `build` 裡每一檔的日線：歷史的 open/high/low/close 乘上 `factors.get(代號, 1.0)`；`today` 有這一檔而且 `session_date` 晚於它最後一根日線 → 在後面接一列（date＝`session_date`）。`quote_state == "official"` 時不接。
-- 追強勢類只列「每檔最新的一段」，而且今天距段首不超過 60 個交易日。燈號：`suspect` → SUSPECT；`end == "exit"` → EXIT（`exit_since=trigger_date`、`provisional=False`）；否則今天（含接上的那一列）`breaks >= 2` → EXIT（`exit_since=`今天、`provisional=True`）；否則今天 `ma_state == "broken"` → WATCH；其餘 HOLD。`entry_price`＝`pick.price`（原始名單價，不還原）；`return_pct`＝`最新還原收盤 ÷ entry_adj − 1`（百分比，四捨五入到小數兩位），其中 `entry_adj = pick.price × 段首日那一列的還原係數`（`adjust_bars` 給的 `adj_factor`，再乘上今天的 `factors`）；段首日沒有正式日線（今天才選出）時 `entry_adj = pick.price`；`pick.price` 是 None → `return_pct` 是 None。
-- 觀察池類：`pool` 每列一筆。`pool_days_capped` 為真 → `entry_date`、`entry_price`、`return_pct`、`days_held` 是 None。否則 `entry_price`＝入池日的還原收盤（乘過今天的係數）。燈號：`suspect` → SUSPECT；今天 `breaks >= signal_pool_watch_breaks` → WATCH；其餘 HOLD。資料異常檢查的起點：入池日往前 120 列；capped 的從最後一列往回 180 列。
+- 追強勢類只列「每檔最新的一段」，而且今天距段首不超過 60 個交易日。燈號：`suspect` → SUSPECT；`end == "exit"` → EXIT（`exit_since=trigger_date`、`provisional=False`）；否則今天（含接上的那一列）`breaks >= 2` → EXIT（`exit_since=`今天、`provisional=True`）；否則今天 `ma_state == "broken"` → WATCH；其餘 HOLD。`entry_price`＝`pick.price`（原始名單價，不還原）；`return_pct`＝`最新還原收盤 ÷ entry_adj − 1`（百分比，四捨五入到小數兩位），其中 `entry_adj = pick.price × 段首日那一列的還原係數`（`adjust_bars` 給的 `adj_factor`，再乘上今天的 `factors`）；段首日沒有正式日線（今天才選出）時 `entry_adj = pick.price`；段首日早於這一檔最後一根正式日線卻沒有那一根，或 `pick.price` 是 None，或燈號是 SUSPECT → `return_pct` 是 None。
+- 觀察池類：`pool` 每列一筆。`pool_days_capped` 為真 → `entry_date`、`entry_price`、`return_pct`、`days_held` 是 None。否則 `entry_price`＝入池日的還原收盤（乘過今天的係數）。燈號：`suspect` → SUSPECT（`return_pct` 是 None）；今天 `breaks >= signal_pool_watch_breaks` → WATCH；其餘 HOLD。資料異常檢查的起點：入池日往前 120 列；capped 的從最後一列往回 180 列。
 - 出池：照設計 §5.2（`history` 最後在池日 L、交易日曆上的下一天是出池日、最近 5 個交易日內）。燈號 EXIT、`exit_since`＝出池日、`provisional=False`。該代號在 `excluded` 而且 `price_suspect` 為真 → SUSPECT。名稱與市場：先找 `excluded`，再找 `stock_info`。`reasons`：「已出池（日期）」加上 `excluded` 的原因（當天出池才有）。
 - 沒有日線、也沒有今天報價的代號：不列入；回傳字典多一個鍵 `skipped`（這些代號的清單），寫檔時不輸出它。
 - `conditions`：`{"ma": {"state", "value"}, "swing": {"state", "date", "value"}, "burst": {"state", "date", "value"}}`，取最後一列；SUSPECT 的列是 None。
-- `reasons` 用固定句型（數字用 `:g` 兩位小數）：`收盤 {c} 低於 20 日線 {v}`、`收盤 {c} 低於前低 {v}（{d}）`、`收盤 {c} 低於大量區低點 {v}（{d}）`、`{d} 起三項中兩項成立`、`{d} 又被選出`、`已出池（{d}）`、`資料異常：還原後單日漲跌超過 {n}%`、`暫定：以今天的報價判斷`。
+- `reasons` 用固定句型（數字用 `:g` 兩位小數）：`收盤 {c} 低於 20 日線 {v}`、`收盤 {c} 低於前低 {v}（{d}）`、`收盤 {c} 低於大量區低點 {v}（{d}）`、`{d} 起三項中兩項成立`、`{d} 又被選出`（段內又被選出 2 次以上時合成一句 `又被選出 {n} 次，最近 {d}`）、`已出池（{d}）`、`資料異常：還原後單日漲跌超過 {n}%`、`暫定：以今天的報價判斷`。
 - `counts`：`{"chase": {"hold","watch","exit","suspect"}, "pool": {...}}`。
 - 排序：EXIT、WATCH、HOLD、SUSPECT；同級內 `entry_date` 新到舊（None 排最後）、代號。
 
@@ -415,7 +415,7 @@ def _render_signals(output_root: Path, days: list[str], site: render.Site, warn)
 - `signals.html` 的內容照設計 §13：頁首固定文字（原文照抄）、連到 `perf.html`；摘要；兩個區塊（「右側選股」「觀察池」）；每列的欄位；燈號顯示文字 `續抱`／`留意`／`該出場`／`資料異常`，各帶一個 CSS class（`level-hold` 等）且文字本身就寫出級別；`provisional` 顯示「暫定」；`quote_state` 顯示「正式日線」「收盤後報價」「盤中暫定」「沿用前一份報價」；`entry_date` 是 None 的池中成員顯示「60 個交易日以上」；`rows` 是空的 → 「目前沒有追蹤中的股票」；`status != "ok"` → 「今天沒有燈號資料」。
 - 根目錄頁 `signals.html` 用 `days` 裡最新一天的 `signals`；那一天沒有就顯示「今天沒有燈號資料」，不往回找。不要加進 `render.PAGES`。
 - 導覽：`base.html` 兩處都加「燈號」連結（在「績效」旁）。
-- 觀察池頁：`pool_card` 多一個 `signal`（從當天 `public_signals` 的 `pool` 依代號對上；對不上或當天沒有燈號 → None，樣板不顯示那一行）；卡片內一行「燈號：{文字}」連到 `{root}signals.html`。
+- 觀察池頁：`pool_card` 多一個 `signal`（從當天 `public_signals` 的 `pool` 依代號對上；對不上或當天沒有燈號 → None，樣板不顯示那一行）；卡片內一行「燈號：{文字}」，後面的「持有燈號頁（最新）」連到 `{root}signals.html`。
 - `_render_all` 多一頁 `signals.html`；頁數每個站台多 1。
 
 - [ ] **Step 1: 寫失敗的測試**

@@ -1,0 +1,288 @@
+"""追強勢類（右側選股）的分段與燈號。規則見持有燈號設計文件第 5.1、6.2、6.3、7 節。"""
+import pandas as pd
+import pytest
+
+from screener.indicators.adjust import adjust_bars
+from screener.signals.track import EXIT, HOLD, ROW_KEYS, SUSPECT, WATCH, chase_episodes, tracked_ids
+from tests.screener.signals.helpers import (BELOW_MA, BELOW_TWO, PARAMS, make_bars, make_history, make_pick, make_pool,
+                                            rising, run_build)
+
+PICKED = 79     # rising() 最後一根的位置：選股日
+
+
+def _dates(bars):
+    return bars["date"].tolist()
+
+
+def _only(result):
+    assert len(result["rows"]) == 1
+    return result["rows"][0]
+
+
+def _episodes(picks, bars):
+    return chase_episodes(picks, {"1101": bars}, _dates(bars), PARAMS, 11.0)
+
+
+def test_hold_watch_exit_levels():
+    bars = [rising([140, 140.5, 141, 141.5], stock_id="1101"), rising([140, 140.5, 141, BELOW_MA], stock_id="1102"),
+            rising([140, 140.5, BELOW_TWO, BELOW_TWO], stock_id="1103")]
+    dates = _dates(bars[0])
+    result = run_build(bars, picks=[make_pick(dates[PICKED], stock_id=s) for s in ("1101", "1102", "1103")])
+    rows = {row["stock_id"]: row for row in result["rows"]}
+    assert {s: row["level"] for s, row in rows.items()} == {"1101": HOLD, "1102": WATCH, "1103": EXIT}
+    assert rows["1103"]["exit_since"] == dates[PICKED + 3] and rows["1103"]["provisional"] is False
+    assert rows["1101"]["exit_since"] is None and rows["1102"]["exit_since"] is None
+    assert result["counts"] == {"chase": {"hold": 1, "watch": 1, "exit": 1, "suspect": 0},
+                                "pool": {"hold": 0, "watch": 0, "exit": 0, "suspect": 0}}
+    assert all(tuple(row) == ROW_KEYS for row in result["rows"])
+    assert (rows["1101"]["kind"], rows["1101"]["name"], rows["1101"]["market"]) == ("chase", "公司1101", "TWSE")
+    assert rows["1101"]["entry_price"] == 100.0 and rows["1101"]["days_held"] == 5      # 今天是日曆最後一天的下一天
+
+
+def test_reasons_and_conditions():
+    bars = rising([140, 140.5, BELOW_TWO])
+    dates = _dates(bars)
+    row = _only(run_build(bars, picks=[make_pick(dates[PICKED])]))
+    ma = bars["close"].iloc[-20:].mean()
+    burst = dates[65]
+    assert row["reasons"] == [f"{dates[-1]} 起三項中兩項成立", f"收盤 130 低於 20 日線 {round(ma, 2):g}",
+                              f"收盤 130 低於大量區低點 132.5（{burst}）"]
+    assert row["conditions"] == {"ma": {"state": "broken", "value": pytest.approx(ma)},
+                                 "swing": {"state": "unknown", "date": None, "value": None},
+                                 "burst": {"state": "broken", "date": burst, "value": 132.5}}
+
+
+def test_swing_reason_and_unknown_ma():
+    bars = make_bars([100, 99, 98, 97, 96, 95, 96, 97, 98, 99, 100, 94])       # 不到 20 根
+    dates = _dates(bars)
+    row = _only(run_build(bars, picks=[make_pick(dates[-1])]))
+    assert row["level"] == HOLD and row["reasons"] == [f"收盤 94 低於前低 95（{dates[5]}）"]
+    assert row["conditions"]["ma"] == {"state": "unknown", "value": None}
+
+
+def test_exit_is_sticky_on_official_bars():
+    bars = rising([140, 140.5, BELOW_TWO, 138, 142, 145])
+    dates = _dates(bars)
+    row = _only(run_build(bars, picks=[make_pick(dates[PICKED])]))
+    assert row["conditions"]["ma"]["state"] == "ok"
+    assert (row["level"], row["exit_since"], row["provisional"]) == (EXIT, dates[PICKED + 3], False)
+
+
+def test_break_before_entry_does_not_count_but_entry_day_does():
+    bars = rising([BELOW_TWO, 142, 145])
+    dates = _dates(bars)
+    assert _episodes([make_pick(dates[81])], bars)[0].trigger_date is None
+    assert _episodes([make_pick(dates[80])], bars)[0].trigger_date == dates[80]
+
+
+def test_today_quote_only_trigger_is_provisional():
+    bars = rising([140])
+    picks = [make_pick(_dates(bars)[PICKED])]
+    session = "2026-04-28"
+    row = _only(run_build(bars, picks=picks, today={"1101": BELOW_TWO}, session_date=session))
+    assert (row["level"], row["provisional"], row["exit_since"]) == (EXIT, True, session)
+    assert (row["last_date"], row["last_price"]) == (session, BELOW_TWO)
+    assert row["reasons"][0] == f"{session} 起三項中兩項成立"
+    assert row["reasons"][-1] == "暫定：以今天的報價判斷"
+    assert _only(run_build(bars, picks=picks))["level"] == HOLD
+
+
+def test_official_state_ignores_quote():
+    bars = rising([140])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])], today={"1101": BELOW_TWO},
+                          quote_state="official"))
+    assert (row["level"], row["last_date"]) == (HOLD, _dates(bars)[-1])
+
+
+def test_quote_not_appended_when_official_bar_exists():
+    bars = rising([140])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])], today={"1101": BELOW_TWO},
+                          session_date=_dates(bars)[-1]))
+    assert (row["level"], row["last_price"], row["days_held"]) == (HOLD, 140.0, 1)
+
+
+def test_picked_today_uses_today_quote_as_day_zero():
+    bars = rising()
+    session = "2026-04-27"
+    assert session not in _dates(bars)
+    row = _only(run_build(bars, picks=[make_pick(session, price=140.0)], today={"1101": 141.4}, session_date=session))
+    assert (row["days_held"], row["entry_date"], row["last_date"]) == (0, session, session)
+    assert row["level"] == HOLD and row["return_pct"] == 1.0
+
+
+def test_picked_today_without_quote_is_not_exit_from_older_bar():
+    bars = rising([BELOW_TWO])                  # 昨天就破兩項，但那是進場之前
+    session = "2026-04-28"
+    row = _only(run_build(bars, picks=[make_pick(session)], session_date=session))
+    assert (row["level"], row["exit_since"], row["provisional"]) == (WATCH, None, False)
+    assert row["last_date"] == _dates(bars)[-1]
+
+
+def test_stock_with_only_today_quote_is_listed():
+    bars = rising(stock_id="1102")
+    session = "2026-04-27"
+    result = run_build(bars, picks=[make_pick(session)], today={"1101": 50.0}, session_date=session)
+    assert _only(result)["level"] == HOLD and result["skipped"] == []
+
+
+def test_no_quote_today_uses_last_official_bar():
+    bars = rising([140, BELOW_MA])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])], today={"9999": 10.0}))
+    assert (row["level"], row["last_date"], row["provisional"]) == (WATCH, _dates(bars)[-1], False)
+
+
+def test_no_bars_and_no_quote_is_skipped():
+    bars = rising()
+    result = run_build(bars, picks=[make_pick(_dates(bars)[-1], stock_id="2202")])
+    assert result["rows"] == [] and result["skipped"] == ["2202"]
+    episode, = chase_episodes([make_pick(_dates(bars)[0], stock_id="2202")], {}, _dates(bars), PARAMS, 11.0)
+    assert (episode.end, episode.trigger_date, episode.suspect) == ("open", None, False)
+
+
+def test_repick_while_open_keeps_first_entry():
+    bars = rising([140, 140.5, 141])
+    dates = _dates(bars)
+    picks = [make_pick(dates[81], price=140.5), make_pick(dates[PICKED], price=139.5)]      # 順序不影響
+    row = _only(run_build(bars, picks=picks))
+    assert (row["entry_date"], row["entry_price"]) == (dates[PICKED], 139.5)
+    assert tuple(row["repicked_dates"]) == (dates[81],)
+    assert row["reasons"] == [f"{dates[81]} 又被選出"]
+
+
+def test_repick_after_exit_starts_new_episode():
+    bars = rising([BELOW_TWO, 138, 142, 145])
+    dates = _dates(bars)
+    picks = [make_pick(dates[PICKED]), make_pick(dates[82])]
+    first, second = _episodes(picks, bars)
+    assert (first.end, first.trigger_date, first.repicked_dates) == ("exit", dates[80], ())
+    assert (second.pick.session_date, second.end) == (dates[82], "open")
+    row = _only(run_build(bars, picks=picks))
+    assert (row["entry_date"], row["level"]) == (dates[82], HOLD)
+
+
+def test_repick_on_trigger_day_starts_new_episode():
+    bars = rising([BELOW_TWO, 138])
+    dates = _dates(bars)
+    episodes = _episodes([make_pick(dates[PICKED]), make_pick(dates[80])], bars)
+    assert [e.pick.session_date for e in episodes] == [dates[PICKED], dates[80]]
+
+
+def test_provisional_exit_does_not_end_episode():
+    bars = rising([140])
+    session = "2026-04-28"
+    picks = [make_pick(_dates(bars)[PICKED]), make_pick(session)]
+    row = _only(run_build(bars, picks=picks, today={"1101": BELOW_TWO}, session_date=session))
+    assert row["entry_date"] == _dates(bars)[PICKED] and tuple(row["repicked_dates"]) == (session,)
+    assert row["level"] == EXIT and row["provisional"] is True
+
+
+def test_track_window_60_days():
+    bars = rising(n=100)
+    dates = _dates(bars)                                    # 今天是第 100 天
+    assert _only(run_build(bars, picks=[make_pick(dates[40])]))["days_held"] == 60
+    result = run_build(bars, picks=[make_pick(dates[39])])
+    assert result["rows"] == [] and result["skipped"] == []
+    ends = [_episodes([make_pick(dates[i])], bars)[0].end for i in (39, 40)]
+    assert ends == ["expired", "open"]                      # 日曆最後一天是第 60 天、第 59 天
+
+
+def test_trigger_only_within_60_days():
+    bars = rising([BELOW_TWO, 131], n=100)                  # 第 100 天破兩項
+    dates = _dates(bars)
+    on_day_60, on_day_61 = (_episodes([make_pick(dates[i])], bars)[0] for i in (40, 39))
+    assert (on_day_60.end, on_day_60.trigger_date) == ("exit", dates[100])
+    assert (on_day_61.end, on_day_61.trigger_date) == ("expired", None)
+
+
+def test_repick_after_window_starts_new_episode():
+    bars = rising(n=100)
+    dates = _dates(bars)
+    same = _episodes([make_pick(dates[20]), make_pick(dates[80])], bars)       # 第 60 天還在同一段
+    assert [e.repicked_dates for e in same] == [(dates[80],)]
+    split = _episodes([make_pick(dates[20]), make_pick(dates[81])], bars)
+    assert [(e.pick.session_date, e.end) for e in split] == [(dates[20], "expired"), (dates[81], "open")]
+
+
+def test_episodes_sorted_by_date_then_stock():
+    bars = {s: rising(stock_id=s) for s in ("1101", "1102")}
+    dates = _dates(bars["1101"])
+    picks = [make_pick(dates[70], stock_id="1102"), make_pick(dates[75], stock_id="1101"),
+             make_pick(dates[75], stock_id="1102", mode="left"), make_pick(dates[70], stock_id="1101")]
+    episodes = chase_episodes([picks[0], picks[1]], bars, dates, PARAMS, 11.0)
+    assert [e.pick.stock_id for e in episodes] == ["1102", "1101"]
+    assert [e.pick.stock_id for e in chase_episodes(picks, bars, dates, PARAMS, 11.0)] == ["1101", "1102"]
+
+
+def test_left_picks_ignored():
+    bars = rising()
+    picks = [make_pick(_dates(bars)[-1], mode="left")]
+    assert _episodes(picks, bars) == []
+    result = run_build(bars, picks=picks)
+    assert result["rows"] == [] and result["skipped"] == []
+
+
+def test_suspect_overrides():
+    bars = rising([140, 70, 70])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])]))
+    assert (row["level"], row["conditions"], row["exit_since"], row["provisional"]) == (SUSPECT, None, None, False)
+    assert row["reasons"] == ["資料異常：還原後單日漲跌超過 11%"]
+    assert _episodes([make_pick(_dates(bars)[PICKED])], bars)[0].suspect is True
+    today = _only(run_build(rising(), picks=[make_pick(_dates(bars)[PICKED])], today={"1101": 70.0}))
+    assert today["level"] == SUSPECT                        # 今天的報價也在檢查範圍內
+
+
+def test_suspect_window_starts_120_bars_before_entry():
+    closes = [50.0] * 10 + [100.0] * 150                    # 第 9 → 10 根跳動
+    bars = make_bars(closes)
+    dates = _dates(bars)
+    assert [_episodes([make_pick(dates[i])], bars)[0].suspect for i in (129, 130)] == [True, False]
+
+
+def test_return_pct_uses_pick_price_and_adjustment():
+    raw = make_bars([100.0] * 30 + [104.5])
+    dates = _dates(raw)
+    events = pd.DataFrame([{"stock_id": "1101", "date": dates[28], "prev_close": 100.0, "ref_price": 95.0}])
+    bars = adjust_bars(raw, events)
+    row = _only(run_build(bars, picks=[make_pick(dates[25], price=100.0)]))
+    assert (row["entry_price"], row["return_pct"]) == (100.0, 10.0)
+    missing = _only(run_build(bars, picks=[make_pick(dates[25], price=None)]))
+    assert missing["entry_price"] is None and missing["return_pct"] is None
+
+
+def test_today_factor_scales_history():
+    bars = rising()
+    picks = [make_pick(_dates(bars)[PICKED], price=139.5)]
+    quote = {"1101": 125.55}                                # 今天除權息：參考價是昨收的 0.9
+    row = _only(run_build(bars, picks=picks, today=quote, factors=pd.Series({"1101": 0.9})))
+    assert (row["level"], row["return_pct"], row["entry_price"]) == (HOLD, 0.0, 139.5)
+    assert row["conditions"]["burst"]["value"] == pytest.approx(132.5 * 0.9)
+    assert _only(run_build(bars, picks=picks, today=quote))["level"] == EXIT
+
+
+def test_today_factor_skips_todays_official_bar():
+    bars = rising([126.0])                                  # 今天的正式日線已經是除權息後的價格
+    session = _dates(bars)[-1]
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED], price=139.5)], session_date=session,
+                          quote_state="official", factors=pd.Series({"1101": 0.9})))
+    assert (row["last_price"], row["return_pct"], row["level"]) == (126.0, 0.36, HOLD)
+
+
+def test_reason_keeps_decimals_of_high_prices():
+    bars = make_bars([12345.67] * 19 + [12000.25])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[-1])]))
+    assert "收盤 12000.25 低於前低 12345.67" in row["reasons"][-1]
+
+
+def test_empty_inputs():
+    zero = {"hold": 0, "watch": 0, "exit": 0, "suspect": 0}
+    for bars in (rising(), rising().iloc[:0]):
+        result = run_build(bars, session_date="2026-04-27", reference_day=None)
+        assert result == {"session_date": "2026-04-27", "quote_state": "after_close",
+                          "counts": {"chase": zero, "pool": zero}, "rows": [], "skipped": []}
+
+
+def test_tracked_ids():
+    picks = [make_pick("2026-04-24", stock_id="1101"), make_pick("2026-04-24", stock_id="1102", mode="left")]
+    ids = tracked_ids(picks, make_pool(("1103", "2026-04-24")), make_history({"1104": ["2026-04-01"]}))
+    assert ids == {"1101", "1103", "1104"}
+    assert tracked_ids([], make_pool(), make_history({})) == set()

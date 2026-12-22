@@ -282,8 +282,10 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
           factors: pd.Series, calendar: list[str], stock_info: pd.DataFrame, quote_state: str,
           params: dict, max_move_pct: float) -> dict:
     """回傳 {"session_date", "quote_state", "counts", "rows", "skipped"}；rows 每列的鍵是 ROW_KEYS，已照設計 §8 排序。
-    bars＝追蹤中各檔的正式還原日線（多檔，欄含 date, stock_id, open, high, low, close, volume；
-    有 adj_factor 時用來還原名單價，沒有就當成 1）；today＝pool.today_rows 的輸出；
+    bars＝追蹤中各檔的正式還原日線（多檔，欄含 date, stock_id, open, high, low, close, volume, adj_factor）。
+    只能套用 session_date 以前、不含當天的事件：當天的係數由這裡用 factors 乘到今天以前的列，先套用會乘兩次。
+    adj_factor 用來還原名單價，一定要帶；沒有這一欄時當成 1，進場後有事件的報酬會算錯。
+    today＝pool.today_rows 的輸出；
     factors＝pool.today_factors 的輸出（沒列到的代號是 1）。
     skipped＝該列入、但沒有日線也沒有今天報價的代號，寫檔時不輸出。"""
     official = _official_bars(bars, factors, session_date)

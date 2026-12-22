@@ -2,6 +2,7 @@
 import ast
 import json
 import shutil
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -1054,7 +1055,8 @@ def test_watch_command_writes_pool_files_without_screening(tmp_path, sample_db, 
                                                            no_watch_notify, capsys):
     out = tmp_path / "out"
     assert _watch(sample_db, out, FakeClient(sample_quotes)) == 0
-    assert _files(out) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    assert _files(out) == ["20261202/signals.csv", "20261202/signals.json",
+                           "20261202/watch_pool.csv", "20261202/watch_pool.json"]
     document = json.loads((out / "20261202" / "watch_pool.json").read_text(encoding="utf-8"))
     assert document["schema_version"] == 3 and document["session_date"] == EQ_SESSION and document["intraday"] is True
     assert "b2" not in document["counts"]
@@ -1283,3 +1285,220 @@ def test_perf_command_returns_1_and_keeps_old_files_when_load_picks_has_an_unexp
     assert _perf(db, out) == 1
     assert {name: (out / name).read_bytes() for name in before} == before
     assert "績效計算或寫檔失敗：TypeError" in capsys.readouterr().out
+
+
+# ---- watch 接著算持有燈號（持有燈號設計文件第 7～9 節） ----
+def _signals(out, day="20261202"):
+    return json.loads((out / day / "signals.json").read_text(encoding="utf-8"))
+
+
+def _sql(db, statement, *values):
+    connection = sqlite3.connect(db)
+    with connection:
+        connection.execute(statement, values)
+    connection.close()
+
+
+def _drop_session_bars(db):
+    """樣本資料庫已經有交易日 12-02 的日線；拿掉之後才是 13:30 排程執行時的樣子。"""
+    _sql(db, "DELETE FROM daily_bars WHERE date = ?", EQ_SESSION)
+
+
+def _write_right_pick(out, day, stock_id, price):
+    """在 out 放一份右側選股紀錄與名單，只選出這一檔。"""
+    from tests.screener.web.helpers import RIGHT_HEADER, final_row, run_record, write_csv, write_json
+    folder = out / day.replace("-", "")
+    write_json(folder / "run_right_132000.json", run_record("right", day=folder.name, ids=[stock_id]))
+    write_csv(folder / "screener_right_132000.csv", RIGHT_HEADER,
+              [final_row(RIGHT_HEADER, stock_id=stock_id, stock_name="測試公司", price=str(price), market="TWSE")])
+
+
+def test_watch_writes_signals(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
+    out = tmp_path / "out"
+    _write_right_pick(out, "2026-11-30", "1101", 25.5)
+    assert _watch(sample_db, out, FakeClient(sample_quotes)) == 0
+    assert all((out / "20261202" / name).is_file() for name in ("signals.json", "signals.csv"))
+    document = _signals(out)
+    assert document["quote_state"] in {"official", "after_close", "intraday", "stale"}
+    assert document["session_date"] == EQ_SESSION and document["generated_at"] == "2026-12-02T13:10:00"
+    assert document["params"] == {**cli.settings.SIGNAL_PARAMS, "max_daily_move": 11.0}
+    (row,) = document["rows"]
+    assert (row["kind"], row["stock_id"], row["entry_date"], row["days_held"]) == ("chase", "1101", "2026-11-30", 2)
+    printed = capsys.readouterr().out
+    assert printed.index("觀察池已儲存至") < printed.index("持有燈號｜右側選股") < printed.index("持有燈號已儲存至")
+
+
+@pytest.mark.parametrize("drop_bars,as_of,expected", [
+    (False, EQ_AS_OF, "official"),                               # 資料庫已有交易日的正式日線，不管幾點執行
+    (True, EQ_AS_OF, "intraday"),
+    (True, datetime(2026, 12, 2, 13, 30), "after_close"),
+    (True, NEXT_DAY, "stale"),
+])
+def test_watch_signals_quote_state(tmp_path, sample_db, sample_quotes, fake_sync, drop_bars, as_of, expected):
+    if drop_bars:
+        _drop_session_bars(sample_db)
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes), as_of=as_of, allow_stale_quotes=True) == 0
+    document = _signals(out, f"{as_of:%Y%m%d}")
+    assert document["quote_state"] == expected and document["rows"] == []
+
+
+def test_watch_signals_failure_is_isolated(tmp_path, sample_db, sample_quotes, fake_sync, no_watch_notify, monkeypatch,
+                                           capsys, caplog):
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    client = FakeClient(sample_quotes)
+    code = _watch(sample_db, good, client, notify=True)
+    capsys.readouterr()
+
+    def boom(*args, **kwargs):
+        raise KeyError("/Users/someone/secret")
+
+    monkeypatch.setattr(cli, "_write_signals", boom)
+    caplog.clear()
+    assert _watch(sample_db, bad, client, notify=True) == code == 0
+    assert _files(bad) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    for name in ("watch_pool.json", "watch_pool.csv"):
+        assert (bad / "20261202" / name).read_bytes() == (good / "20261202" / name).read_bytes()
+    printed = capsys.readouterr().out
+    assert "持有燈號計算失敗（KeyError）" in printed and "Traceback" not in printed and "secret" not in printed
+    assert "持有燈號計算失敗：KeyError" in caplog.text
+    assert "Traceback" not in caplog.text and "secret" not in caplog.text
+    assert len(no_watch_notify) == 2                             # 成功與失敗時都照常發觀察池的摘要
+
+
+def test_watch_signals_failure_keeps_exit_code_5(tmp_path, sample_db, sample_quotes, monkeypatch):
+    report = SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_margin"])
+    monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))
+    monkeypatch.setattr("screener.signals.track.build", lambda **kwargs: 1 / 0)
+    out = tmp_path / "out"
+    assert _watch(sample_db, out, FakeClient(sample_quotes)) == 5
+    assert _files(out) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+
+
+def test_watch_signals_module_import_failure_is_isolated(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch,
+                                                         capsys):
+    import importlib.util
+    import sys
+    import screener.reports
+    import screener.signals
+    for package, name in ((screener.signals, "track"), (screener.signals, "conditions"), (screener.reports, "signals")):
+        monkeypatch.setitem(sys.modules, f"{package.__name__}.{name}", None)
+        monkeypatch.delattr(package, name, raising=False)
+    spec = importlib.util.spec_from_file_location("cli_without_signals", cli.__file__)
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "cli_without_signals", fresh)
+    spec.loader.exec_module(fresh)
+    monkeypatch.setattr(fresh, "sync_store", fake_sync)
+    out = tmp_path / "out"
+    assert fresh.watch_command(as_of=EQ_AS_OF, store_path=sample_db, output_root=out,
+                               client=FakeClient(sample_quotes)) == 0
+    assert _files(out) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    assert "持有燈號計算失敗（ModuleNotFoundError）" in capsys.readouterr().out
+
+
+def test_cli_top_level_does_not_import_signals():
+    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    names = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        if isinstance(node, ast.ImportFrom):
+            names.append(node.module or "")
+            names += [f"{node.module}.{alias.name}" for alias in node.names]
+    assert not [name for name in names if name.startswith(("screener.signals", "screener.reports.signals"))]
+
+
+@pytest.mark.parametrize("official", [False, True], ids=["quote", "official"])
+@pytest.mark.parametrize("earlier_factor", [None, 0.98], ids=["today_only", "with_earlier_event"])
+def test_watch_signals_today_ex_dividend_applied_once(tmp_path, sample_db, sample_quotes, fake_sync, official,
+                                                      earlier_factor):
+    """交易日當天除息：今天以前的收盤乘一次係數，今天的價格不乘。較早的事件也只乘在它之前的收盤。"""
+    price, last_close, factor, entry_price = 24.1, 25.3, 0.95, 26.4
+    entry_day, earlier_day = "2026-11-16", "2026-11-24"
+    today = {"open": 24.0, "high": 24.3, "low": 23.9}
+    events = [[EQ_SESSION, "1101", "TWSE", "exright", last_close, last_close * factor]]
+    if earlier_factor is not None:
+        events.append([earlier_day, "1101", "TWSE", "exright", 100.0, 100.0 * earlier_factor])
+    store = Store(sample_db)
+    closes = store.read("daily_bars", end="2026-12-01", stock_ids=["1101"]).set_index("date")["close"]
+    store.upsert("price_events", pd.DataFrame(events, columns=["date", "stock_id", "market", "kind", "prev_close",
+                                                                "ref_price"]))
+    store.close()
+    assert closes.iloc[-1] == last_close
+    if official:
+        _sql(sample_db, "UPDATE daily_bars SET open=?, high=?, low=?, close=? WHERE stock_id='1101' AND date=?",
+             *today.values(), price, EQ_SESSION)
+    else:
+        _drop_session_bars(sample_db)
+    quotes = sample_quotes.copy()
+    mask = quotes["stock_id"] == "1101"
+    quotes.loc[mask, ["open", "high", "low"]] = list(today.values())
+    quotes.loc[mask, ["price", "prev_close"]] = [price, last_close * factor]     # 昨收＝參考價
+    out = tmp_path / "out"
+    _write_right_pick(out, entry_day, "1101", entry_price)
+    assert _watch(sample_db, out, FakeClient(quotes)) == 0
+
+    document = _signals(out)
+    assert document["quote_state"] == ("official" if official else "intraday")
+    (row,) = document["rows"]
+    scaled, entry = closes * factor, entry_price * factor
+    if earlier_factor is not None:
+        scaled[scaled.index < earlier_day] *= earlier_factor
+        entry *= earlier_factor
+    assert row["last_date"] == EQ_SESSION and row["last_price"] == pytest.approx(price)
+    assert row["conditions"]["ma"]["value"] == pytest.approx((scaled.iloc[-19:].sum() + price) / 20, abs=1e-6)
+    assert row["entry_price"] == entry_price and row["return_pct"] == round((price / entry - 1) * 100, 2)
+
+
+def _call_write_signals(db, quotes, out, *, reference_day="2026-12-01", pool=None, excluded=None, history=None):
+    """直接呼叫 _write_signals：池子的內容由測試指定（樣本資料庫的日線不夠長，算不出池子）。"""
+    from screener.watch.pool import EXCLUDED_COLUMNS, WatchResult
+    from tests.screener.signals.helpers import make_pool
+    result = WatchResult(EQ_SESSION, reference_day, True, make_pool() if pool is None else pool,
+                         pd.DataFrame(columns=EXCLUDED_COLUMNS) if excluded is None else excluded, history)
+    session = cli._Session(quotes=realtime.Quotes(frame=quotes, session_date=EQ_SESSION), stale_quotes=False,
+                           coverage={}, market_time=EQ_AS_OF, sync_report=None, latest_trading_day=None)
+    store = Store(db)
+    try:
+        ctx = cli.MarketContext(store, quotes, EQ_SESSION, EQ_AS_OF, cli.settings.SCREENING_PARAMS)
+        before = ctx.adjusted_bars().copy()
+        cli._write_signals(ctx, result, session, as_of=EQ_AS_OF, output_root=out)
+        pd.testing.assert_frame_equal(ctx.adjusted_bars(), before)          # 快取沒有被就地修改
+    finally:
+        store.close()
+    return _signals(out)
+
+
+def test_write_signals_lists_pool_members_and_removed_stocks(tmp_path, sample_db, sample_quotes):
+    from tests.screener.signals.helpers import make_excluded, make_history, make_pool
+    _drop_session_bars(sample_db)
+    history = make_history({"1104": ["2026-11-26", "2026-11-27", "2026-11-30", "2026-12-01"],
+                            "1109": ["2026-11-27", "2026-11-30"]})
+    document = _call_write_signals(sample_db, sample_quotes, tmp_path, pool=make_pool(("1104", "2026-11-27")),
+                                   excluded=make_excluded("1109", ["連續 3 天不成立"]), history=history)
+    rows = {row["stock_id"]: row for row in document["rows"]}
+    assert set(rows) == {"1104", "1109"}
+    assert rows["1104"]["days_held"] == 3 and rows["1104"]["last_date"] == EQ_SESSION
+    assert rows["1109"]["level"] == "exit" and rows["1109"]["exit_since"] == "2026-12-01"
+    assert rows["1109"]["reasons"][:2] == ["已出池（2026-12-01）", "連續 3 天不成立"]
+
+
+@pytest.mark.parametrize("reference_day", [None, "2026-12-05"], ids=["none", "not_in_calendar"])
+def test_write_signals_without_a_usable_reference_day_lists_no_removed_stocks(tmp_path, sample_db, sample_quotes,
+                                                                              reference_day):
+    from tests.screener.signals.helpers import make_history
+    _write_right_pick(tmp_path, "2026-11-30", "1101", 25.5)
+    document = _call_write_signals(sample_db, sample_quotes, tmp_path, reference_day=reference_day,
+                                   history=make_history({"1109": ["2026-12-01", "2026-12-02"]}))
+    assert [row["stock_id"] for row in document["rows"]] == ["1101"]
+
+
+@pytest.mark.parametrize("as_of", [EQ_AS_OF, NEXT_DAY], ids=["intraday", "stale"])
+def test_watch_signals_with_an_empty_database_uses_the_quote_only(tmp_path, small_db, fake_sync, as_of):
+    """沒有任何日線（也就沒有參考日）：當天選出的股票仍用報價列出，不丟例外。"""
+    out = tmp_path / "out"
+    _write_right_pick(out, EQ_SESSION, "2330", 1000.0)
+    assert _watch(small_db, out, FakeClient(SMALL_QUOTES), as_of=as_of, allow_stale_quotes=True) == 0
+    (row,) = _signals(out, f"{as_of:%Y%m%d}")["rows"]
+    assert (row["stock_id"], row["days_held"], row["last_price"], row["return_pct"]) == ("2330", 0, 1010.0, 1.0)
+    assert row["level"] == "hold" and row["conditions"]["ma"]["state"] == "unknown"

@@ -31,6 +31,7 @@ from screener.data.providers.base import HttpClient, MarketNotOpenError, Provide
 from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import SyncReport, sync as sync_store
+from screener.indicators.volume import trading_elapsed_fraction
 from screener.market import environment, index_status, sentiment
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
 from screener.reports import watch_pool as watch_report
@@ -355,11 +356,65 @@ def market_command(*, as_of: datetime, store_path: Path, output_root: Path, clie
         store.close()
 
 
+def _quote_state(ctx: MarketContext, session: _Session, calendar: list[str], as_of: datetime) -> str:
+    """今天那一根的來源（持有燈號設計文件第 7 節）：資料庫已有正式日線時是 official，否則依報價的狀態。"""
+    if ctx.session_date in calendar:
+        return "official"
+    if session.stale_quotes:
+        return "stale"
+    return "intraday" if _is_intraday(session, as_of) else "after_close"
+
+
+def _write_signals(ctx: MarketContext, result: watch_pool.WatchResult, session: _Session, *, as_of: datetime,
+                   output_root: Path) -> None:
+    """算持有燈號並寫出 signals.json、signals.csv（持有燈號設計文件第 7～9 節）。失敗時拋出例外，由呼叫端處理。
+    相關模組在這裡才載入：載入失敗也只影響燈號。"""
+    from screener.perf.picks import load_picks
+    from screener.reports import signals as signals_report
+    from screener.signals import track
+
+    session_date, reference_day = ctx.session_date, result.reference_day
+    picks, _ = load_picks(Path(output_root), settings.PERF_PARAMS["perf_late_time"])
+    stock_ids = track.tracked_ids(picks, result.pool, result.history)
+    calendar = [day for day in ctx.store.dates("daily_bars") if day <= session_date]
+    quote_state = _quote_state(ctx, session, calendar, as_of)
+
+    # 歷史只套用今天以前的事件；今天的除權息由 track.build 用 factors 乘，這裡再套一次就會重複
+    history = ctx.adjusted_bars()
+    history = history[history["stock_id"].isin(stock_ids)]
+    before_today = history if reference_day is None else history[history["date"] <= reference_day]
+    by_stock = before_today.groupby("stock_id")
+    quotes = ctx.quotes[ctx.quotes["stock_id"].isin(stock_ids)]
+    today = watch_pool.today_rows(quotes, trading_elapsed_fraction(ctx.as_of) if _is_intraday(session, as_of) else 1.0)
+    factors = watch_pool.today_factors(ctx.price_events(), by_stock["close"].last(), by_stock["date"].last(), today,
+                                       reference_day, session_date)
+    bars = history
+    if quote_state == "official":       # adjusted_bars() 只到前一天；今天的正式日線就是今天的價格基準，係數是 1
+        official = ctx.store.read("daily_bars", start=session_date, end=session_date, stock_ids=stock_ids)
+        official = official.assign(adj_factor=1.0)
+        bars = official if history.empty else pd.concat([history, official], ignore_index=True)
+
+    max_move_pct = settings.SCREENING_PARAMS["watch_max_daily_move"]
+    lights = track.build(
+        picks=picks, pool=result.pool, excluded=result.excluded, history=result.history,
+        # 參考日不在日曆裡（交易日曆無法確認那一天）時算不出出池日，不列出池的股票
+        reference_day=reference_day if reference_day in calendar else None,
+        session_date=session_date, bars=bars, today=today, factors=factors, calendar=calendar,
+        stock_info=ctx.all_stock_info(), quote_state=quote_state, params=settings.SIGNAL_PARAMS,
+        max_move_pct=max_move_pct)
+    document = signals_report.to_document(lights, {**settings.SIGNAL_PARAMS, "max_daily_move": max_move_pct},
+                                          generated_at=as_of.isoformat(timespec="seconds"))
+    json_path, csv_path = signals_report.write_signals(document, Path(output_root) / f"{as_of:%Y%m%d}")
+    print(signals_report.render_console(document))
+    print(f"持有燈號已儲存至: {json_path}、{csv_path}")
+
+
 def watch_command(*, as_of: datetime, store_path: Path, output_root: Path, client, allow_stale_quotes: bool = False,
                   skip_sync: bool = False, notify: bool = False, fetch_quotes=None) -> int:
     """只算觀察池（觀察池設計文件第 7 節）。中止條件與結束碼和 run() 相同（2、3、4 不寫任何檔案；同步有缺漏時 5）；
     觀察池計算失敗或檔案寫入失敗時回 1（優先於 5），不發通知。
-    寫出 output_root/<YYYYMMDD>/watch_pool.json 與 watch_pool.csv（每次覆寫）。"""
+    寫出 output_root/<YYYYMMDD>/watch_pool.json 與 watch_pool.csv（每次覆寫）。
+    觀察池寫好之後接著算持有燈號（signals.json、signals.csv）；燈號失敗只印一行，不影響結束碼、觀察池與通知。"""
     store = Store(store_path)
     try:
         session = _prepare(store, as_of=as_of, client=client, allow_stale_quotes=allow_stale_quotes,
@@ -381,6 +436,11 @@ def watch_command(*, as_of: datetime, store_path: Path, output_root: Path, clien
             return EXIT_WATCH_FAILED
         print(text)
         print(f"\n觀察池已儲存至: {json_path}、{csv_path}")
+        try:
+            _write_signals(ctx, result, session, as_of=as_of, output_root=output_root)
+        except Exception as exc:        # 附加資訊：任何例外都不影響觀察池；只記類別名稱（持有燈號設計文件第 9 節）
+            logger.warning("持有燈號計算失敗：%s", type(exc).__name__)
+            print(f"⚠️  持有燈號計算失敗（{type(exc).__name__}）")
         if notify:
             sent = discord.notify_watch(result, os.environ.get(WEBHOOK_ENV, ""), as_of=as_of,
                                         sync_problems=_sync_problems(session.sync_report))

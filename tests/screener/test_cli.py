@@ -1222,6 +1222,30 @@ def test_perf_command_reads_200_trading_days_before_the_first_pick(tmp_path, mon
     assert starts == {"daily_bars": dates[29], "price_events": dates[29]}
 
 
+def test_perf_command_reading_more_history_keeps_the_horizon_returns(tmp_path, monkeypatch):
+    """往前多讀的日線與事件只給燈號用：1／3／5／10 日的報酬不能算進選股日之前的除權息。"""
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140.0 + i for i in range(10)])           # 選股後第 1～10 天收盤 140～149
+    store = Store(db)
+    store.upsert("price_events", pd.DataFrame([[dates[200], "2222", "TWSE", "exright", 100.0, 95.0]], columns=[
+        "date", "stock_id", "market", "kind", "prev_close", "ref_price"]))
+    store.close()
+    _write_right_pick(out, dates[229], "2222", 125)
+    (row,) = _perf_document(db, out)["picks"]
+    values = {entry: [row["returns"][entry][key]["value"] for key in ("1", "3", "5", "10")] for entry in row["returns"]}
+    assert values == {"pick": [12.0, 13.6, 15.2, 19.2], "next_open": [0.0, 1.43, 2.86, 6.43]}
+    monkeypatch.setattr(cli, "PERF_HISTORY_DAYS", 0)
+    assert _perf_document(db, out)["picks"][0]["returns"] == row["returns"]
+
+
+@pytest.mark.parametrize("jump,status", [(1.12, "suspect"), (1.10, "pending")])
+def test_perf_command_suspect_threshold_is_11_percent(tmp_path, jump, status):
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140, 140 * jump])
+    _write_right_pick(out, dates[229], "2222", 140)
+    assert _perf_document(db, out)["picks"][0]["signal"]["status"] == status
+
+
 def test_perf_command_signal_uses_adjusted_bars(tmp_path):
     """選出後第 2 天除息約 7%：還原後沒有跌破任何一項，不出場；不還原的話會被當成破兩項。"""
     out, db = tmp_path / "out", tmp_path / "m.db"
@@ -1538,6 +1562,56 @@ def test_watch_signals_today_ex_dividend_applied_once(tmp_path, sample_db, sampl
     assert row["last_date"] == EQ_SESSION and row["last_price"] == pytest.approx(price)
     assert row["conditions"]["ma"]["value"] == pytest.approx((scaled.iloc[-19:].sum() + price) / 20, abs=1e-6)
     assert row["entry_price"] == entry_price and row["return_pct"] == round((price / entry - 1) * 100, 2)
+
+
+def _with_quote(quotes, **values):
+    """報價表的複本，只改 1101 這一檔。"""
+    quotes = quotes.copy()
+    quotes.loc[quotes["stock_id"] == "1101", list(values)] = list(values.values())
+    return quotes
+
+
+@pytest.mark.parametrize("jump,suspect", [(1.12, True), (1.10, False)])
+def test_watch_signals_suspect_threshold_is_11_percent(tmp_path, sample_db, sample_quotes, fake_sync, jump, suspect):
+    _drop_session_bars(sample_db)
+    price = round(25.3 * jump, 3)                               # 12-01 收盤 25.3
+    out = tmp_path / "out"
+    _write_right_pick(out, "2026-11-30", "1101", 25.5)
+    quotes = _with_quote(sample_quotes, price=price, open=price, high=price, low=price, prev_close=25.3)
+    assert _watch(sample_db, out, FakeClient(quotes)) == 0
+    assert (_signals(out)["rows"][0]["level"] == "suspect") is suspect
+
+
+def test_watch_signals_falls_back_to_the_quoted_previous_close(tmp_path, sample_db, sample_quotes, fake_sync):
+    """事件表還沒有今天的除息，報價的昨收已經是參考價：用昨收 ÷ 資料庫最後收盤換算今天以前的價格。"""
+    _drop_session_bars(sample_db)
+    factor, price, entry_day, entry_price = 0.95, 24.1, "2026-11-16", 26.4
+    store = Store(sample_db)
+    closes = store.read("daily_bars", stock_ids=["1101"]).sort_values("date")["close"]
+    assert store.read("price_events").empty and closes.iloc[-1] == 25.3
+    store.close()
+    out = tmp_path / "out"
+    _write_right_pick(out, entry_day, "1101", entry_price)
+    quotes = _with_quote(sample_quotes, price=price, open=24.0, high=24.3, low=23.9, prev_close=25.3 * factor)
+    assert _watch(sample_db, out, FakeClient(quotes)) == 0
+    (row,) = _signals(out)["rows"]
+    assert row["return_pct"] == round((price / (entry_price * factor) - 1) * 100, 2)
+    # 報價的昨收只有四位小數
+    assert row["conditions"]["ma"]["value"] == pytest.approx((closes.iloc[-19:].sum() * factor + price) / 20, abs=1e-4)
+
+
+@pytest.mark.parametrize("as_of,burst_day", [(datetime(2026, 12, 2, 11, 15), EQ_SESSION),
+                                             (datetime(2026, 12, 2, 13, 30), "2026-11-20")], ids=["intraday", "closed"])
+def test_watch_signals_scales_intraday_volume_to_a_full_day(tmp_path, sample_db, sample_quotes, fake_sync, as_of,
+                                                            burst_day):
+    """11:15 交易時間過了一半，成交量 3000 估成整日 6000，超過 11-20 的 5000；收盤後就是 3000。"""
+    _drop_session_bars(sample_db)
+    _sql(sample_db, "UPDATE daily_bars SET volume = 1000 WHERE stock_id = '1101'")
+    _sql(sample_db, "UPDATE daily_bars SET volume = 5000 WHERE stock_id = '1101' AND date = '2026-11-20'")
+    out = tmp_path / "out"
+    _write_right_pick(out, "2026-11-30", "1101", 25.5)
+    assert _watch(sample_db, out, FakeClient(_with_quote(sample_quotes, volume=3000.0)), as_of=as_of) == 0
+    assert _signals(out)["rows"][0]["conditions"]["burst"]["date"] == burst_day
 
 
 def _call_write_signals(db, quotes, out, *, reference_day="2026-12-01", pool=None, excluded=None, history=None):

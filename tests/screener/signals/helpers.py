@@ -62,7 +62,7 @@ def make_history(days: dict[str, list[str]]) -> pd.DataFrame:
 
 def run_build(bars, *, picks=(), pool=None, excluded=None, history=None, today=None, session_date=None,
               quote_state="after_close", **overrides) -> dict:
-    """呼叫 build：bars 是一檔或多檔；today 是 {代號: 現價}；日曆是 bars 出現過的日期；session_date 預設是日曆的下一個平日。"""
+    """呼叫 build：bars 是一檔或多檔；today 是 {代號: 現價}，要指定最高、最低、成交量時直接給 today_rows 的輸出；日曆是 bars 出現過的日期；session_date 預設是日曆的下一個平日。"""
     bars = pd.concat(bars, ignore_index=True) if isinstance(bars, list) else bars
     if "adj_factor" not in bars.columns:        # build 規定要帶；沒有經過 adjust_bars 的日線就是沒有事件
         bars = bars.assign(adj_factor=1.0)
@@ -73,7 +73,7 @@ def run_build(bars, *, picks=(), pool=None, excluded=None, history=None, today=N
         picks=list(picks), pool=make_pool() if pool is None else pool,
         excluded=pd.DataFrame(columns=EXCLUDED_COLUMNS) if excluded is None else excluded,
         history=make_history({}) if history is None else history, reference_day=calendar[-1] if calendar else None,
-        session_date=session_date, bars=bars, today=today_rows(make_quotes(today or {}), 1.0),
+        session_date=session_date, bars=bars, today=today if isinstance(today, pd.DataFrame) else today_rows(make_quotes(today or {}), 1.0),
         factors=pd.Series(dtype=float), calendar=calendar,
         stock_info=pd.DataFrame(columns=["stock_id", "name", "market"]), quote_state=quote_state,
         params=PARAMS, max_move_pct=11.0)

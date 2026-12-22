@@ -3,13 +3,18 @@ import ast
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
+import pandas as pd
+
+from screener import cli
 from screener.perf import returns as perf_returns
 from screener.reports import performance as perf_report
 from screener.reports import signals as signals_report
 from screener.signals import conditions, track
-from screener.web import load, public
+from screener.web import load, public, render
 from tests.screener.web.helpers import write_day, write_json
 from tests.screener.web.perf_helpers import perf_document
 from tests.screener.web.signals_helpers import signals_document
@@ -30,6 +35,16 @@ def test_web_constants_match_their_sources():
     assert public.LEVELS == (track.HOLD, track.WATCH, track.EXIT, track.SUSPECT)
     assert public.KINDS == (track.CHASE, track.POOL)
     assert public.CONDITION_STATES == (conditions.BROKEN, conditions.OK, conditions.UNKNOWN)
+
+
+def test_quote_states_match_the_generator():
+    """報價狀態的四個值由 cli._quote_state 產生，走遍它的每一種輸入。"""
+    produced = set()
+    for markets in (["TWSE", "TPEX"], ["TWSE"], ["TPEX"], []):
+        for stale in (False, True):
+            for as_of in (datetime(2026, 12, 4, 13, 10), datetime(2026, 12, 4, 13, 30)):
+                produced.add(cli._quote_state(SimpleNamespace(stale_quotes=stale), pd.DataFrame({"market": markets}), as_of))
+    assert produced == set(public.QUOTE_STATES) == set(render.QUOTE_STATE_TEXT) and len(public.QUOTE_STATES) == 4
 
 
 def test_no_web_module_imports_perf_or_signals_modules():

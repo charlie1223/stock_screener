@@ -102,6 +102,15 @@ def test_guard_excluded_stock_is_suspect_not_exit():
     assert row["reasons"] == ["資料異常：還原後單日漲跌超過 11%"]
 
 
+def test_suspect_wins_over_removed():
+    """出池的「該出場」不能蓋過資料異常：自己的日線有大跳動；或前幾天就出池、觀察池仍標價格有疑慮。"""
+    jumped, = _removed(78, bars=make_bars([50.0] * 75 + [100.0] * 5))
+    flagged, = _removed(75, excluded=make_excluded("1101", ["價格可能未還原"], price_suspect=True))
+    for row in (jumped, flagged):
+        assert (row["level"], row["exit_since"], row["conditions"]) == (SUSPECT, None, None)
+        assert row["reasons"] == ["資料異常：還原後單日漲跌超過 11%"]
+
+
 def test_current_member_is_never_listed_as_removed():
     history = make_history({"1101": DATES[60:79]})
     row = _only(run_build(rising(), pool=make_pool(("1101", DATES[60])), history=history))

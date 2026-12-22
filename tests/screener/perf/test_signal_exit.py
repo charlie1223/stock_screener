@@ -6,6 +6,7 @@ from config import settings
 from screener.perf.picks import Pick
 from screener.perf.returns import ENTRIES, SIGNAL_STATUSES, compute, signal_exits, summarize_signal
 from screener.signals.track import Episode, chase_episodes
+from tests.screener.signals.helpers import BELOW_TWO, rising
 
 PARAMS = settings.SIGNAL_PARAMS
 TRACK_DAYS = PARAMS["signal_track_days"]
@@ -184,6 +185,31 @@ def test_missing_entry_price_only_blanks_that_entry():
     pick = make_pick(calendar[0])
     result = one(pick, episode(pick, trigger=calendar[3], end="exit"), bars[bars["date"] != calendar[1]], calendar)
     assert result["returns"] == {"pick": -5.0, "next_open": None} and result["hold"] == {"pick": 0.0, "next_open": None}
+
+
+def test_trigger_on_the_pick_day_buys_and_sells_at_the_same_open():
+    """現行算法：選出當天收盤就觸發，隔日開盤買、同一個開盤賣，報酬 0%，照樣計入筆數。"""
+    bars = rising([BELOW_TWO, 133.0], stock_id="1111")
+    calendar = bars["date"].tolist()
+    pick = make_pick(calendar[80], price=130.0)
+    episodes = chase_episodes([pick], {"1111": bars}, calendar, PARAMS, 11.0)
+    signals = signal_exits([pick], episodes, bars, NO_EVENTS, calendar, TRACK_DAYS)
+    assert signals == [{"status": "exited", "trigger_date": calendar[80], "exit_date": calendar[81],
+                        "returns": {"pick": 2.31, "next_open": 0.0}, "hold": {"pick": 2.31, "next_open": 0.0}}]
+    entries = summarize_signal([{"mode": "right", "signal": signals[0]}], 0.585, 20)["entries"]
+    assert [(row["count"], row["avg"]) for row in entries] == [(1, 2.31), (1, 0.0)]
+
+
+def test_trigger_on_day_60_exits_on_day_61():
+    """現行算法：第 60 天才觸發仍是已出場，第 61 天開盤賣；抱著不動只算到第 60 天收盤。"""
+    bars = rising([BELOW_TWO, 131.0, 140.0], n=100, stock_id="1111")
+    calendar = bars["date"].tolist()
+    pick = make_pick(calendar[40], price=100.0)
+    episodes = chase_episodes([pick], {"1111": bars}, calendar, PARAMS, 11.0)
+    # 隔日開盤是第 41 根的 110.5：131 ÷ 110.5、130 ÷ 110.5
+    assert signal_exits([pick], episodes, bars, NO_EVENTS, calendar, TRACK_DAYS) == [
+        {"status": "exited", "trigger_date": calendar[100], "exit_date": calendar[101],
+         "returns": {"pick": 31.0, "next_open": 18.55}, "hold": {"pick": 30.0, "next_open": 17.65}}]
 
 
 def _row(status, value=None, hold=None, *, mode="right"):

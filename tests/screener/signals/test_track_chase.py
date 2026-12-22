@@ -6,6 +6,7 @@ import pytest
 from screener.indicators.adjust import adjust_bars
 from screener.signals import track
 from screener.signals.track import EXIT, HOLD, ROW_KEYS, SUSPECT, WATCH, chase_episodes, tracked_ids
+from screener.watch.pool import today_rows
 from tests.screener.signals.helpers import (BELOW_MA, BELOW_TWO, PARAMS, make_bars, make_history, make_pick, make_pool,
                                             rising, run_build)
 
@@ -87,6 +88,18 @@ def test_today_quote_only_trigger_is_provisional():
     assert row["reasons"][0] == f"{session} 起三項中兩項成立"
     assert row["reasons"][-1] == "暫定：以今天的報價判斷"
     assert _only(run_build(bars, picks=picks))["level"] == HOLD
+
+
+def test_today_quote_low_and_volume_are_used():
+    """今天爆量、收盤高於最低價：大量區就是今天，低點是今天的最低價，不是收盤。"""
+    bars = rising([140])
+    session = "2026-04-28"
+    quotes = pd.DataFrame([{"stock_id": "1101", "price": 141.0, "high": 142.0, "low": 138.5, "volume": 20000.0,
+                            "prev_close": 140.0}])
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])], session_date=session,
+                          today=today_rows(quotes, 1.0)))
+    assert (row["last_date"], row["last_price"]) == (session, 141.0)
+    assert row["conditions"]["burst"] == {"state": "ok", "date": session, "value": 138.5}
 
 
 def test_official_state_ignores_quote():

@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{% block main %}
+<h1>持有燈號</h1>
+<p class="notice">燈號用來控制虧損。歷史檢驗（約一年資料）：照燈號出場的平均報酬低於抱著不動，但最後大賠的比例較低。門檻是程式訂的，不是投資建議。</p>
+<p>實際結果見<a href="perf.html">績效頁的對照</a></p>
+{% if not usable %}
+<p class="empty">今天沒有燈號資料</p>
+{% else %}
+<p class="muted">資料日 {{ session_date }}｜{{ quote_state }}</p>
+{% for section in sections %}
+<p>{{ section.label }}：{{ section.summary }}</p>
+{% endfor %}
+{% if not has_rows %}
+<p class="empty">目前沒有追蹤中的股票</p>
+{% else %}
+{% for section in sections %}
+<h2>{{ section.label }}</h2>
+{% for card in section.cards %}
+<article class="card">
+<h3>{{ m.stock(card.stock_id, site) }} {{ card.name }} <span class="muted">{{ card.market }}</span></h3>
+<p><span class="tag level-{{ card.level }}">{{ card.level_text }}</span>{% if card.provisional %}<span class="tag">暫定</span>{% endif %}{% if card.exit_since %}<span class="muted">{{ card.exit_since }} 起</span>{% endif %}</p>
+<p>{{ section.names.date }} {{ card.entry }}｜{{ section.names.price }} {{ card.entry_price }}</p>
+<p>最新價 {{ card.last_price }}｜{{ section.names.since }} <span class="{{ card.change_cls }}">{{ card.change }}</span></p>
+{% if card.conditions %}
+<p>{% for condition in card.conditions %}<span class="tag state-{{ condition.state }}">{{ condition.text }}</span>{% endfor %}</p>
+{% endif %}
+{% if card.reasons %}
+<ul class="metrics">
+{% for reason in card.reasons %}
+<li>{{ reason }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+</article>
+{% else %}
+<p class="empty">這一類目前沒有股票</p>
+{% endfor %}
+{% endfor %}
+{% endif %}
+{% endif %}
+{% endblock %}

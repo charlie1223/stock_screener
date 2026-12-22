@@ -290,6 +290,8 @@ def render_side(day: dict, mode: str, *, nav: dict, site: Site) -> str:
 
 # ---- 觀察池頁（設計文件 6.4） ----
 
+LEVEL_TEXT = {"exit": "該出場", "watch": "留意", "hold": "續抱", "suspect": "資料異常"}      # 持有燈號；摘要照這個順序
+
 POSITIONS = (ABOVE_60, NEAR_60, BETWEEN_60_120, BETWEEN_120_240, BELOW_240)
 SHORT_MA_TEXT = "、".join(str(days) for days in SHORT_MA_DAYS)
 POOL_SORTS = (("i:1", "預設（新進、籌碼項數、代號）"), ("days:-1", "入池天數（多到少）"), ("offhigh:-1", "離高點（遠到近）"),
@@ -332,8 +334,9 @@ def pullback_tags(row: dict) -> list[str]:
             f"已過 {number(row['days_since_low'])} 天", f"離低點 {signed(row['off_low_pct'], 1)}", shrink, short]
 
 
-def pool_card(row: dict) -> dict:
-    """池子一檔的卡片：B1 三項的結果（不含原因文字）、兩個逆勢標示、回檔標籤、給 JavaScript 的 data-* 值。"""
+def pool_card(row: dict, signal: str | None = None) -> dict:
+    """池子一檔的卡片：B1 三項的結果（不含原因文字）、兩個逆勢標示、回檔標籤、給 JavaScript 的 data-* 值。
+    signal 是這一檔當天的燈號文字，沒有就是 None（不顯示那一行）。"""
     flags = []
     for key, label in CONTRARIAN_FLAGS:
         if row[key] is None:
@@ -342,6 +345,7 @@ def pool_card(row: dict) -> dict:
             flags.append(label)
     return {
         "row": row,
+        "signal": signal,
         "market": MARKET_LABELS.get(row["market"], row["market"] or DASH),
         "b1": "；".join(f"{B1_LABELS[item]}{STATUS_TEXT.get(row[f'{item}_status'], DASH)}" for item in B1_ITEMS),
         "flags": flags,
@@ -358,9 +362,10 @@ def render_watch(day: dict, *, nav: dict, site: Site) -> str:
     """觀察池頁（設計文件 6.4）：摘要、池子（卡片＋篩選排序）、候選、剔除。"""
     watch = day["watch"]
     ok = watch["status"] == "ok"
+    lights = {row["stock_id"]: LEVEL_TEXT[row["level"]] for row in day["signals"].get("pool", [])}
     return _page("watch.html", title=f"{date_label(day['date'])} 觀察池", root=DAY_ROOT, site=site, day=day, nav=nav,
                  current="watch", watch=watch, positions=POSITIONS, sorts=POOL_SORTS, suspect=SUSPECT_REASON,
-                 cards=[pool_card(row) for row in watch["pool"]] if ok else [],
+                 cards=[pool_card(row, lights.get(row["stock_id"])) for row in watch["pool"]] if ok else [],
                  failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
                  stale=[MARKET_LABELS.get(market, market) for market in watch["stale_markets"]] if ok else [])
 
@@ -588,3 +593,59 @@ def render_performance(perf: dict, *, site: Site) -> str:
         min_sample=min_sample if isinstance(min_sample, int) and min_sample > 0 else None, tables=perf_summary_tables(perf, horizons),
         lists=[{"label": entry_label, "rows": perf_pick_table(perf, entry, horizons)} for entry, entry_label in PERF_ENTRIES],
         signal=perf_signal_table(perf), has_picks=bool(perf["picks"]))
+
+
+# ---- 持有燈號頁（持有燈號設計文件第 13 節）：站台根目錄的 signals.html，內容是最新一天的燈號，不在 PAGES 裡 ----
+
+QUOTE_STATE_TEXT = {"official": "正式日線", "after_close": "收盤後報價", "intraday": "盤中暫定", "stale": "沿用前一份報價"}
+# 觀察池類的進場日是入池日，不是買點，所以欄名不同
+SIGNAL_SECTIONS = (
+    ("chase", "右側選股", {"date": "進場日", "price": "進場價", "since": "進場以來"}),
+    ("pool", "觀察池", {"date": "入池日", "price": "入池日收盤", "since": "入池以來"}),
+)
+CONDITION_LABELS = (("ma", "20 日線"), ("swing", "前低"), ("burst", "大量區"))
+CONDITION_TEXT = {"broken": "破", "ok": "沒破", "unknown": "無法判斷"}
+
+
+def _condition_tag(name: str, label: str, condition: dict) -> dict:
+    """例如「前低：破（2026-11-20，38.25）」。大量區沒破而且沒有參考值，表示近期沒有符合的大量 K。"""
+    state, parts = condition["state"], [condition.get("date")]
+    if condition["value"] is not None:
+        parts.append(number(condition["value"], 2))
+    elif name == "burst" and state == "ok":
+        parts.append("沒有大量 K")
+    reference = "，".join(part for part in parts if part)
+    return {"text": f"{label}：{CONDITION_TEXT[state]}" + (f"（{reference}）" if reference else ""), "state": state}
+
+
+def signal_card(row: dict, session_date: str | None) -> dict:
+    """一檔的卡片。沒有當天資料的股票（例如暫停交易）在最新價後面註明日線日期。"""
+    if row["entry_date"] is None:
+        entry = "60 個交易日以上"
+    else:
+        held = "" if row["days_held"] is None else f"（已過 {number(row['days_held'])} 個交易日）"
+        entry = row["entry_date"] + held
+    older = row["last_date"] is not None and row["last_date"] != session_date
+    return {
+        "stock_id": row["stock_id"], "name": row["name"] or "", "market": MARKET_LABELS.get(row["market"], DASH),
+        "level": row["level"], "level_text": LEVEL_TEXT[row["level"]], "provisional": row["provisional"],
+        "exit_since": row["exit_since"], "entry": entry, "entry_price": number(row["entry_price"], 2),
+        "last_price": number(row["last_price"], 2) + (f"（{row['last_date']} 的日線）" if older else ""),
+        "change": signed(row["return_pct"]), "change_cls": updown(row["return_pct"]), "reasons": row["reasons"],
+        "conditions": [_condition_tag(name, label, row["conditions"][name]) for name, label in CONDITION_LABELS]
+        if row["conditions"] else [],
+    }
+
+
+def render_signals(signals: dict, *, site: Site) -> str:
+    """持有燈號頁：固定說明、兩類的檔數摘要、每一檔一張卡片；不是 ok 時顯示「今天沒有燈號資料」。"""
+    if signals["status"] != "ok":
+        return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=False)
+    sections = [{
+        "label": label, "names": names,
+        "summary": "、".join(f"{text} {number(signals['counts'][kind][level])}" for level, text in LEVEL_TEXT.items()),
+        "cards": [signal_card(row, signals["session_date"]) for row in signals[kind]],
+    } for kind, label, names in SIGNAL_SECTIONS]
+    return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=True,
+                 session_date=signals["session_date"] or DASH, quote_state=QUOTE_STATE_TEXT[signals["quote_state"]],
+                 sections=sections, has_rows=any(section["cards"] for section in sections))

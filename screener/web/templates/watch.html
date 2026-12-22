@@ -35,6 +35,9 @@
 <article class="card" data-i="{{ loop.index0 }}" data-new="{{ card.data.new }}" data-ok="{{ card.data.ok }}" data-near="{{ card.data.near }}" data-pos="{{ card.data.pos }}" data-burst="{{ card.data.burst }}" data-market="{{ card.data.market }}" data-days="{{ card.data.days }}" data-offhigh="{{ card.data.offhigh }}" data-depth="{{ card.data.depth }}" data-shrink="{{ card.data.shrink }}" data-b1="{{ card.data.b1 }}">
 <h3>{{ m.stock(row.stock_id, site) }} {{ row.name or "" }} <span class="muted">{{ card.market }}｜{{ row.industry or "—" }}</span></h3>
 <p>入池 {{ row.entry_date or "—" }}（{{ row.pool_days | number }}{% if row.pool_days_capped %}+{% endif %} 天）{% if row.is_new %} <span class="tag new">新進</span>{% endif %}</p>
+{% if card.signal %}
+<p>燈號：<a href="{{ root }}signals.html">{{ card.signal }}</a></p>
+{% endif %}
 <p>A：{{ row.a_reason or "—" }}｜乖離 240 日線 {{ row.ma_gap_pct | signed(1) }}{% if row.new_high_recent %}｜近期創一年新高{% elif row.new_high_recent is none %}｜近期創一年新高資料不足{% endif %}</p>
 <p>B1：{{ card.b1 }}{% for flag in card.flags %} <span class="tag">{{ flag }}</span>{% endfor %}</p>
 {% if row.today_ok is false %}

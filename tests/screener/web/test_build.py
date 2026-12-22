@@ -42,7 +42,8 @@ def _old_site(tmp_path):
 def test_site_structure(tmp_path):
     site = tmp_path / "site"
     assert _build(_two_days(tmp_path), site) == 0
-    expected = ["_headers", "days.html", "index.html", "perf.html", "robots.txt", "static/site.css", "static/site.js"]
+    expected = ["_headers", "days.html", "index.html", "perf.html", "robots.txt", "signals.html", "static/site.css",
+                "static/site.js"]
     expected += [f"d/{day}/{page}.html" for day in ("20261203", "20261204") for page in PAGES]
     assert _files(site) == sorted(expected) and _leftovers(tmp_path) == []
 
@@ -182,7 +183,7 @@ def test_generated_at_static_files_and_summary_message(tmp_path):
     _build(_two_days(tmp_path), site, messages)
     assert "網頁產生時間 2026-12-04 13:35" in (site / "index.html").read_text(encoding="utf-8")
     assert (site / "static" / "site.css").read_bytes() == (STATIC / "site.css").read_bytes()
-    assert messages[-1] == "網站已建置：2 天、13 頁"
+    assert messages[-1] == "網站已建置：2 天、14 頁"
 
 
 def test_unwritable_parent_returns_1_without_traceback(tmp_path, monkeypatch):

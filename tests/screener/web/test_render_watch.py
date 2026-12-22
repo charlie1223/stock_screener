@@ -2,6 +2,7 @@
 from screener.web import load, public, render
 from screener.web.load import Block
 from tests.screener.web.helpers import DAY, pool_row, watch_document, write_day, write_json
+from tests.screener.web.signals_helpers import signal_row, signals_document
 
 SITE = render.Site(generated_at="2026-12-04 13:35", stock_url="https://tw.stock.yahoo.com/quote/{stock_id}", top_n=5)
 NAV = {"prev": "20261203", "next": None}
@@ -118,3 +119,20 @@ def test_intraday_notice_and_controls(tmp_path):
     assert '<option value="days:-1">入池天數（多到少）</option>' in html
     for position in ("60 日線上方", "貼 60 日線", "60～120 日線之間", "120～240 日線之間", "240 日線下方"):
         assert f"<option>{position}</option>" in html
+
+
+def test_signal_line_matches_the_pool_row_of_that_day(tmp_path):
+    folder = write_day(tmp_path)
+    write_json(folder / "watch_pool.json", watch_document(pool=[pool_row(), pool_row("8888")]))
+    write_json(folder / "signals.json", signals_document([signal_row("4444", level="exit"), signal_row("4444", "pool"),
+                                                          signal_row("8888")]))
+    html = _render(tmp_path)
+    assert html.count("燈號：") == 1                 # 8888 只在右側選股那一類，不算
+    assert '<p>燈號：<a href="../../signals.html">續抱</a></p>' in html.split('/8888"')[0]
+
+
+def test_no_signal_line_without_signals(tmp_path):
+    assert "燈號：" not in _page_with(tmp_path)
+    folder = write_day(tmp_path)
+    write_json(folder / "signals.json", signals_document(schema_version=2))
+    assert "燈號：" not in _render(tmp_path)

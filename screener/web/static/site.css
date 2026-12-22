@@ -65,6 +65,13 @@ nav a[aria-current="page"] { font-weight: 700; color: var(--fg); text-decoration
 .metrics { margin: 4px 0 8px; padding-left: 18px; }
 .tag { display: inline-block; margin: 2px 4px 2px 0; padding: 0 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; }
 .tag.new { border-color: var(--accent); color: var(--accent); }
+/* 持有燈號：不用漲跌的紅綠，級別另外寫成文字 */
+.level-exit { border-color: var(--fg); background: var(--fg); color: var(--bg); font-weight: 700; }
+.level-watch { border-color: var(--notice-fg); background: var(--notice-bg); color: var(--notice-fg); }
+.level-hold { border-color: var(--accent); color: var(--accent); }
+.level-suspect { border-style: dashed; color: var(--muted); }
+.tag.state-broken { border-color: var(--fg); font-weight: 700; }
+.tag.state-unknown { color: var(--muted); }
 
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }

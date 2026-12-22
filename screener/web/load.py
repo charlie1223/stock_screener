@@ -1,7 +1,7 @@
 """網頁版的讀檔：把 data/output_v2/<YYYYMMDD>/ 一天的輸出讀成 DayData（設計文件第 5 節）。
 
 這是網頁程式中唯一讀 data/output_v2/ 的地方；只讀不寫，不讀資料庫、不連網。
-每一塊（左右側執行紀錄、名單 CSV、大盤環境、外資氛圍、觀察池）各自是一個 Block：
+每一塊（左右側執行紀錄、名單 CSV、大盤環境、外資氛圍、觀察池、持有燈號）各自是一個 Block：
 - ok：data 是讀出的內容（JSON 物件，或表格 {"columns": [...], "rows": [{欄: 字串}]}）
 - missing：沒有這個檔；unsupported：schema_version 不認得（version 記下讀到的值）；
 - broken：檔案壞掉（JSON 解不開、不是 UTF-8、內容的形狀不對）。
@@ -29,6 +29,9 @@ WATCH_VERSION = 3            # 觀察池接受的 schema_version（1、2 的舊�
 # （perf 壞了不能影響建置）。值要與 screener/reports/performance.py 的 PERF_JSON、SCHEMA_VERSION 一致，有測試核對。
 PERF_JSON = "performance.json"
 PERF_VERSION = 2
+# 持有燈號檔同樣只當資料讀，不匯入 screener.signals 與 screener.reports.signals；值要與後者的 SIGNALS_JSON、SCHEMA_VERSION 一致。
+SIGNALS_JSON = "signals.json"
+SIGNALS_VERSION = 1
 RUN_FILE = re.compile(r"^run_(left|right)_(\d{6})\.json$")
 DAY_NAME = re.compile(r"^\d{8}$")
 
@@ -48,6 +51,7 @@ class DayData:
     market_env: Block
     foreign: Block
     watch: Block
+    signals: Block
     warnings: list[str] = field(default_factory=list)
 
 
@@ -160,6 +164,12 @@ def _table(path: Path, warnings: list[str], label: str) -> Block:
     return Block(BROKEN) if table is None else Block(OK, table)
 
 
+def load_signals(output_root: Path, day: str, warnings: list[str] | None = None) -> Block:
+    """output_root/<day>/signals.json（持有燈號的輸出）。不存在、讀不到、版本不符都不丟例外；後兩者的原因寫進 warnings。"""
+    sink = warnings if warnings is not None else []
+    return _versioned(Path(output_root) / day / SIGNALS_JSON, SIGNALS_VERSION, sink, f"{day} 持有燈號")
+
+
 def load_day(output_root: Path, day: str) -> DayData:
     folder = Path(output_root) / day
     warnings: list[str] = []
@@ -175,6 +185,7 @@ def load_day(output_root: Path, day: str) -> DayData:
         market_env=_market_env(folder, warnings, f"{day} 大盤環境"),
         foreign=_table(folder / SENTIMENT_FILE, warnings, f"{day} 外資氛圍"),
         watch=_versioned(folder / WATCH_JSON, WATCH_VERSION, warnings, f"{day} 觀察池"),
+        signals=load_signals(output_root, day, warnings),
         warnings=warnings,
     )
 

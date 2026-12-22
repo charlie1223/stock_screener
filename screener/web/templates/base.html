@@ -29,6 +29,7 @@
 <a href="{{ root }}d/{{ header.date }}/{{ name }}.html"{% if name == current %} aria-current="page"{% endif %}>{{ label }}</a>
 {% endfor %}
 <a href="{{ root }}perf.html">績效</a>
+<a href="{{ root }}signals.html">燈號</a>
 </nav>
 <nav class="days">
 {% if nav.prev %}<a href="{{ root }}d/{{ nav.prev }}/{{ current }}.html">← 前一天</a>{% else %}<span class="muted">← 前一天</span>{% endif %}
@@ -36,7 +37,7 @@
 {% if nav.next %}<a href="{{ root }}d/{{ nav.next }}/{{ current }}.html">後一天 →</a>{% else %}<span class="muted">後一天 →</span>{% endif %}
 </nav>
 {% else %}
-<nav class="pages"><a href="{{ root }}index.html">回最新一天</a><a href="{{ root }}perf.html"{% if current == "perf" %} aria-current="page"{% endif %}>績效</a></nav>
+<nav class="pages"><a href="{{ root }}index.html">回最新一天</a><a href="{{ root }}perf.html"{% if current == "perf" %} aria-current="page"{% endif %}>績效</a><a href="{{ root }}signals.html"{% if current == "signals" %} aria-current="page"{% endif %}>燈號</a></nav>
 {% endif %}
 <main>
 {% block main %}{% endblock %}

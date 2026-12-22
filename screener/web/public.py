@@ -9,6 +9,7 @@ index_status、內嵌的 market_env；大盤環境的 error 文字；觀察池�
 from __future__ import annotations
 
 import math
+import re
 from typing import Callable
 
 from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, Block, DayData
@@ -59,6 +60,18 @@ SIGNAL_KEYS = ("status", "trigger_date", "exit_date")
 SIGNAL_COUNT_KEYS = ("pending", "repeat", "suspect")
 SIGNAL_ENTRY_KEYS = ("entry", "count", "wins", "win_rate", "avg", "avg_net", "median", "best", "worst", "hold_avg",
                      "small_sample")
+# 持有燈號：同樣自己定義一份，值要與 screener/signals/track.py、conditions.py 的常數一致，有測試核對。
+LEVELS = ("hold", "watch", "exit", "suspect")
+KINDS = ("chase", "pool")
+CONDITION_STATES = ("broken", "ok", "unknown")
+QUOTE_STATES = ("official", "after_close", "intraday", "stale")
+CONDITION_KEYS = {"ma": ("value",), "swing": ("date", "value"), "burst": ("date", "value")}
+MAX_REASONS, MAX_REASON_LENGTH, MAX_NAME_LENGTH = 12, 200, 40
+STOCK_ID = re.compile(r"[0-9A-Za-z]{1,10}")
+ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# 原因文字只收程式固定句型會用到的字元：中日韓文字、英數、空白與下列標點。「/」「.」「,」只能夾在兩個數字中間
+# （50/121 天、36.5、1,234 張），路徑與網址因此不會通過；沒有任何句型用到「<」「>」，標記也不會通過。
+REASON = re.compile(r"(?:[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9 ，。、：；（）()%％／+~～-]|(?<=[0-9])[/.,](?=[0-9]))+")
 
 
 def _scalar(value):
@@ -279,6 +292,84 @@ def public_performance(block: Block) -> dict:
     }
 
 
+def _date(value):
+    return value if isinstance(value, str) and ISO_DATE.fullmatch(value) else None
+
+
+def _name(value):
+    return value if isinstance(value, str) and len(value) <= MAX_NAME_LENGTH else None
+
+
+def _signal_reasons(value) -> list[str]:
+    """最多 MAX_REASONS 條；太長或含有固定句型以外字元的整條丟掉。"""
+    return [text for text in _texts(value) if len(text) <= MAX_REASON_LENGTH and REASON.fullmatch(text)][:MAX_REASONS]
+
+
+def _signal_conditions(value) -> dict | None:
+    """三個條件的狀態與參考值；少一個條件或狀態不認得時回 None。"""
+    result = {}
+    for name, keys in CONDITION_KEYS.items():
+        condition = value.get(name) if isinstance(value, dict) else None
+        if not isinstance(condition, dict) or condition.get("state") not in CONDITION_STATES:
+            return None
+        checks = {"date": _date, "value": _number}
+        result[name] = {"state": condition["state"], **{key: checks[key](condition.get(key)) for key in keys}}
+    return result
+
+
+# 持有燈號一列的欄位與型別檢查；和績效頁的 PERF_FIELD_TYPES 分開，同名欄位的意思不同
+SIGNAL_ROW_TYPES = {
+    "stock_id": lambda value: value if isinstance(value, str) and STOCK_ID.fullmatch(value) else None,
+    "name": _name, "market": lambda value: value if value in ("TWSE", "TPEX") else None,
+    "entry_date": _date, "entry_price": _number, "days_held": _integer, "last_date": _date, "last_price": _number,
+    "return_pct": _number, "level": lambda value: value if value in LEVELS else None, "exit_since": _date,
+    "provisional": lambda value: value is True, "reasons": _signal_reasons,
+}
+
+
+def _signal_row(item) -> dict | None:
+    """一檔的公開欄位；代號、燈號、條件狀態或進場日不對時回 None（整列丟掉）。
+    進場日只有觀察池類可以是空的（真正的入池日看不到），其他不合格的值不能當成空的，否則會顯示成錯的意思。"""
+    if not isinstance(item, dict) or item.get("kind") not in KINDS:
+        return None
+    row = {key: check(item.get(key)) for key, check in SIGNAL_ROW_TYPES.items()}
+    row["conditions"] = None if row["level"] == "suspect" else _signal_conditions(item.get("conditions"))
+    entry_missing = row["entry_date"] is None and (item["kind"] == "chase" or item.get("entry_date") is not None)
+    if row["stock_id"] is None or row["level"] is None or entry_missing:
+        return None
+    return None if row["conditions"] is None and row["level"] != "suspect" else row
+
+
+def public_signals(block: Block) -> dict:
+    """持有燈號：資料日、報價狀態、檔數與兩類的列；不公開 params 與 generated_at。
+    報價狀態不認得、rows 不是清單、或有列但沒有一列合格時是 broken（不能顯示成「沒有追蹤中的股票」）。"""
+    if block.status != OK:
+        return _status(block)
+    document = block.data
+    items, counts = document.get("rows"), document.get("counts")
+    rows = {kind: [] for kind in KINDS}
+    if document.get("quote_state") in QUOTE_STATES and isinstance(items, list):
+        for item in items:
+            row = _signal_row(item)
+            if row is not None:
+                rows[item["kind"]].append(row)
+        if not items or any(rows.values()):
+            counts = counts if isinstance(counts, dict) else {}
+            by_kind = {kind: counts.get(kind) if isinstance(counts.get(kind), dict) else {} for kind in KINDS}
+            return {"status": OK, "session_date": _date(document.get("session_date")),
+                    "quote_state": document["quote_state"],
+                    "counts": {kind: {level: _integer(by_kind[kind].get(level)) for level in LEVELS} for kind in KINDS},
+                    **rows}
+    return {"status": BROKEN, "version": None}
+
+
+def _day_signals(block: Block, warn: Callable[[str], None], label: str) -> dict:
+    result = public_signals(block)
+    if block.status == OK and result["status"] == BROKEN:
+        warn(f"{label}：內容不合格，顯示為沒有燈號資料")
+    return result
+
+
 def _guard(convert: Callable[[Block], dict], block: Block, warn: Callable[[str], None], label: str) -> dict:
     """內容的形狀不對（缺鍵、型別不對）時，這一塊當成無法讀取，不讓整個建置失敗。"""
     try:
@@ -298,6 +389,7 @@ def public_day(day: DayData, warn: Callable[[str], None] = lambda message: None)
         "market_env": _guard(public_env, day.market_env, warn, f"{day.day} 大盤環境"),
         "foreign": _guard(lambda block: public_table(block, FOREIGN_COLUMNS), day.foreign, warn, f"{day.day} 外資氛圍"),
         "watch": _guard(public_watch, day.watch, warn, f"{day.day} 觀察池"),
+        "signals": _day_signals(day.signals, warn, f"{day.day} 持有燈號"),
     }
 
 

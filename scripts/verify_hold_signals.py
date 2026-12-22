@@ -7,7 +7,7 @@
 my_results.csv 一列是一筆交易的一種賣法，這裡只取「c 兩破」：entry_date 是開始判斷的日子，sig_date 是複算的觸發日
 （空白＝沒觸發）。比對的視窗照複算：進場日起到第 60 個交易日，但那一檔視窗內最後一根日線才觸發的不算
 （已經沒有隔天可賣）。其餘的判斷一律用 screener.signals.conditions。
-全部一致時結束碼 0，有不一致時 1。
+全部一致時結束碼 0；有不一致、或沒有任何一筆可比對時 1。
 """
 from __future__ import annotations
 
@@ -78,6 +78,8 @@ def compare(store: Path, results: Path, sample: int, seed: int) -> dict:
     trades = pd.read_csv(results, dtype={"stock": str, "entry_date": str, "sig_date": str})
     trades = trades[trades["rule"] == RULE].reset_index(drop=True)
     picked = trades.sample(min(sample, len(trades)), random_state=seed).sort_values(["stock", "entry_date"])
+    if picked.empty:
+        raise SystemExit(f"沒有可比對的交易：複算結果裡「{RULE}」有 {len(trades)} 筆，抽 {sample} 筆")
     calendar, bars, events = load_store(store, sorted(picked["stock"].unique()))
     adjusted = {stock_id: group for stock_id, group in adjust_bars(bars, events).groupby("stock_id")}
     params = settings.SIGNAL_PARAMS

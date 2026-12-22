@@ -65,6 +65,19 @@ def test_reports_one_match_and_one_mismatch(verify, tmp_path, capsys):
     assert "20日線 broken" in out and "大量區 broken" in out and "前低 unknown" in out
 
 
+@pytest.mark.parametrize("rule,extra", [("a 抱滿60", []), ("c 兩破", ["--sample", "0"])], ids=["no_rows", "sample_0"])
+def test_nothing_to_compare_is_an_error(verify, tmp_path, capsys, rule, extra):
+    """一筆都沒比對到，不能印「一致 0」又回 0。"""
+    store, results, _ = _inputs(tmp_path)
+    frame = pd.read_csv(results)
+    frame[frame["rule"] == rule].to_csv(results, index=False)
+
+    with pytest.raises(SystemExit) as error:
+        verify.main(["--store", str(store), "--results", str(results), *extra])
+    assert "沒有可比對的交易" in str(error.value.code)          # 文字訊息：結束碼是 1
+    assert "一致" not in capsys.readouterr().out
+
+
 def test_trigger_on_last_day_of_window_counts_as_not_triggered(verify, tmp_path, monkeypatch, capsys):
     """複算的規則：第 60 天當天才觸發，已無隔日可賣，不算觸發。"""
     store, results, dates = _inputs(tmp_path)

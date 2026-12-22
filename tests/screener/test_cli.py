@@ -1502,3 +1502,102 @@ def test_watch_signals_with_an_empty_database_uses_the_quote_only(tmp_path, smal
     (row,) = _signals(out, f"{as_of:%Y%m%d}")["rows"]
     assert (row["stock_id"], row["days_held"], row["last_price"], row["return_pct"]) == ("2330", 0, 1010.0, 1.0)
     assert row["level"] == "hold" and row["conditions"]["ma"]["state"] == "unknown"
+
+
+def _run_then_fail_signals(db, out, client, monkeypatch, break_signals):
+    """同一天先成功寫出觀察池與燈號、把觀察池兩個檔換成舊內容，再讓燈號失敗重跑一次；回傳重跑的結束碼。"""
+    assert _watch(db, out, client) == 0
+    folder = out / "20261202"
+    assert (folder / "signals.json").exists() and (folder / "signals.csv").exists()
+    fresh = {name: (folder / name).read_bytes() for name in ("watch_pool.json", "watch_pool.csv")}
+    for name in fresh:
+        (folder / name).write_text("舊的", encoding="utf-8")
+    break_signals(monkeypatch)
+    code = _watch(db, out, client, notify=True)
+    assert {name: (folder / name).read_bytes() for name in fresh} == fresh       # 觀察池是這一次寫的
+    return code
+
+
+def _build_fails(monkeypatch):
+    monkeypatch.setattr("screener.signals.track.build", lambda **kwargs: 1 / 0)
+
+
+def _csv_rename_fails(monkeypatch):
+    real = Path.replace
+
+    def replace(path, target):
+        if Path(target).name == "signals.csv":
+            raise PermissionError(f"不能改名 {target}")
+        return real(path, target)
+
+    monkeypatch.setattr(Path, "replace", replace)
+
+
+@pytest.mark.parametrize("break_signals", [_build_fails, _csv_rename_fails], ids=["build", "second_file"])
+def test_watch_signals_failure_removes_the_signal_files_of_that_day(tmp_path, sample_db, sample_quotes, fake_sync,
+                                                                    no_watch_notify, monkeypatch, capsys,
+                                                                    break_signals):
+    """留著稍早那次的（或只寫了一半的）燈號檔，網頁會把它當成今天的燈號。"""
+    out = tmp_path / "out"
+    assert _run_then_fail_signals(sample_db, out, FakeClient(sample_quotes), monkeypatch, break_signals) == 0
+    assert _files(out) == ["20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    assert "持有燈號計算失敗（" in capsys.readouterr().out and len(no_watch_notify) == 1
+
+
+def test_watch_signals_cleanup_failure_is_isolated(tmp_path, sample_db, sample_quotes, fake_sync, no_watch_notify,
+                                                   monkeypatch, capsys, caplog):
+    """signals.json 刪不掉：結束碼、觀察池與通知不變，另一個檔照樣清掉，不印路徑。"""
+    real = Path.unlink
+
+    def unlink(path, missing_ok=False):
+        if path.name == "signals.json":
+            raise PermissionError(1, "不能刪除", str(path))
+        return real(path, missing_ok=missing_ok)
+
+    def break_signals(patch):
+        _build_fails(patch)
+        patch.setattr(Path, "unlink", unlink)
+        capsys.readouterr()
+        caplog.clear()
+
+    out = tmp_path / "out"
+    assert _run_then_fail_signals(sample_db, out, FakeClient(sample_quotes), monkeypatch, break_signals) == 0
+    assert not (out / "20261202" / "signals.csv").exists() and len(no_watch_notify) == 1
+    printed = capsys.readouterr().out
+    assert "舊的持有燈號檔無法刪除（PermissionError）" in printed and "Traceback" not in printed + caplog.text
+    assert str(tmp_path) not in printed.split("持有燈號計算失敗")[1] and str(tmp_path) not in caplog.text
+
+
+def test_signal_file_names_match_the_report_module():
+    from screener.reports import signals
+    assert set(cli.SIGNAL_FILES) == {signals.SIGNALS_JSON, signals.SIGNALS_CSV}
+
+
+@pytest.mark.parametrize("missing,as_of,expected", [
+    ("TPEX", EQ_AS_OF, "intraday"), ("TPEX", datetime(2026, 12, 2, 13, 30), "after_close"),
+    ("TPEX", NEXT_DAY, "stale"), ("TWSE", EQ_AS_OF, "intraday"),
+])
+def test_watch_signals_with_todays_bars_from_only_one_market(tmp_path, sample_db, sample_quotes, fake_sync, missing,
+                                                             as_of, expected):
+    """只有一個市場的今日日線入庫：那個市場用正式日線，另一個市場用今天的報價。"""
+    stocks = {"TWSE": "1101", "TPEX": "8415"}
+    present = "TWSE" if missing == "TPEX" else "TPEX"
+    _sql(sample_db, "DELETE FROM daily_bars WHERE date = ? AND market = ?", EQ_SESSION, missing)
+    store = Store(sample_db)
+    last = store.read("daily_bars", stock_ids=stocks.values()).groupby("stock_id")["close"].last()
+    store.close()
+    quotes = sample_quotes.copy()
+    price = {}
+    for stock_id in stocks.values():         # 報價和資料庫最後一根都不同，才看得出用的是哪一個
+        price[stock_id] = round(last[stock_id] * 0.97, 2)
+        quotes.loc[quotes["stock_id"] == stock_id, ["price", "open", "high", "low"]] = price[stock_id]
+    out = tmp_path / "out"
+    _write_right_pick(out, "2026-11-30", stocks["TWSE"], 25.5)
+    _write_right_pick(out, "2026-12-01", stocks["TPEX"], 45.0)
+    assert _watch(sample_db, out, FakeClient(quotes), as_of=as_of, allow_stale_quotes=True) == 0
+    document = _signals(out, f"{as_of:%Y%m%d}")
+    assert document["quote_state"] == expected
+    rows = {row["stock_id"]: row for row in document["rows"]}
+    assert {row["last_date"] for row in rows.values()} == {EQ_SESSION}
+    assert rows[stocks[missing]]["last_price"] == pytest.approx(price[stocks[missing]])
+    assert rows[stocks[present]]["last_price"] == pytest.approx(last[stocks[present]])

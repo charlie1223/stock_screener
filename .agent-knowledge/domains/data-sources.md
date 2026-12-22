@@ -5,14 +5,6 @@
 - 負責：遇到「抓不到資料」「報價不對」時先判斷什麼；哪些現象是資料來源的已知行為。
 - 不負責：各來源的欄位與端點細節。那些的正本是 `docs/ARCHITECTURE.md` 第 7 節，這裡不重抄。
 
-## Entry Points
-
-| 類型 | 名稱 | 路徑 | 用途 |
-|---|---|---|---|
-| 程式 | `HttpClient` | `screener/data/providers/base.py` | 節流、重試、空白回應的處理 |
-| 程式 | `fetch_quotes` | `screener/data/providers/realtime.py` | 證交所 mis 即時報價 |
-| 文件 | 各資料來源的已知怪癖 | `docs/ARCHITECTURE.md` | 動 provider 之前先讀 |
-
 ## Current Rules
 
 ### 抓不到資料先確認是不是交易日
@@ -36,7 +28,7 @@
 - 規則：mis 回應裡個別股票的元素缺 `o`、`h`、`l`、`v` 四個鍵（開盤前的形狀）、其他股票正常時，只當作那一檔沒有報價，列入 `missing_ids`，選股照常進行。看到執行紀錄的 `missing_ids` 多了一檔，不是程式錯。整批都是這種形狀才是「尚未開盤」。
 - 適用：`parse_quotes`、`fetch_quotes`。
 - 例外：只缺其中幾個鍵、或還缺別的鍵，仍是格式錯誤，要中止並查原因。
-- 來源：`SRC-DATA-007`、`SRC-DATA-004`；事件經過在 `docs/ARCHITECTURE.md` 第 7 節「即時報價」（2026-12-16 左右側排程因 6957 一檔而中止）。
+- 來源：`SRC-DATA-007`、`SRC-DATA-004`
 
 ### 動 provider 之前先讀怪癖清單
 
@@ -53,14 +45,10 @@
 - 來源：`SRC-DATA-005`（實測紀錄：`docs/superpowers/reports/2026-12-05-watch-pool-verification.md` 第 4 節 10.1，回答時引用這份報告）、`SRC-DATA-006`
 - 驗證：`EVAL-DATA-003`
 
-## Contracts
-
-- 資料來源的怪癖只在 `providers/` 裡處理；交出去的資料一律符合 `screener/data/schema.py`。
-
 ## Risks
 
 - [ ] 空白回應的重試上限是依一次失敗訂的，來源壞得更久時仍會中止。
-- [ ] 部分來源怪癖目前只記在個人記憶裡（期交所表格結構、FinMind 免費版限制、永豐資料涵蓋），還沒有搬進專案文件。
+- [ ] 兩項來源限制目前只記在個人記憶裡，還沒有搬進專案文件：FinMind 免費版不含期貨法人資料集、永豐的流量與次數限制。
 
 ## Sources
 

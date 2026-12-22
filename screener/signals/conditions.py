@@ -59,8 +59,8 @@ def evaluate(bars: pd.DataFrame, params: dict) -> pd.DataFrame:
             burst_state = OK
             # 反過來取 argmax：同量時取較晚的一根
             j = i - int(np.argmax(volume[i + 1 - burst_window: i + 1][::-1]))
-            # 均量是 NaN（那一根自己的歷史不足）時比較不成立
-            if volume[j] >= params["signal_burst_ratio"] * avg_volume[j]:
+            # 均量是 NaN（那一根自己的歷史不足）時比較不成立；整段都沒有成交量時沒有大量 K
+            if volume[j] > 0 and volume[j] >= params["signal_burst_ratio"] * avg_volume[j]:
                 burst_date, burst_low = dates[j], float(low[j])
                 burst_state = _state(close[i], burst_low)
 

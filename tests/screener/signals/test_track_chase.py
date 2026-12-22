@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from screener.indicators.adjust import adjust_bars
+from screener.signals import track
 from screener.signals.track import EXIT, HOLD, ROW_KEYS, SUSPECT, WATCH, chase_episodes, tracked_ids
 from tests.screener.signals.helpers import (BELOW_MA, BELOW_TWO, PARAMS, make_bars, make_history, make_pick, make_pool,
                                             rising, run_build)
@@ -148,6 +149,16 @@ def test_repick_while_open_keeps_first_entry():
     assert (row["entry_date"], row["entry_price"]) == (dates[PICKED], 139.5)
     assert tuple(row["repicked_dates"]) == (dates[81],)
     assert row["reasons"] == [f"{dates[81]} 又被選出"]
+
+
+def test_many_repicks_become_one_reason():
+    bars = rising([140 + 0.5 * i for i in range(10)])
+    dates = _dates(bars)
+    row = _only(run_build(bars, picks=[make_pick(day) for day in dates[PICKED:]]))
+    assert row["reasons"] == [f"又被選出 10 次，最近 {dates[-1]}"]
+    assert tuple(row["repicked_dates"]) == tuple(dates[PICKED + 1:])
+    twice = _only(run_build(bars, picks=[make_pick(dates[i]) for i in (79, 81, 84)]))
+    assert twice["reasons"] == [f"又被選出 2 次，最近 {dates[84]}"]
 
 
 def test_repick_after_exit_starts_new_episode():
@@ -311,6 +322,14 @@ def test_suspect_overrides():
     assert today["level"] == SUSPECT                        # 今天的報價也在檢查範圍內
 
 
+def test_suspect_row_has_no_return():
+    """面額變更：股價從 1000 變 100，不能顯示成進場以來 −90%。"""
+    bars = make_bars([1000.0] * 30 + [100.0] * 3)
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[25], price=1000.0)]))
+    assert (row["level"], row["return_pct"]) == (SUSPECT, None)
+    assert (row["entry_price"], row["last_price"]) == (1000.0, 100.0)
+
+
 def test_suspect_window_starts_120_bars_before_entry():
     closes = [50.0] * 10 + [100.0] * 150                    # 第 9 → 10 根跳動
     bars = make_bars(closes)
@@ -327,6 +346,26 @@ def test_return_pct_uses_pick_price_and_adjustment():
     assert (row["entry_price"], row["return_pct"]) == (100.0, 10.0)
     missing = _only(run_build(bars, picks=[make_pick(dates[25], price=None)]))
     assert missing["entry_price"] is None and missing["return_pct"] is None
+
+
+def test_return_is_blank_when_the_pick_day_bar_is_missing():
+    """選股日那一根缺了就查不到還原係數，不能拿沒還原的名單價去算（這裡會變成 −10%）。"""
+    raw = make_bars([100.0] * 26 + [90.0] * 4)
+    dates = _dates(raw)
+    events = pd.DataFrame([{"stock_id": "1101", "date": dates[26], "prev_close": 100.0, "ref_price": 90.0}])
+    bars = adjust_bars(raw, events)
+    picks = [make_pick(dates[20], price=100.0)]
+    assert _only(run_build(bars, picks=picks))["return_pct"] == 0.0
+    row = _only(run_build(bars[bars["date"] != dates[20]], picks=picks, calendar=dates))
+    assert (row["return_pct"], row["entry_price"], row["level"]) == (None, 100.0, HOLD)
+
+
+def test_bars_without_adj_factor_raise():
+    bars = rising()
+    assert "adj_factor" not in bars.columns
+    with pytest.raises(ValueError, match="adj_factor"):
+        track._official_bars(bars, pd.Series(dtype=float), "2026-04-27")
+    assert track._official_bars(bars.iloc[:0], pd.Series(dtype=float), "2026-04-27") == {}
 
 
 def test_today_factor_scales_history():

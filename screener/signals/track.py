@@ -115,9 +115,9 @@ def _official_bars(bars: pd.DataFrame, factors: pd.Series, session_date: str) ->
     """代號 → 正式日線。今天的係數只乘今天以前的列：今天自己的正式日線已經是今天的價格基準。"""
     if bars.empty:
         return {}
+    if "adj_factor" not in bars.columns:
+        raise ValueError("日線缺 adj_factor 欄，無法還原名單價")
     rows = bars.dropna(subset=["close", "low"]).sort_values(["stock_id", "date"], kind="stable")
-    if "adj_factor" not in rows.columns:
-        rows = rows.assign(adj_factor=1.0)
     scale = rows["stock_id"].map(factors).astype(float).fillna(1.0).where(rows["date"] < session_date, 1.0)
     columns = [*PRICE_COLUMNS, "adj_factor"]
     rows[columns] = rows[columns].astype(float).mul(scale, axis=0)
@@ -175,6 +175,13 @@ def _conditions(last: pd.Series) -> dict:
             "burst": {"state": last["burst_state"], "date": last["burst_date"], "value": last["burst_low"]}}
 
 
+def _repicked_reasons(days: tuple[str, ...]) -> list[str]:
+    """兩次以上合成一句：網頁只留固定條數，一天一句會把其他原因擠掉。"""
+    if len(days) < 2:
+        return [f"{day} 又被選出" for day in days]
+    return [f"又被選出 {len(days)} 次，最近 {days[-1]}"]
+
+
 def _suspect_reason(max_move_pct: float) -> str:
     return f"資料異常：還原後單日漲跌超過 {max_move_pct:g}%"
 
@@ -183,12 +190,12 @@ def _row(series: _Series, *, kind: str, stock_id: str, name, market, entry_date:
          entry_price: float | None, entry_adj: float | None, days_held: int | None, level: str,
          reasons: list[str], exit_since: str | None = None, provisional: bool = False,
          repicked_dates: tuple[str, ...] = ()) -> dict:
-    """entry_adj：換算到今天價格基準的進場價，只用來算報酬。"""
+    """entry_adj：換算到今天價格基準的進場價，只用來算報酬。資料異常的列不給報酬：跳動沒有對應的事件，算出來是錯的。"""
     close = float(series.last["close"])
     return {"kind": kind, "stock_id": stock_id, "name": _text(name), "market": _text(market),
             "entry_date": entry_date, "entry_price": entry_price, "days_held": days_held,
             "last_date": series.last["date"], "last_price": close,
-            "return_pct": None if entry_adj is None else round((close / entry_adj - 1) * 100, 2),
+            "return_pct": None if entry_adj is None or level == SUSPECT else round((close / entry_adj - 1) * 100, 2),
             "level": level, "exit_since": exit_since, "provisional": provisional, "repicked_dates": repicked_dates,
             "reasons": reasons, "conditions": None if level == SUSPECT else _conditions(series.last)}
 
@@ -208,7 +215,7 @@ def _chase_row(episode: Episode, series: _Series, days_held: int, params: dict, 
     reasons = [_suspect_reason(max_move_pct)] if level == SUSPECT else _broken_reasons(last)
     if level == EXIT:
         reasons.insert(0, f"{exit_since} 起三項中兩項成立")
-    reasons += [f"{day} 又被選出" for day in episode.repicked_dates]
+    reasons += _repicked_reasons(episode.repicked_dates)
     if provisional:
         reasons.append("暫定：以今天的報價判斷")
 
@@ -216,6 +223,8 @@ def _chase_row(episode: Episode, series: _Series, days_held: int, params: dict, 
     entry_bar = _bar_on(series, pick.session_date)
     if pick.price is not None and entry_bar is not None:
         entry_adj = pick.price * float(entry_bar["adj_factor"])
+    elif not series.official.empty and pick.session_date < series.official["date"].iloc[-1]:
+        entry_adj = None        # 選股日缺正式日線：查不到還原係數。今天才選出的還沒有正式日線，名單價就是今天的基準
     return _row(series, kind=CHASE, stock_id=pick.stock_id, name=pick.stock_name, market=pick.market,
                 entry_date=pick.session_date, entry_price=pick.price, entry_adj=entry_adj, days_held=days_held,
                 level=level, exit_since=exit_since, provisional=provisional,
@@ -286,7 +295,7 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
     """回傳 {"session_date", "quote_state", "counts", "rows", "skipped"}；rows 每列的鍵是 ROW_KEYS，已照設計 §8 排序。
     bars＝追蹤中各檔的正式還原日線（多檔，欄含 date, stock_id, open, high, low, close, volume, adj_factor）。
     只能套用 session_date 以前、不含當天的事件：當天的係數由這裡用 factors 乘到今天以前的列，先套用會乘兩次。
-    adj_factor 用來還原名單價，一定要帶；沒有這一欄時當成 1，進場後有事件的報酬會算錯。
+    adj_factor 用來還原名單價，一定要帶；非空的日線沒有這一欄時拋 ValueError。
     today＝pool.today_rows 的輸出；
     factors＝pool.today_factors 的輸出（沒列到的代號是 1）。
     skipped＝該列入、但沒有日線也沒有今天報價的代號，寫檔時不輸出。"""

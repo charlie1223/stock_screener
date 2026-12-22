@@ -108,3 +108,10 @@ def test_missing_volume_counts_as_zero():
     bars.loc[10, "volume"] = float("nan")
     table = evaluate(bars, PARAMS)
     assert len(table) == 61 and table["burst_date"].iloc[-1] == bars["date"].iloc[59]
+
+
+def test_all_zero_volume_is_not_a_burst():
+    """60 天都沒有成交量時 0 >= 2 × 0 成立，不能因此憑空出現大量 K。"""
+    table = evaluate(make_bars([100.0] * 60 + [99.0, 98.0], volumes=[0.0] * 62), PARAMS)
+    assert table["burst_date"].isna().all() and table["burst_low"].isna().all()
+    assert table["burst_state"].iloc[-1] == "ok"

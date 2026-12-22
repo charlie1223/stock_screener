@@ -64,6 +64,8 @@ def run_build(bars, *, picks=(), pool=None, excluded=None, history=None, today=N
               quote_state="after_close", **overrides) -> dict:
     """呼叫 build：bars 是一檔或多檔；today 是 {代號: 現價}；日曆是 bars 出現過的日期；session_date 預設是日曆的下一個平日。"""
     bars = pd.concat(bars, ignore_index=True) if isinstance(bars, list) else bars
+    if "adj_factor" not in bars.columns:        # build 規定要帶；沒有經過 adjust_bars 的日線就是沒有事件
+        bars = bars.assign(adj_factor=1.0)
     calendar = sorted(bars["date"].unique())
     if session_date is None:
         session_date = (pd.Timestamp(calendar[-1]) + pd.offsets.BDay()).strftime("%Y-%m-%d")

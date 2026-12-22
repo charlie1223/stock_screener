@@ -58,6 +58,15 @@ def test_pool_suspect_windows():
     assert _only(run_build(bars, pool=capped, today={"1101": 100.0}))["level"] == HOLD
 
 
+def test_suspect_pool_rows_have_no_return():
+    bars = make_bars([1000.0] * 70 + [100.0] * 10)          # 面額變更
+    member = _only(run_build(bars, pool=make_pool(("1101", DATES[60]))))
+    removed, = _removed(78, bars=bars)
+    for row in (member, removed):
+        assert (row["level"], row["return_pct"]) == (SUSPECT, None)
+        assert (row["entry_price"], row["last_price"]) == (1000.0, 100.0)
+
+
 def test_removed_within_five_trading_days():
     for back in (0, 4):
         row, = _removed(78 - back)

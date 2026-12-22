@@ -165,6 +165,21 @@ def test_every_real_removal_reason_is_accepted():
         assert public._signal_reasons([text]) == [text], (len(text), text)
 
 
+def test_longest_chase_reasons_are_kept_whole():
+    """三項都破、又被選出很多次、只靠今天的報價：每一條都留得住，最後的「暫定」也在。"""
+    closes = rising()["close"].tolist()
+    volumes = rising()["volume"].tolist()
+    lows = closes[:70] + [131.0] + closes[71:]              # 前低 131，在今天的報價 130 之上
+    bars = make_bars(closes, lows=lows, volumes=volumes)
+    dates = bars["date"].tolist()
+    result = run_build(bars, picks=[make_pick(day) for day in dates[58:]], today={"1101": BELOW_TWO})
+    (row,) = signals_report.to_document(result, {}, generated_at="x")["rows"]
+    assert len(row["repicked_dates"]) == 21 and row["provisional"] is True
+    assert [condition["state"] for condition in row["conditions"].values()] == ["broken"] * 3
+    assert row["reasons"][-2:] == [f"又被選出 21 次，最近 {dates[-1]}", "暫定：以今天的報價判斷"]
+    assert public._signal_reasons(row["reasons"]) == row["reasons"]
+
+
 def test_document_from_the_real_generator_is_kept_whole():
     dates = rising()["date"].tolist()
     bars = [rising(stock_id=s) for s in ("1101", "1102", "2201", "2202", "2203")]

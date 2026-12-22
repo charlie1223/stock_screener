@@ -10,9 +10,10 @@
 - 舊程式 `src/` 的排程（launchd 的 `com.stockscreener.left`、`right`、`institutional` 與 crontab 兩行）已在同一天依專案擁有者的要求停用，設定檔留有備份（位置寫在 `deploy/launchd/README.md`）。`src/` 的程式碼還在，但不再自動執行；`scripts/setup_scheduler.py` 是舊排程的安裝程式，不要再執行。
 - 修改排程、`.env`，或刪除 `src/` 之前，仍然要先問專案擁有者。
 - 新舊程式共用同一份門檻設定 `config/settings.py`。
-- 觀察池（子專案 3，`screener.cli watch`）是獨立的指令，**沒有加進排程、也不發 Discord**，要等專案擁有者看過校準表、定下門檻之後才決定（設計文件 `docs/superpowers/specs/2026-12-05-watch-pool-design.md` 成功標準 8）。說明在第 5 節「觀察池」。
+- 觀察池（子專案 3，`screener.cli watch`）是獨立的指令，由 13:30 的網頁排程執行、**不發 Discord**，要不要發通知要等專案擁有者看過校準表、定下門檻之後才決定（設計文件 `docs/superpowers/specs/2026-12-05-watch-pool-design.md` 成功標準 8）。說明在第 5 節「觀察池」。
 - 網頁版（子專案 4，`screener.cli web build|serve|publish`）把 `data/output_v2/` 已經寫好的輸出做成靜態網站 `data/site/`，可在本機預覽、可上傳到 Cloudflare Pages。排程原稿 `deploy/launchd/com.stockscreener.v2.web.plist`（13:30 依序跑觀察池、績效、建置、上傳）已在 2026-12-10 安裝（專案擁有者同意）；網址 stock-screener-arc.pages.dev。說明在第 5 節「網頁版」。
 - 績效追蹤（`screener.cli perf`）把每天選出的股票接上日線，算之後 1、3、5、10 個交易日的報酬與勝率，寫成 `data/output_v2/performance.json`、`performance.csv`，網頁版多一頁「績效」。13:30 的排程在觀察池之後、建置之前跑它。說明在第 5 節「績效追蹤」。
+- 持有燈號（賣出提示）跟著 `watch` 指令算：對右側選股與觀察池的股票給「續抱／留意／該出場」，寫成當天資料夾的 `signals.json`、`signals.csv`，網頁版多一頁「持有燈號」。說明在第 5 節「持有燈號」。
 
 ## 1. 這個專案在做什麼
 
@@ -128,6 +129,9 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/market/index_status.py` | 大盤與櫃買的均線狀態與警示 | `schema.py` |
 | `screener/market/environment.py` | 大盤環境六項指標的計算（只計算，不讀資料庫、時鐘、網路）；`analyze(ctx)` 是唯一讀 `MarketContext` 的入口 | `schema.py`、`indicators/volume.py` |
 | `screener/watch/pool.py` | 觀察池的計算（A、B1、回檔狀況、入池歷史；只計算，不讀資料庫、時鐘、網路）；`analyze(ctx, intraday=...)` 是唯一讀 `MarketContext` 的入口 | `indicators/adjust.py`、`indicators/volume.py`、`market/environment.py`（`MARKETS`、`in_universe`） |
+| `screener/signals/conditions.py` | 持有燈號的三個條件（破 20 日線、破前低、破大量區）與資料異常的跳動檢查；純函式，燈號與績效共用 | `indicators/swing.py` |
+| `screener/signals/track.py` | 整理追蹤名單（右側選股分段、池中成員、最近出池）並套用燈號規則；只計算，不讀檔、資料庫、時鐘。不匯入 `screener/web/` | `signals/conditions.py`、`indicators/adjust.py`、`perf/picks.py`（`Pick`） |
+| `screener/reports/signals.py` | `signals.json`、`signals.csv` 的組成與寫檔、終端機摘要 | `signals/track.py`、`run_record.py` |
 | `screener/reports/watch_pool.py` | 觀察池的終端機文字（`render_lines`）與 `watch_pool.json`、`watch_pool.csv` 的寫檔（`write_watch_pool`） | `watch/pool.py`、`run_record.py` |
 | `screener/reports/csv_report.py` | 最終結果、逐步結果、`summary.csv`、外資動向 CSV | `strategies/runner.py` |
 | `screener/reports/console.py` | 終端機摘要；`render_watch()` 是 `watch` 指令的輸出（同步狀況＋觀察池區塊） | `strategies/runner.py`、`reports/watch_pool.py` |
@@ -140,7 +144,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/web/render.py`、`templates/`、`static/` | Jinja2 樣板、數字格式與各頁的 `render_*`（輸入資料、輸出 HTML 字串）；一份 CSS 與一份原生 JavaScript | `web/charts.py`、`reports/market_env.py`、`reports/watch_pool.py`、`watch/pool.py`（只用常數） |
 | `screener/web/build.py` | 唯一寫 `data/site/` 的地方：先寫暫存資料夾、掃敏感字串，通過才整個換掉 | `web/load.py`、`web/public.py`、`web/render.py` |
 | `screener/web/publish.py`、`serve.py` | 上傳到 Cloudflare Pages（唯一連網，以子程序執行 wrangler）；本機預覽（標準庫 `http.server`，只綁 127.0.0.1） | 無 |
-| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS`；網頁版的 7 個參數在另一個字典 `WEB_PARAMS`（見第 5 節「網頁版」） | 無 |
+| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。持有燈號的參數在 `SIGNAL_PARAMS`（10 個 `signal_` 開頭的鍵）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS`；網頁版的 7 個參數在另一個字典 `WEB_PARAMS`（見第 5 節「網頁版」） | 無 |
 | `scripts/replay_run.py` | 以存檔的全市場報價、在資料庫複本上重跑左右兩側，並比較兩次的名單（見第 8 節「重跑比對」） | `cli.py` |
 
 ## 4. 四條設計規則與理由
@@ -427,7 +431,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--notify]
 ```
 
-取報價、同步、計算、印出、寫出上面兩個檔，不跑選股（`cli.py` 的 `watch_command()`）。中止條件與 `run` 相同（共用 `_prepare()`）。結束碼：
+取報價、同步、計算、印出、寫出上面兩個檔，不跑選股（`cli.py` 的 `watch_command()`）；寫完之後接著算持有燈號，燈號失敗不改變下表的結束碼（見下面「持有燈號」）。中止條件與 `run` 相同（共用 `_prepare()`）。結束碼：
 
 | 結束碼 | 意思 | 有沒有寫檔 |
 |---|---|---|
@@ -459,9 +463,75 @@ venv/bin/python -m screener.cli watch [--allow-stale-quotes] [--skip-sync] [--no
 17. 備援係數（報價昨收 ÷ 資料庫最後收盤）在參考日落後 session 超過一個交易日時（例如 `--skip-sync`、資料庫舊了幾天），會把一般漲跌當成還原係數，扭曲回檔狀況。2026-12-07 的限縮（只用在最後日K是參考日的股票）擋不住這種情況，因為參考日本身就落後。
 18. 回檔狀況只是描述，沒有回測過哪一種狀況之後比較好；2026-12-06 實測只看到兩個比較穩定的現象（高點沒有爆量的之後明顯較差、低點貼 60 日線的之後跌幅最小），見設計文件第 14 節。
 
+### 持有燈號
+
+回答「選過的那些股票現在怎麼樣了」：每檔給一個燈號和原因。燈號的用途是**控制虧損**，歷史檢驗中照燈號出場的平均報酬低於抱著不動（設計文件 `docs/superpowers/specs/2026-12-23-hold-signals-design.md` 第 2.2 節）。它不改左右側選股、大盤環境與觀察池的任何輸出，不發 Discord，不寫資料庫，也不另外抓報價。
+
+#### 什麼時候算
+
+跟著 `watch` 指令算（`screener/cli.py` 的 `_write_signals()`）：觀察池的兩個檔案寫好之後，用同一份資料與報價接著算，所以 13:30 的排程不需要新步驟。燈號的計算或寫檔拋出任何例外時，只記例外類別名稱、印一行「持有燈號計算失敗」，`watch` 的結束碼、觀察池的輸出與通知不變；當天資料夾的 `signals.json`、`signals.csv` 會被清掉（包括同一天稍早寫成功的）。觀察池本身失敗（結束碼 1）或中止（2、3、4）時不會走到燈號這一步。
+
+#### 追蹤哪些股票
+
+| 類別 | 範圍 | 續抱 | 留意 | 該出場 |
+|---|---|---|---|---|
+| 追強勢（`chase`） | 右側選股（和績效追蹤同一套讀檔與資格規則），選出日 D 是第 0 天，追蹤 60 個交易日 | 其餘 | 今天破 20 日線 | D 起任何一天三個條件至少兩個成立 |
+| 觀察池（`pool`） | 池中成員，以及含參考日在內最近 5 個交易日出池的股票 | 其餘 | 今天至少兩個條件成立 | 已出池 |
+
+- 左側選股不列入。同一檔兩類都符合時各列一次。候選名單不列入。
+- 追強勢類同一檔多次選出是一段一段處理（`screener/signals/track.py` 的 `chase_episodes()`），只列最新一段：一段還沒結束時又被選出，仍以最早那次為進場日，列上記 `repicked_dates`；「該出場」成立之後又被選出，另起一段；滿 60 個交易日沒有觸發而段內有再被選出時，從段內**最後一次**選出那天另起一段（到期後接續）。
+- 追強勢類的「該出場」在正式日線上成立後不會再熄。程式不存狀態，每次從 D 重算。只靠今天這一根報價才成立的「該出場」，列上 `provisional` 為 true，隔天用正式日線重算可能消失；只有正式日線確認的觸發才結束一段。
+- 出池照交易日曆（日K出現過的日期）認定，不直接拿觀察池的 `excluded` 當出池名單（裡面有從沒入池的股票）；`excluded` 只用來補參考日當天出池那幾檔的原因。在池超過 60 個交易日的股票看不到真正的入池日，進場日、進場價、報酬留空。
+
+#### 三個條件與資料異常
+
+價格用還原價；均線、均量、「近 N 日」都數這一檔自己有日K的列。比較是嚴格小於並容許 1e-9 的相對誤差，收盤等於參考值不算破。資料不足的條件是 `unknown`，當成沒破（`screener/signals/conditions.py`）。
+
+- **破 20 日線**：收盤低於含當天的 20 日簡單均線。
+- **破前低**：收盤低於最近一個已成立的波段低點（`swing_lows`，前後各 5 根；低點要等後 5 根走完才能用）。
+- **破大量區**：近 60 根內量最大的一根（同量取較晚的），量不低於它當天 60 日均量的 2 倍時，收盤低於那一根的最低價。
+
+進場日前 120 個交易日到今天，還原收盤有任何一天漲跌超過 `watch_max_daily_move`（11%）時，燈號是「資料異常」、不顯示三個條件，優先於「該出場」（多半是面額變更這類沒有事件資料的情況）。進場日留空的列從最後一列往回看 180 列；觀察池標了 `price_suspect` 的股票一律是資料異常。
+
+#### 今天那一根與 `quote_state`
+
+13:30 執行時資料庫只到前一個交易日，今天那一根用觀察池同一批報價補上（`today_rows()`、`today_factors()`）。上市、上櫃**都**已經有今天的正式日K時 `quote_state` 是 `official`；否則依報價狀態是 `intraday`（13:30 前執行）、`stale`（沿用前一份報價）或 `after_close`，已入庫的股票仍用正式日K。某一檔沒有今天的報價時用它最後一根日K判斷，`last_date` 是那一天。
+
+#### 輸出
+
+寫在 `data/output_v2/<執行日 YYYYMMDD>/`，每次覆寫，先寫暫存檔、兩個都寫好才改名（`screener/reports/signals.py`）。
+
+- **`signals.json`**：`schema_version`（1）、`session_date`、`generated_at`、`quote_state`、`params`（`SIGNAL_PARAMS` 全部鍵加 `max_daily_move`）、`counts`（`chase`、`pool` 各有 `hold`、`watch`、`exit`、`suspect` 四個數）、`rows`。不放路徑、錯誤訊息與警告；該列入但沒有日K也沒有報價的代號不輸出。
+- `rows` 每列的欄位：
+
+  | 欄位 | 內容 |
+  |---|---|
+  | `kind`、`stock_id`、`name`、`market` | `chase`／`pool`、代號、名稱、市場 |
+  | `entry_date`、`entry_price`、`days_held` | 追強勢類是選出日與名單價格；觀察池類是入池日與那天的收盤；進場後第幾個交易日 |
+  | `last_date`、`last_price`、`return_pct` | 判斷用的最後一根的日期與價格、進場以來 %（還原後，兩位小數） |
+  | `level` | `hold`／`watch`／`exit`／`suspect` |
+  | `exit_since`、`provisional`、`repicked_dates` | 追強勢類第一次成立的日期（觀察池類是出池日）、是否只靠今天的報價成立、同一段內又被選出的日期 |
+  | `reasons` | 固定句型的文字清單 |
+  | `conditions` | `ma`（`state`、`value`）、`swing`（`state`、`date`、`value`）、`burst`（`state`、`date`、`value`）；`state` 是 `broken`／`ok`／`unknown`；資料異常的列是 `null` |
+
+- 排序：該出場、留意、續抱、資料異常；同級內進場日新到舊、代號。
+- **`signals.csv`**（UTF-8 with BOM）：同樣的列；`conditions` 攤平成 `ma_state`、`ma_value`、`swing_state`、`swing_date`、`swing_value`、`burst_state`、`burst_date`、`burst_value`，`repicked_dates` 與 `reasons` 以「；」串起來。
+- 終端機印兩行檔數摘要（右側選股、觀察池）。
+
+#### 對數
+
+`scripts/verify_hold_signals.py --store <資料庫複本> --results <my_results.csv>` 比對三個條件的程式和先前獨立複算的「第一次至少兩項成立」日期；只讀，拒絕開正式資料庫。結果在 `docs/superpowers/reports/2026-12-23-hold-signals-verification.md`。複算資料不在版本庫裡，所以這項比對不在測試套件裡。
+
+#### 已知限制
+
+- 門檻沒有另一段資料驗證；上線後靠績效頁的對照累積實績。
+- 資料庫沒有面額變更事件，只能整檔不判斷（資料異常）。
+- 觀察池的大戶資料還在累積，池子成員目前主要靠外資與融資。
+- 13:30 之後才有燈號，當天收盤前來不及處理，實際是隔天開盤。
+
 ### 績效追蹤
 
-回答「選出來的股票之後有沒有漲」（設計文件 `docs/superpowers/specs/2026-12-21-performance-tracking-design.md`）。它是獨立的計算，不改左右側選股、大盤環境與觀察池的任何輸出，不連網、不同步、不發 Discord，也不寫資料庫。
+回答「選出來的股票之後有沒有漲」（設計文件 `docs/superpowers/specs/2026-12-21-performance-tracking-design.md`）。它是獨立的計算，不改左右側選股、大盤環境與觀察池的任何輸出，不連網、不同步、不發 Discord，也不寫資料庫。右側選股另外算一組「照燈號出場」的結果，和抱著不動並列（見下面）。
 
 #### 指令
 
@@ -497,9 +567,30 @@ venv/bin/python -m screener.cli perf
 
 依側（左、右）× 進場價 × 期間各一列，只計狀態是 `ok` 的格子：筆數、勝場數、勝率、平均、中位數、最高、最低、扣成本後平均。**報酬大於 `perf_cost_pct`（0.585%）才算勝**，也就是扣掉買賣手續費各 0.1425% 與賣出證交稅 0.3% 之後還是正的；平均、中位數、最高、最低都是未扣成本的數字。筆數少於 `perf_min_sample` 時標 `small_sample`，網頁與終端機都會提醒樣本太少。
 
+#### 照燈號出場
+
+只算右側選股，分段與三個條件用 `screener/signals/` 的同一組函式（持有燈號設計文件第 10 節），只用正式日K、不用報價。觸發的下一個交易日開盤賣出；滿 60 個交易日沒有觸發，以第 60 天收盤結算。為了算均線與資料異常，日K與事件從最早一筆選股之前 200 個交易日讀起。這一段算不出來時整個 `perf` 回 1、舊檔保持原樣。
+
+| `signal.status` | 意思 |
+|---|---|
+| `exited` | 已出場，報酬算到出場日開盤 |
+| `expired` | 滿 60 個交易日沒有觸發，報酬算到第 60 天收盤 |
+| `pending` | 還沒有結果：還沒觸發也還沒期滿，或出場日的日K還沒進資料庫 |
+| `repeat` | 不是段首（前一段還沒結束時又被選出），不另外計算 |
+| `suspect` | 資料異常，不計算 |
+| `missing` | 無資料；左側一律是這個 |
+
+`exited` 與 `expired` 另算「抱著不動」：同一個進場價抱到第 60 個交易日收盤，還沒到就用最新的收盤。彙總只統計這兩種狀態。剛開始累積時，已有結果的多半是較早觸發出場的，會偏向虧損。
+
 #### 輸出
 
-`performance.json`（`schema_version` 1）有 `generated_at`、`data_through`（日曆最後一天）、`params`、`summary`、`picks`（日期新的在前）、`warnings`。`performance.csv` 一筆選股一列，報酬欄位只有狀態是 `ok` 才有數字，編碼 UTF-8 with BOM。兩個檔案先寫暫存檔、都寫好才改名，失敗時舊檔保持原樣。網頁版讀 `performance.json` 做成 `perf.html`，不公開 `warnings`。
+`performance.json`（`schema_version` 2）有 `generated_at`、`data_through`（日曆最後一天）、`params`、`summary`、`signal_summary`、`picks`（日期新的在前）、`warnings`。版本 2 比版本 1 多三處：
+
+- `params.signal_track_days`、`params.signal_exit_breaks`。
+- `signal_summary`：`entries`（兩種進場價各一列：`entry`、`count`、`wins`、`win_rate`、`avg`、`avg_net`、`median`、`best`、`worst`、`small_sample`、`hold_avg`）與 `pending`、`repeat`、`suspect` 三個筆數。
+- 每筆 `picks` 多一個 `signal` 物件：`status`、`trigger_date`、`exit_date`、`returns`（`pick`、`next_open`）、`hold`（同樣兩個鍵）。
+
+`performance.csv` 一筆選股一列，報酬欄位只有狀態是 `ok` 才有數字，另有 `signal_status`、`signal_trigger_date`、`signal_exit_date`、`signal_pick`、`signal_next_open`、`hold_pick`、`hold_next_open`；編碼 UTF-8 with BOM。兩個檔案先寫暫存檔、都寫好才改名，失敗時舊檔保持原樣。網頁版讀 `performance.json` 做成 `perf.html`，不公開 `warnings`。
 
 #### 排程
 
@@ -539,15 +630,15 @@ venv/bin/python -m screener.cli web publish               # 上傳 data/site/ �
 
 #### 讀哪些檔
 
-每天的資料夾裡：每個模式最晚的一份執行紀錄 `run_<模式>_HHMMSS.json`（只接受 `schema_version` 2）與它的 `files.final_csv` 指到的名單 CSV（只接受同一個資料夾裡的檔名）、`market_env.json`、`foreign_sentiment.csv`、`watch_pool.json`（只接受 `schema_version` 3）。另外讀 `data/output_v2/performance.json`（只接受 `schema_version` 1；不存在或壞掉時績效頁顯示「還沒有績效資料」，建置照樣成功）。趨勢圖用最新一個有 `market_env.csv` 的資料夾裡的那一份，舊日期的頁面只畫到那一天為止。只產生最近 `web_history_days`（60）個日期資料夾的頁面。缺檔的那一塊顯示「這一天沒有……」，壞掉或版本不支援的顯示原因，其他照常；`web build` 會印出警告（只有日期與檔名，沒有路徑）。
+每天的資料夾裡：每個模式最晚的一份執行紀錄 `run_<模式>_HHMMSS.json`（只接受 `schema_version` 2）與它的 `files.final_csv` 指到的名單 CSV（只接受同一個資料夾裡的檔名）、`market_env.json`、`foreign_sentiment.csv`、`watch_pool.json`（只接受 `schema_version` 3）、`signals.json`（只接受 `schema_version` 1）。另外讀 `data/output_v2/performance.json`（只接受 `schema_version` 2；不存在或壞掉時績效頁顯示「還沒有績效資料」，建置照樣成功）。趨勢圖用最新一個有 `market_env.csv` 的資料夾裡的那一份，舊日期的頁面只畫到那一天為止。只產生最近 `web_history_days`（60）個日期資料夾的頁面。缺檔的那一塊顯示「這一天沒有……」，壞掉或版本不支援的顯示原因，其他照常；`web build` 會印出警告（只有日期與檔名，沒有路徑）。
 
 #### 頁面
 
-`index.html`（最新一天的總覽）、`days.html`（日期列表），以及每一天 `d/<YYYYMMDD>/` 底下的 `index.html`（總覽）、`left.html`、`right.html`、`watch.html`、`market.html`，另有站台根目錄的 `perf.html`（績效頁，不分日期；每一頁的導覽都有連結），加上 `static/site.css`、`static/site.js`、`robots.txt`、`_headers`。連結都是相對路徑，直接用檔案開啟也能看。分頁與觀察池的篩選、排序靠 JavaScript；沒有 JavaScript 時內容照樣全部顯示。大盤頁只呈現數字，不加燈號或結論文字；觀察池的地方都標「門檻尚未定案」。
+`index.html`（最新一天的總覽）、`days.html`（日期列表），以及每一天 `d/<YYYYMMDD>/` 底下的 `index.html`（總覽）、`left.html`、`right.html`、`watch.html`、`market.html`，另有站台根目錄的 `perf.html`（績效頁，不分日期；含「照燈號出場」的對照）與 `signals.html`（持有燈號頁，只用最新一個日期資料夾的 `signals.json`，不往回找），兩頁每一頁的導覽都有連結，加上 `static/site.css`、`static/site.js`、`robots.txt`、`_headers`。連結都是相對路徑，直接用檔案開啟也能看。分頁與觀察池的篩選、排序靠 JavaScript；沒有 JavaScript 時內容照樣全部顯示。大盤頁只呈現數字，不加燈號或結論文字；觀察池的地方都標「門檻尚未定案」。持有燈號頁固定寫明「燈號用來控制虧損」與歷史檢驗的結果；觀察池頁的卡片用那一天的燈號多一行（只取 `pool` 類，沒有資料就不顯示）。`signals.json` 不存在、版本不符或內容不合格時顯示「今天沒有燈號資料」，建置照常；`rows` 是空的顯示「目前沒有追蹤中的股票」。網站層不匯入 `screener.signals` 與 `screener.reports.signals`。
 
 #### 公開時的保護
 
-- 只有 `public.py` 允許清單上的欄位會進到網頁，新欄位預設不公開。執行紀錄的 `sync`（含錯誤原文）、`quotes`（含 `missing_ids`）、`notify`、外資氛圍的燈號、`index_status`，觀察池的 `params` 與 B1 各項的原因文字，大盤環境的錯誤文字，都不會出現。
+- 只有 `public.py` 允許清單上的欄位會進到網頁，新欄位預設不公開。執行紀錄的 `sync`（含錯誤原文）、`quotes`（含 `missing_ids`）、`notify`、外資氛圍的燈號、`index_status`，觀察池的 `params` 與 B1 各項的原因文字，大盤環境的錯誤文字，都不會出現。持有燈號的 `params`、`generated_at` 不公開，`reasons` 只接受固定句型的字元範圍與長度。
 - 所有文字經 Jinja2 自動跳脫；網頁不引用任何外部資源，唯一的外部網址是個股連結（`web_stock_url`）。
 - 建置完成後掃描每個檔案，出現 `/Users/`、`webhook`、`token`、`.env`、`Traceback`（不分大小寫）就失敗，不換掉 `data/site/`。
 - 每一頁有 `noindex` 的 meta，根目錄有 `robots.txt`（`Disallow: /`）與 `_headers`（`X-Robots-Tag: noindex`）。
@@ -720,7 +811,7 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 venv/bin/python -m pytest tests/ -q
 ```
 
-測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`、`web/`、`perf/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`，網頁的在 `tests/screener/web/helpers.py`）；`tests/deploy/` 用假的 python 檢查排程原稿 `deploy/launchd/web.sh` 與 plist；`tests/scripts/` 是 `scripts/compare_sources.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
+測試不連網，也不寫入正式資料庫 `data/store/market.db`；平常的測試也不讀它。唯一會讀它的是全市場等價測試 `test_full_market.py`，而且只在設定環境變數 `SCREENER_FULL_MARKET` 時執行，做法是先把正式資料庫複製到 pytest 的暫存目錄，再讀複本。`tests/` 根目錄下的三個 `test_*_screener.py` 是舊程式的測試；新程式的測試都在 `tests/screener/`，目錄結構對應 `screener/`（`data/`、`indicators/`、`screeners/`、`strategies/`、`market/`、`reports/`、`watch/`、`web/`、`perf/`、`signals/`；觀察池測試共用的小樣本產生函式在 `tests/screener/watch/helpers.py`，網頁的在 `tests/screener/web/helpers.py`）；`tests/deploy/` 用假的 python 檢查排程原稿 `deploy/launchd/web.sh` 與 plist；`tests/scripts/` 是 `scripts/compare_sources.py` 與 `scripts/verify_hold_signals.py` 的離線測試。providers 的測試用 `tests/fixtures/` 中各報表的真實回應樣本（可用 `scripts/capture_fixtures.py` 重新擷取）。
 
 ### 等價測試是什麼
 
@@ -781,4 +872,4 @@ venv/bin/python scripts/replay_run.py compare <資料夾 A>/<YYYYMMDD> <資料�
   - 過去某一天一直抓取失敗時，每次執行都會重抓，所以結束碼 5 與警示會天天出現，直到那天的資料補齊為止。
   - 加 `--skip-sync` 時，資料庫已經好幾天沒有同步也不會被發現（執行紀錄只記錄「略過同步」）。
 - 估值（`valuation()`）與月營收（`revenue()`）沒有過期檢查，理由見第 5 節「過期的資料」。
-- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後；績效追蹤的列在第 5 節「績效追蹤」的最後；網頁版的列在第 5 節「網頁版」的最後。
+- 大盤環境自己的已知限制列在第 5 節「大盤環境」的最後；觀察池的已知限制列在第 5 節「觀察池」的最後；持有燈號的列在第 5 節「持有燈號」的最後；績效追蹤的列在第 5 節「績效追蹤」的最後；網頁版的列在第 5 節「網頁版」的最後。

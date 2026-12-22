@@ -20,6 +20,7 @@
 | 抓不到資料、報價空白、即時報價、mis、證交所、櫃買、期交所、集保、FinMind、除權息、減資、昨收、假日 | `screener/data/providers/**`、`screener/data/sync.py` | `domains/data-sources.md` | 只改報表文字或網頁樣式 |
 | 資料流向、分層、資料表、執行紀錄欄位、結束碼、新增篩選器、新增資料來源、調整門檻、已知限制 | `screener/**`、`config/settings.py` | `docs/ARCHITECTURE.md` | 只問排程與授權 |
 | 觀察池、A、B1、回檔狀況、入池、連續確認、還原價、備援係數 | `screener/watch/**`、`screener/indicators/adjust.py` | `docs/superpowers/specs/2026-12-05-watch-pool-design.md` | 左右側選股的篩選步驟 |
+| 燈號、賣出、出場、三破、持有 | `screener/signals/**`、`screener/reports/signals.py` | `docs/superpowers/specs/2026-12-23-hold-signals-design.md` | 左右側選股的篩選步驟 |
 | 績效、勝率、報酬、perf | `screener/perf/**`、`screener/reports/performance.py` | `docs/superpowers/specs/2026-12-21-performance-tracking-design.md` | 左右側選股的篩選步驟 |
 | 網頁版、建置、公開欄位、敏感字串檢查 | `screener/web/**` | `docs/superpowers/specs/2026-12-07-web-design.md` | 選股邏輯 |
 | 排程怎麼裝、怎麼停、舊排程備份在哪 | `deploy/launchd/**` | `deploy/launchd/README.md` | 不動排程的工作 |

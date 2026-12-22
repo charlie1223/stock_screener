@@ -291,7 +291,7 @@ def _write_signals(ctx, result, session, *, as_of: datetime, output_root: Path) 
     """延後載入 signals 模組；算燈號並寫檔。呼叫端包 try/except。"""
 ```
 
-`watch_command` 的改法：觀察池成功訊息印出之後、`notify` 之前，`try: _write_signals(...)`；`except Exception as exc:` 記 `logger.warning("持有燈號計算失敗：%s", type(exc).__name__)` 並印 `⚠️  持有燈號計算失敗（{例外類別名稱}）`。**結束碼、觀察池的兩個檔案、Discord 行為都不變。**
+`watch_command` 的改法：觀察池成功訊息印出之後、`notify` 之前，`try: _write_signals(...)`；`except Exception as exc:` 清掉當天資料夾的 `signals.json`、`signals.csv`（設計 §9：失敗那天沒有燈號檔；清檔失敗也不影響結束碼），記 `logger.warning("持有燈號計算失敗：%s", type(exc).__name__)` 並印 `⚠️  持有燈號計算失敗（{例外類別名稱}）`。**結束碼、觀察池的兩個檔案、Discord 行為都不變。**
 
 `_write_signals` 的資料來源：
 - 選股：`load_picks(output_root, settings.PERF_PARAMS["perf_late_time"])`（警告不印）。
@@ -299,7 +299,7 @@ def _write_signals(ctx, result, session, *, as_of: datetime, output_root: Path) 
 - 資料庫已有 `session_date` 的正式日線時（`official`）：另用 `store.read("daily_bars", start=session_date, end=session_date, stock_ids=...)` 讀出今天那一根接在歷史後面，`adj_factor` 填 1.0（今天的價格就是今天的基準）；`factors` 照常由 `today_factors` 取得。
 - 交易日曆：`store.dates("daily_bars")` 中不晚於 `ctx.session_date` 的。
 - 今天那一根：`today_rows(ctx.quotes, elapsed)` 與 `today_factors(...)`，`elapsed`、`last_close`、`last_date` 的取法比照 `pool.analyze`／`compute`（:647-649、:716）。
-- `quote_state`：交易日曆含 `session_date` → `official`；否則 `session.stale_quotes` → `stale`；否則 `_is_intraday(session, as_of)` → `intraday`；其餘 `after_close`。
+- `quote_state`：每個市場都有 `session_date` 的日線 → `official`（只有部分市場入庫不算；已入庫的今日正式日線照樣接上，其餘股票用報價）；否則 `session.stale_quotes` → `stale`；否則 `_is_intraday(session, as_of)` → `intraday`；其餘 `after_close`。
 - 輸出資料夾與觀察池相同（`Path(output_root) / f"{as_of:%Y%m%d}"`）；`generated_at=as_of.isoformat(timespec="seconds")`；`params`＝`SIGNAL_PARAMS` 加上 `max_daily_move`。
 
 - [ ] **Step 1: 寫失敗的測試**

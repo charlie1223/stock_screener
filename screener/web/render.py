@@ -498,6 +498,9 @@ PERF_ENTRIES = (("pick", "選股價"), ("next_open", "隔日開盤"))
 PERF_MODES = (("right", "右側"), ("left", "左側"))      # 右側在前
 PERF_DEFAULT_HORIZONS = (1, 3, 5, 10)
 PERF_STATUS_TEXT = {"pending": "未到", "missing": DASH}
+SIGNAL_STATUS_TEXT = {"exited": "已出場", "expired": "期滿", "pending": "還沒有結果", "repeat": "前一段未結束",
+                      "suspect": "資料異常", "missing": DASH}
+SIGNAL_VALUE_KEYS = ("avg", "avg_net", "median", "best", "worst", "hold_avg")
 
 
 def _perf_horizons(perf: dict) -> list[int]:
@@ -525,13 +528,37 @@ def perf_summary_tables(perf: dict, horizons: list[int]) -> list[dict]:
     return tables
 
 
+def _value_cell(value) -> dict:
+    return {"text": signed(value), "cls": f"num {updown(value)}".strip()}
+
+
+def perf_signal_table(perf: dict) -> dict:
+    """照燈號出場（持有燈號設計文件第 10 節）：兩種進場價各一列與三個計數。還沒有結果時 rows 是空的，沒有彙總時 counts 是 None。"""
+    summary = perf["signal_summary"]
+    if summary is None:
+        return {"rows": [], "counts": None}
+    index = {row["entry"]: row for row in summary["entries"] if row["count"]}
+    rows = []
+    for entry, label in PERF_ENTRIES if index else ():
+        row = index.get(entry)
+        rate = DASH if row is None else f"{number(row['win_rate'], 1)}%（{number(row['wins'])}／{number(row['count'])}）"
+        rows.append({"label": label, "count": number(row["count"] if row else 0), "rate": rate,
+                     "cells": [_value_cell(row[key] if row else None) for key in SIGNAL_VALUE_KEYS]})
+    return {"rows": rows, "counts": {key: number(summary[key]) for key in ("pending", "repeat", "suspect")}}
+
+
+def _signal_cells(signal: dict, entry: str) -> dict:
+    return {"status": SIGNAL_STATUS_TEXT.get(signal["status"], DASH), "exit_date": signal["exit_date"] or DASH,
+            "value": _value_cell(signal["returns"][entry])}
+
+
 def _return_cell(returns: dict, entry: str, key: str) -> dict:
     item = returns.get(entry, {}).get(key)
     if item is None:
         return {"text": DASH, "cls": "num"}
     if item["status"] != "ok":
         return {"text": PERF_STATUS_TEXT[item["status"]], "cls": "num"}
-    return {"text": signed(item["value"]), "cls": f"num {updown(item['value'])}".strip()}
+    return _value_cell(item["value"])
 
 
 def perf_pick_table(perf: dict, entry: str, horizons: list[int]) -> list[dict]:
@@ -543,12 +570,13 @@ def perf_pick_table(perf: dict, entry: str, horizons: list[int]) -> list[dict]:
         rows.append({"day": pick["session_date"] or DASH, "late": bool(pick["late"]),
                      "mode": SIDE_LABELS.get(pick["mode"], DASH), "stock_id": pick["stock_id"],
                      "name": pick["stock_name"] or "", "entry_price": number(entry_price, 2),
-                     "cells": [_return_cell(pick["returns"], entry, key) for key in keys]})
+                     "cells": [_return_cell(pick["returns"], entry, key) for key in keys],
+                     "signal": _signal_cells(pick["signal"], entry)})
     return rows
 
 
 def render_performance(perf: dict, *, site: Site) -> str:
-    """績效頁：說明、右側與左側的彙總表、兩種進場價各一張逐筆清單；不是 ok 的檔案顯示「還沒有績效資料」。"""
+    """績效頁：說明、右側與左側的彙總表、照燈號出場的彙總、兩種進場價各一張逐筆清單；不是 ok 的檔案顯示「還沒有績效資料」。"""
     if perf["status"] != "ok":
         return _page("perf.html", title="績效", root="", site=site, current="perf", usable=False)
     horizons = _perf_horizons(perf)
@@ -559,4 +587,4 @@ def render_performance(perf: dict, *, site: Site) -> str:
         data_through=perf["data_through"] or DASH, cost=None if cost is None else f"{cost:g}",
         min_sample=min_sample if isinstance(min_sample, int) and min_sample > 0 else None, tables=perf_summary_tables(perf, horizons),
         lists=[{"label": entry_label, "rows": perf_pick_table(perf, entry, horizons)} for entry, entry_label in PERF_ENTRIES],
-        has_picks=bool(perf["picks"]))
+        signal=perf_signal_table(perf), has_picks=bool(perf["picks"]))

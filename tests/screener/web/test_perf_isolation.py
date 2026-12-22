@@ -21,9 +21,10 @@ def test_web_constants_match_their_sources():
     assert public.ENTRIES == perf_returns.ENTRIES
     assert public.LATEST == perf_returns.LATEST
     assert public.PERF_STATUSES == (perf_returns.OK, perf_returns.PENDING, perf_returns.MISSING)
+    assert public.SIGNAL_STATUSES == perf_returns.SIGNAL_STATUSES
 
 
-def test_no_web_module_imports_perf_modules():
+def test_no_web_module_imports_perf_or_signals_modules():
     for path in WEB.glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names = []
@@ -32,7 +33,7 @@ def test_no_web_module_imports_perf_modules():
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""] + [f"{node.module}.{alias.name}" for alias in node.names]
             for name in names:
-                assert not (name.startswith("screener.perf") or name.startswith("screener.reports.performance")), \
+                assert not name.startswith(("screener.perf", "screener.signals", "screener.reports.performance")), \
                     f"{path.name} imports {name}"
 
 
@@ -43,7 +44,8 @@ def test_build_works_and_renders_the_page_when_perf_modules_cannot_be_imported(t
     site = tmp_path / "site"
     script = (
         "import sys\n"
-        "for name in ('screener.perf', 'screener.perf.picks', 'screener.perf.returns', 'screener.reports.performance'):\n"
+        "for name in ('screener.perf', 'screener.perf.picks', 'screener.perf.returns', 'screener.reports.performance',\n"
+        "             'screener.signals', 'screener.signals.track', 'screener.signals.conditions'):\n"
         "    sys.modules[name] = None\n"
         "from pathlib import Path\n"
         "from screener.web import build\n"

@@ -50,10 +50,15 @@ PERF_SUMMARY_KEYS = ("mode", "entry", "horizon", "count", "wins", "win_rate", "a
 PERF_PICK_KEYS = ("session_date", "mode", "stock_id", "stock_name", "market", "price", "run_time", "late",
                   "next_open", "returns")
 # 績效檔裡的固定字：網站這一層不匯入 screener.perf（perf 壞了不能影響建置），這裡自己定義一份。
-# 值要與 screener/perf/returns.py 的 ENTRIES、LATEST、OK、PENDING、MISSING 一致，有測試核對。
+# 值要與 screener/perf/returns.py 的 ENTRIES、LATEST、OK、PENDING、MISSING、SIGNAL_STATUSES 一致，有測試核對。
 ENTRIES = ("pick", "next_open")
 LATEST = "latest"
 PERF_STATUSES = ("ok", "pending", "missing")
+SIGNAL_STATUSES = ("exited", "expired", "pending", "repeat", "suspect", "missing")
+SIGNAL_KEYS = ("status", "trigger_date", "exit_date")
+SIGNAL_COUNT_KEYS = ("pending", "repeat", "suspect")
+SIGNAL_ENTRY_KEYS = ("entry", "count", "wins", "win_rate", "avg", "avg_net", "median", "best", "worst", "hold_avg",
+                     "small_sample")
 
 
 def _scalar(value):
@@ -205,6 +210,9 @@ PERF_FIELD_TYPES = {
     "mode": lambda value: value if value in MODES else None, "entry": lambda value: value if value in ENTRIES else None,
     "horizon": _integer, "count": _integer, "wins": _integer, "small_sample": _flag,
     "session_date": _text, "stock_id": _text, "stock_name": _text, "market": _text, "run_time": _text, "late": _flag,
+    # 照燈號出場；沒有列在這裡的（報酬、hold_avg）當數字檢查
+    "status": lambda value: value if value in SIGNAL_STATUSES else None, "trigger_date": _text, "exit_date": _text,
+    "pending": _integer, "repeat": _integer, "suspect": _integer,
 }
 
 
@@ -229,8 +237,23 @@ def _perf_returns(value) -> dict:
     return result if any(result.values()) else {}
 
 
+def _perf_signal(value) -> dict:
+    """一筆選股照燈號出場的結果；不認得的狀態與型別不對的值是 None。"""
+    value = value if isinstance(value, dict) else {}
+    return {**_perf_fields(value, SIGNAL_KEYS), "returns": _perf_fields(value.get("returns"), ENTRIES),
+            "hold": _perf_fields(value.get("hold"), ENTRIES)}
+
+
+def _perf_signal_summary(value) -> dict | None:
+    """照燈號出場的彙總；形狀不對時整塊丟掉。"""
+    if not isinstance(value, dict) or not isinstance(value.get("entries"), list):
+        return None
+    return {"entries": [_perf_fields(item, SIGNAL_ENTRY_KEYS) for item in value["entries"] if isinstance(item, dict)],
+            **_perf_fields(value, SIGNAL_COUNT_KEYS)}
+
+
 def public_performance(block: Block) -> dict:
-    """績效頁：頂層時間、params 四個鍵、彙總與逐筆；不公開 warnings（可能含檔名與內部訊息）。"""
+    """績效頁：頂層時間、params 四個鍵、彙總、照燈號出場的彙總與逐筆；不公開 warnings（可能含檔名與內部訊息）。"""
     if block.status != OK:
         return _status(block)
     document = block.data
@@ -242,6 +265,7 @@ def public_performance(block: Block) -> dict:
         if isinstance(item, dict):
             row = _perf_fields(item, PERF_PICK_KEYS)
             row["returns"] = _perf_returns(item.get("returns"))
+            row["signal"] = _perf_signal(item.get("signal"))
             picks.append(row)
     return {
         "status": OK, "generated_at": _text(document.get("generated_at")),
@@ -250,6 +274,7 @@ def public_performance(block: Block) -> dict:
                    "cost_pct": _number(params.get("cost_pct")), "late_time": _text(params.get("late_time")),
                    "min_sample": _integer(params.get("min_sample"))},
         "summary": [_perf_fields(item, PERF_SUMMARY_KEYS) for item in summary if isinstance(item, dict)],
+        "signal_summary": _perf_signal_summary(document.get("signal_summary")),
         "picks": picks,
     }
 

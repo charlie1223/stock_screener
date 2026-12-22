@@ -22,15 +22,34 @@
 <p class="muted">{% if min_sample %}筆數少於 {{ min_sample }}，勝率僅供參考{% else %}筆數太少，勝率僅供參考{% endif %}</p>
 {% endif %}
 {% endfor %}
+<h2>照燈號出場（右側）</h2>
+{% if signal.rows %}
+<div class="scroll">
+<table>
+<thead><tr><th>進場價</th><th class="num">筆數</th><th class="num">勝率</th><th class="num">平均</th><th class="num">扣成本</th><th class="num">中位數</th><th class="num">最佳</th><th class="num">最差</th><th class="num">同一批抱著不動的平均</th></tr></thead>
+<tbody>
+{% for row in signal.rows %}
+<tr><td>{{ row.label }}</td><td class="num">{{ row.count }}</td><td class="num">{{ row.rate }}</td>{% for cell in row.cells %}<td class="{{ cell.cls }}">{{ cell.text }}</td>{% endfor %}</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% else %}
+<p class="empty">還沒有照燈號出場的結果</p>
+{% endif %}
+{% if signal.counts %}
+<p class="muted">還沒有結果 {{ signal.counts.pending }} 筆、前一段未結束又選出 {{ signal.counts.repeat }} 筆、資料異常 {{ signal.counts.suspect }} 筆</p>
+{% endif %}
+<p class="muted">剛開始累積時，已有結果的多半是較早觸發出場的，會偏向虧損；筆數少於 20 僅供參考。</p>
 {% for list in lists %}
 <h2>逐筆：{{ list.label }}</h2>
 {% if has_picks %}
 <div class="scroll">
 <table>
-<thead><tr><th>選股日</th><th>策略</th><th>代號</th><th>名稱</th><th class="num">{{ list.label }}</th>{% for h in horizons %}<th class="num">{{ h }} 日</th>{% endfor %}<th class="num">至今</th></tr></thead>
+<thead><tr><th>選股日</th><th>策略</th><th>代號</th><th>名稱</th><th class="num">{{ list.label }}</th>{% for h in horizons %}<th class="num">{{ h }} 日</th>{% endfor %}<th class="num">至今</th><th>狀態</th><th>出場日</th><th class="num">照燈號 %</th></tr></thead>
 <tbody>
 {% for row in list.rows %}
-<tr><td>{{ row.day }}{% if row.late %} <span class="tag">收盤後</span>{% endif %}</td><td>{{ row.mode }}</td><td>{% if row.stock_id %}{{ m.stock(row.stock_id, site) }}{% else %}—{% endif %}</td><td>{{ row.name or "—" }}</td><td class="num">{{ row.entry_price }}</td>{% for cell in row.cells %}<td class="{{ cell.cls }}">{{ cell.text }}</td>{% endfor %}</tr>
+<tr><td>{{ row.day }}{% if row.late %} <span class="tag">收盤後</span>{% endif %}</td><td>{{ row.mode }}</td><td>{% if row.stock_id %}{{ m.stock(row.stock_id, site) }}{% else %}—{% endif %}</td><td>{{ row.name or "—" }}</td><td class="num">{{ row.entry_price }}</td>{% for cell in row.cells %}<td class="{{ cell.cls }}">{{ cell.text }}</td>{% endfor %}<td>{{ row.signal.status }}</td><td>{{ row.signal.exit_date }}</td><td class="{{ row.signal.value.cls }}">{{ row.signal.value.text }}</td></tr>
 {% endfor %}
 </tbody>
 </table>

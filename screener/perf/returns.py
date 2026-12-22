@@ -1,4 +1,4 @@
-"""報酬計算與彙總（績效追蹤設計文件第 5、6、8.2 節）。
+"""報酬計算與彙總（績效追蹤設計文件第 5、6、8.2 節；照燈號出場的對照在持有燈號設計文件第 10 節）。
 
 純函式：不做 I/O、不讀時間、不讀設定。交易日曆由呼叫端傳入（資料庫 daily_bars 出現過的所有日期，由小到大）。
 報酬（%）＝（出場價 ÷（進場價 × 係數）－ 1）× 100；係數＝進場日之後（不含）到出場日（含）的除權息、減資事件係數乘積。
@@ -14,11 +14,15 @@ import pandas as pd
 
 from screener.indicators.adjust import event_factors
 from screener.perf.picks import Pick
+from screener.signals.track import Episode
 
 ENTRIES = ("pick", "next_open")
 OK, PENDING, MISSING = "ok", "pending", "missing"
 LATEST = "latest"
 MODES = ("left", "right")
+# 照燈號出場的狀態：已出場、期滿未觸發、還沒有結果、不在段首、資料異常、無資料（左側一律是無資料）
+EXITED, EXPIRED, REPEAT, SUSPECT = "exited", "expired", "repeat", "suspect"
+SIGNAL_STATUSES = (EXITED, EXPIRED, PENDING, REPEAT, SUSPECT, MISSING)
 
 
 def _cell(value: float | None, status: str) -> dict:
@@ -110,21 +114,106 @@ def _compute_one(pick: Pick, calendar: list[str], bars_by_day: dict, stock_event
     return next_open, returns
 
 
+def _signal(status: str, *, trigger_date: str | None = None, exit_date: str | None = None,
+            returns: dict | None = None, hold: dict | None = None) -> dict:
+    return {"status": status, "trigger_date": trigger_date, "exit_date": exit_date,
+            "returns": returns or dict.fromkeys(ENTRIES), "hold": hold or dict.fromkeys(ENTRIES)}
+
+
+def _signal_exit(episode: Episode, bars_by_day: dict[str, tuple[float | None, float | None]],
+                 stock_events: list[tuple[str, float]], calendar: list[str], track_days: int) -> dict:
+    """一段的段首那筆選股。bars_by_day 是這一檔的日期 → （開盤價, 收盤價），原始價。"""
+    pick = episode.pick
+    position = bisect_left(calendar, pick.session_date)
+    on_calendar = position < len(calendar) and calendar[position] == pick.session_date
+    if not bars_by_day or (not on_calendar and position < len(calendar)):
+        return _signal(MISSING)
+    if episode.suspect:
+        return _signal(SUSPECT)
+
+    def day_at(index: int) -> str | None:
+        return calendar[index] if index < len(calendar) else None
+
+    if episode.end == "exit":       # 觸發那天收盤才知道，下一個交易日開盤賣出
+        status, exit_day, price_index = EXITED, day_at(bisect_left(calendar, episode.trigger_date) + 1), 0
+    elif episode.end == "expired":
+        status, exit_day, price_index = EXPIRED, day_at(position + track_days), 1
+    else:
+        return _signal(PENDING)
+    if exit_day not in bars_by_day:
+        return _signal(PENDING, trigger_date=episode.trigger_date)
+
+    # 抱著不動：抱到第 track_days 個交易日收盤，還沒到就用最新的收盤；那天這一檔沒有日線時用它在那之前最後一個收盤
+    limit = day_at(position + track_days) or calendar[-1]
+    hold_day = max((day for day, (_, close) in bars_by_day.items() if day <= limit and close is not None), default=None)
+    next_day = calendar[position + 1]
+    returns, hold = dict.fromkeys(ENTRIES), dict.fromkeys(ENTRIES)
+    for entry, price, day in (("pick", pick.price, pick.session_date),
+                              ("next_open", bars_by_day.get(next_day, (None, None))[0], next_day)):
+        if price is None:
+            continue
+        returns[entry] = _return(price, day, bars_by_day[exit_day][price_index], exit_day, stock_events)["value"]
+        if hold_day is not None and hold_day >= day:
+            hold[entry] = _return(price, day, bars_by_day[hold_day][1], hold_day, stock_events)["value"]
+    return _signal(status, trigger_date=episode.trigger_date, exit_date=exit_day, returns=returns, hold=hold)
+
+
+def signal_exits(picks: list[Pick], episodes: list[Episode], bars: pd.DataFrame, events: pd.DataFrame,
+                 calendar: list[str], track_days: int) -> list[dict]:
+    """照燈號出場（持有燈號設計文件第 10 節）：和 picks 同長同序。每個元素：
+    {"status", "trigger_date", "exit_date", "returns": {"pick": float|None, "next_open": float|None},
+     "hold": {"pick": float|None, "next_open": float|None}}。
+    只有段首那筆選股會算；同一段內其他又被選出的是 repeat，左側是 missing。bars 是原始價，欄位同 compute。"""
+    stock_ids = {episode.pick.stock_id for episode in episodes}
+    bar_index = _bar_index(bars, stock_ids)
+    event_index = _event_index(events, stock_ids)
+    heads = {(episode.pick.stock_id, episode.pick.session_date): episode for episode in episodes}
+    results = []
+    for pick in picks:
+        if pick.mode != "right":
+            results.append(_signal(MISSING))
+            continue
+        # 先看是不是段首：期滿後接續的那筆同時是新一段的段首與舊一段的「又被選出」。
+        # 取出後就移除：同一天的名單重複列出同一檔時只算一次
+        episode = heads.pop((pick.stock_id, pick.session_date), None)
+        results.append(_signal(REPEAT) if episode is None else
+                       _signal_exit(episode, bar_index.get(pick.stock_id, {}), event_index.get(pick.stock_id, []),
+                                    calendar, track_days))
+    return results
+
+
 def compute(picks: list[Pick], bars: pd.DataFrame, events: pd.DataFrame, calendar: list[str],
-            horizons: tuple[int, ...]) -> list[dict]:
+            horizons: tuple[int, ...], signals: list[dict] | None = None) -> list[dict]:
     """每筆選股一個 dict：Pick 的所有欄位，加上
     next_open: float | None（D+1 的開盤價，沒有就是 None）、
-    returns: {entry: {str(N): {"value": float | None, "status": str}, ..., "latest": {...}}}。
+    returns: {entry: {str(N): {"value": float | None, "status": str}, ..., "latest": {...}}}、
+    signal: signals 裡對應的那一個（signal_exits 的輸出，和 picks 同長同序）；沒有傳 signals 時一律是 missing。
     bars 需要欄位 date、stock_id、open、close；events 需要 date、stock_id、prev_close、ref_price。"""
     stock_ids = {pick.stock_id for pick in picks}
     bar_index = _bar_index(bars, stock_ids)
     event_index = _event_index(events, stock_ids)
+    if signals is None:
+        signals = [_signal(MISSING) for _ in picks]
     rows = []
-    for pick in picks:
+    for pick, signal in zip(picks, signals, strict=True):
         next_open, returns = _compute_one(pick, calendar, bar_index.get(pick.stock_id, {}),
                                           event_index.get(pick.stock_id, []), horizons)
-        rows.append({**asdict(pick), "next_open": next_open, "returns": returns})
+        rows.append({**asdict(pick), "next_open": next_open, "returns": returns, "signal": signal})
     return rows
+
+
+def _statistics(values: list[float], cost_pct: float, min_sample: int) -> dict:
+    count = len(values)
+    item = {"count": count, "wins": sum(1 for value in values if value > cost_pct)}
+    if count:
+        mean = statistics.fmean(values)
+        item.update(win_rate=round(item["wins"] / count * 100, 1), avg=round(mean, 2),
+                    avg_net=round(mean - cost_pct, 2), median=round(statistics.median(values), 2),
+                    best=round(max(values), 2), worst=round(min(values), 2))
+    else:
+        item.update(win_rate=None, avg=None, avg_net=None, median=None, best=None, worst=None)
+    item["small_sample"] = count < min_sample
+    return item
 
 
 def summarize(rows: list[dict], horizons: tuple[int, ...], cost_pct: float, min_sample: int) -> list[dict]:
@@ -137,16 +226,22 @@ def summarize(rows: list[dict], horizons: tuple[int, ...], cost_pct: float, min_
             for horizon in horizons:
                 values = [cell["value"] for row in rows if row["mode"] == mode
                           for cell in [row["returns"][entry][str(horizon)]] if cell["status"] == OK]
-                count = len(values)
-                item = {"mode": mode, "entry": entry, "horizon": horizon, "count": count,
-                        "wins": sum(1 for value in values if value > cost_pct)}
-                if count:
-                    mean = statistics.fmean(values)
-                    item.update(win_rate=round(item["wins"] / count * 100, 1), avg=round(mean, 2),
-                                avg_net=round(mean - cost_pct, 2), median=round(statistics.median(values), 2),
-                                best=round(max(values), 2), worst=round(min(values), 2))
-                else:
-                    item.update(win_rate=None, avg=None, avg_net=None, median=None, best=None, worst=None)
-                item["small_sample"] = count < min_sample
-                summary.append(item)
+                summary.append({"mode": mode, "entry": entry, "horizon": horizon,
+                                **_statistics(values, cost_pct, min_sample)})
     return summary
+
+
+def summarize_signal(rows: list[dict], cost_pct: float, min_sample: int) -> dict:
+    """照燈號出場的彙總：{"entries": 兩種進場價各一列, "pending": int, "repeat": int, "suspect": int}。
+    只看右側、只統計已出場與期滿的；hold_avg 是同一批抱著不動的平均。rows 是 compute 的輸出。"""
+    signals = [row["signal"] for row in rows if row["mode"] == "right"]
+    finished = [signal for signal in signals if signal["status"] in (EXITED, EXPIRED)]
+    entries = []
+    for entry in ENTRIES:
+        batch = [signal for signal in finished if signal["returns"][entry] is not None]
+        holds = [signal["hold"][entry] for signal in batch if signal["hold"][entry] is not None]
+        entries.append({"entry": entry,
+                        **_statistics([signal["returns"][entry] for signal in batch], cost_pct, min_sample),
+                        "hold_avg": round(statistics.fmean(holds), 2) if holds else None})
+    counts = {status: sum(1 for signal in signals if signal["status"] == status) for status in (PENDING, REPEAT, SUSPECT)}
+    return {"entries": entries, **counts}

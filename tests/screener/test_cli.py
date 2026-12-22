@@ -1166,10 +1166,87 @@ def test_perf_command_writes_both_files_and_prints_the_table(tmp_path, capsys):
     assert first["price"] == 88.0 and first["next_open"] == 102.0
     assert first["returns"]["next_open"]["1"] == {"value": 0.0, "status": "ok"}
     assert first["returns"]["pick"]["1"] == {"value": 15.91, "status": "ok"}
+    assert document["schema_version"] == 2 and [row["signal"]["status"] for row in document["picks"]] == ["pending", "missing"]
+    assert document["signal_summary"]["pending"] == 1
     assert (out / "performance.csv").is_file()
     printed = capsys.readouterr().out
     assert "績效追蹤" in printed and "績效已儲存至" in printed
     assert sorted(path.name for path in db.parent.iterdir()) == ["m.db", "out"]
+
+
+def _long_perf_db(path, tail, *, events=()):
+    """2222：每天漲 0.5 的 230 根日線接上 tail；倒數第 15 根（tail 之前）爆量，最低價 132.5。回傳交易日。"""
+    from tests.screener.signals.helpers import rising
+    bars = rising(tail, n=230, stock_id="2222").assign(value=1.0)
+    store = Store(path)
+    store.upsert("daily_bars", bars)
+    if events:
+        store.upsert("price_events", pd.DataFrame(events, columns=["date", "stock_id", "market", "kind", "prev_close",
+                                                                   "ref_price"]))
+    store.close()
+    return bars["date"].tolist()
+
+
+def _perf_document(db, out):
+    assert _perf(db, out) == 0
+    return json.loads((out / "performance.json").read_text(encoding="utf-8"))
+
+
+def test_perf_command_signal_exit_uses_history_before_the_pick(tmp_path):
+    from tests.screener.signals.helpers import BELOW_TWO
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140, BELOW_TWO, 126, 133])
+    _write_right_pick(out, dates[229], "2222", 140)
+    document = _perf_document(db, out)
+    (row,) = document["picks"]
+    # 選出後第 2 天同時破 20 日線與大量區（都要用選股日之前的日線才算得出來），第 3 天開盤 126 出場
+    assert row["signal"] == {"status": "exited", "trigger_date": dates[231], "exit_date": dates[232],
+                             "returns": {"pick": -10.0, "next_open": -10.0}, "hold": {"pick": -5.0, "next_open": -5.0}}
+    assert document["signal_summary"]["entries"][0]["count"] == 1
+    assert row["returns"]["pick"]["1"] == {"value": 0.0, "status": "ok"}
+
+
+def test_perf_command_reads_200_trading_days_before_the_first_pick(tmp_path, monkeypatch):
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140, 141])
+    _write_right_pick(out, dates[229], "2222", 140)
+    _write_right_pick(out, dates[230], "2222", 141)
+    starts, read = {}, Store.read
+
+    def spy(self, table, **kwargs):
+        starts[table] = kwargs.get("start")
+        return read(self, table, **kwargs)
+
+    monkeypatch.setattr(Store, "read", spy)
+    assert _perf(db, out) == 0
+    assert starts == {"daily_bars": dates[29], "price_events": dates[29]}
+
+
+def test_perf_command_signal_uses_adjusted_bars(tmp_path):
+    """選出後第 2 天除息約 7%：還原後沒有跌破任何一項，不出場；不還原的話會被當成破兩項。"""
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    prices = [140, 130.2, 130.7]
+    dates = [day.strftime("%Y-%m-%d") for day in pd.bdate_range("2026-01-05", periods=233)]
+    assert _long_perf_db(db, prices, events=[[dates[231], "2222", "TWSE", "exright", 140.0, 130.2]]) == dates
+    _write_right_pick(out, dates[229], "2222", 140)
+    (row,) = _perf_document(db, out)["picks"]
+    assert row["signal"]["status"] == "pending" and row["signal"]["trigger_date"] is None
+
+
+def test_perf_command_keeps_old_files_when_signal_exit_fails(tmp_path, monkeypatch, capsys):
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140])
+    _write_right_pick(out, dates[229], "2222", 140)
+    assert _perf(db, out) == 0
+    before = {name: (out / name).read_bytes() for name in ("performance.json", "performance.csv")}
+
+    def boom(*args, **kwargs):
+        raise KeyError("breaks")
+
+    monkeypatch.setattr("screener.signals.track.chase_episodes", boom)
+    assert _perf(db, out) == 1
+    assert {name: (out / name).read_bytes() for name in before} == before
+    assert "績效計算或寫檔失敗：KeyError" in capsys.readouterr().out
 
 
 def test_perf_command_without_picks_still_writes_empty_files(tmp_path):

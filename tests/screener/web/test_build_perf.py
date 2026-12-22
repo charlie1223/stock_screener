@@ -20,7 +20,7 @@ def test_perf_page_is_in_site_root_and_not_in_daily_pages(tmp_path):
 
 
 def test_missing_or_broken_performance_file_still_builds(tmp_path):
-    for content in (None, "{不是 json", "[1]", '{"schema_version": 2}'):
+    for content in (None, "{不是 json", "[1]", '{"schema_version": 3}'):
         output = tmp_path / "output"
         write_day(output, "20261204")
         if content is not None:
@@ -32,6 +32,15 @@ def test_missing_or_broken_performance_file_still_builds(tmp_path):
         assert "還沒有績效資料" in html and "<table" not in html
         assert "Traceback" not in html and str(tmp_path) not in html
         (output / "performance.json").unlink(missing_ok=True)
+
+
+def test_version_1_is_not_supported(tmp_path):
+    output = _two_days(tmp_path)
+    write_json(output / "performance.json", perf_document(schema_version=1))
+    site = tmp_path / "site"
+    assert _build(output, site) == 0
+    html = (site / "perf.html").read_text(encoding="utf-8")
+    assert "還沒有績效資料" in html and "<table" not in html
 
 
 def test_performance_json_is_not_a_day_folder(tmp_path):

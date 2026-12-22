@@ -1,7 +1,8 @@
 """績效頁：說明、彙總表、逐筆清單、各種狀態與缺資料、跳脫。"""
 from screener.web import public, render
 from screener.web.load import Block
-from tests.screener.web.perf_helpers import cell, perf_document, pick_row, returns, summary_row
+from tests.screener.web.perf_helpers import (cell, exited, perf_document, pick_row, returns, signal,
+                                               signal_entry, signal_summary, summary_row)
 
 SITE = render.Site(generated_at="2026-12-22 00:30", stock_url="https://tw.stock.yahoo.com/quote/{stock_id}", top_n=5)
 
@@ -35,7 +36,7 @@ def test_summary_tables_right_first_then_left():
 
 
 def test_summary_zero_count_shows_dash():
-    html = _html(perf_document(summary=[summary_row("right", "pick", 1)]))
+    html = _html(perf_document(summary=[summary_row("right", "pick", 1)], signal_summary=signal_summary(0)))
     assert "平均" not in html and "（0／0）" not in html
     assert '<td class="num">—</td>' in html
 
@@ -43,9 +44,9 @@ def test_summary_zero_count_shows_dash():
 def test_small_sample_note_only_when_there_is_data():
     assert "筆數少於 20，勝率僅供參考" in _html()
     empty = [summary_row(m, e, h) for m in ("left", "right") for e in ("pick", "next_open") for h in (1, 3, 5, 10)]
-    assert "僅供參考" not in _html(perf_document(summary=empty))
+    assert "勝率僅供參考" not in _html(perf_document(summary=empty))
     big = [summary_row("right", "pick", 1, count=30, small_sample=False)]
-    assert "僅供參考" not in _html(perf_document(summary=big))
+    assert "勝率僅供參考" not in _html(perf_document(summary=big))
 
 
 def test_pick_lists_columns_and_cells():
@@ -77,7 +78,7 @@ def test_missing_entry_prices_are_dash():
 
 
 def test_no_data_page_for_every_unusable_block():
-    for block in (Block("missing"), Block("broken"), Block("unsupported", version=2)):
+    for block in (Block("missing"), Block("broken"), Block("unsupported", version=3)):
         html = _html(block=block)
         assert "還沒有績效資料" in html and "<table" not in html
         assert '<a href="perf.html" aria-current="page">績效</a>' in html
@@ -116,7 +117,7 @@ def test_missing_min_sample_does_not_print_none():
     for bad in (None, 0, -3, "20", True):
         document["params"]["min_sample"] = bad
         html = _html(document)
-        assert "筆數太少，勝率僅供參考" in html and "None" not in html and "筆數少於" not in html
+        assert "筆數太少，勝率僅供參考" in html and "None" not in html and "筆數少於 20，勝率" not in html
 
 
 def test_missing_cost_does_not_print_none():
@@ -124,3 +125,58 @@ def test_missing_cost_does_not_print_none():
     document["params"]["cost_pct"] = None
     html = _html(document)
     assert "勝率以高於來回交易成本為勝" in html and "None" not in html and "—%" not in html
+
+
+# ---- 照燈號出場（持有燈號設計文件第 10 節） ----
+NOTE = "剛開始累積時，已有結果的多半是較早觸發出場的，會偏向虧損；筆數少於 20 僅供參考。"
+NO_RESULT = "還沒有照燈號出場的結果"
+
+
+def _section(html):
+    return html[html.index("<h2>照燈號出場（右側）</h2>"):html.index("<h2>逐筆：選股價</h2>")]
+
+
+def test_signal_section():
+    html = _html()
+    section = _section(html)
+    assert html.index("<h2>左側</h2>") < html.index("<h2>照燈號出場（右側）</h2>")
+    assert NOTE in section and "抱著不動" in section and NO_RESULT not in section
+    assert section.count("<tr><td>") == 2 and "<td>選股價</td>" in section and "<td>隔日開盤</td>" in section
+    for text in ("25.0%（1／4）", "-2.25%", "-2.84%", "-3.50%", "+8.25%", "-9.75%", "+5.15%"):
+        assert text in section, text
+    assert "還沒有結果 11 筆" in section and "前一段未結束又選出 12 筆" in section and "資料異常 13 筆" in section
+
+
+def test_signal_section_without_results():
+    section = _section(_html(perf_document(signal_summary=signal_summary(0))))
+    assert NO_RESULT in section and "<table" not in section and "還沒有結果 11 筆" in section
+    for broken in (None, "x"):
+        section = _section(_html(perf_document(signal_summary=broken)))
+        assert NO_RESULT in section and "None" not in section and "筆、" not in section
+
+
+def test_signal_section_with_one_empty_entry():
+    summary = signal_summary(entries=[signal_entry("pick", 4), signal_entry("next_open", 0)])
+    section = _section(_html(perf_document(signal_summary=summary)))
+    assert "25.0%（1／4）" in section and '<td class="num">—</td>' in section and "None" not in section
+
+
+def test_pick_list_signal_columns():
+    html = _html(perf_document(picks=[pick_row()]))
+    first, second = html[html.index("<h2>逐筆：選股價</h2>"):].split("<h2>逐筆：隔日開盤</h2>")
+    for part, value in ((first, "-4.50%"), (second, "-6.25%")):
+        assert "<th>狀態</th><th>出場日</th>" in part and "照燈號 %" in part
+        assert f'<td>已出場</td><td>2026-12-18</td><td class="num down">{value}</td>' in part
+
+
+def test_pick_list_signal_status_texts():
+    labels = {"expired": "期滿", "pending": "還沒有結果", "repeat": "前一段未結束", "suspect": "資料異常",
+              "missing": "—", "sold": "—"}
+    for status, label in labels.items():
+        html = _html(perf_document(picks=[pick_row(signal=signal(status))]))
+        assert html.count(f'<td>{label}</td><td>—</td><td class="num">—</td></tr>') == 2, status
+
+
+def test_malformed_signal_does_not_break_rendering():
+    html = _html(perf_document(picks=[pick_row(signal="oops"), pick_row(signal=exited(returns={"pick": "x"}))]))
+    assert "還沒有績效資料" not in html and "None" not in html

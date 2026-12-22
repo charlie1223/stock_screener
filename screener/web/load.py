@@ -28,7 +28,7 @@ WATCH_VERSION = 3            # 觀察池接受的 schema_version（1、2 的舊�
 # 績效檔的檔名與版本：網站這一層只讀輸出檔，不匯入 screener.perf 與 screener.reports.performance
 # （perf 壞了不能影響建置）。值要與 screener/reports/performance.py 的 PERF_JSON、SCHEMA_VERSION 一致，有測試核對。
 PERF_JSON = "performance.json"
-PERF_VERSION = 1
+PERF_VERSION = 2
 RUN_FILE = re.compile(r"^run_(left|right)_(\d{6})\.json$")
 DAY_NAME = re.compile(r"^\d{8}$")
 

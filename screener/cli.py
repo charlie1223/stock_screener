@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -31,6 +32,7 @@ from screener.data.providers.base import HttpClient, MarketNotOpenError, Provide
 from screener.data.schema import is_common_stock
 from screener.data.store import Store
 from screener.data.sync import SyncReport, sync as sync_store
+from screener.indicators.adjust import adjust_bars
 from screener.indicators.volume import trading_elapsed_fraction
 from screener.market import environment, index_status, sentiment
 from screener.reports import console, csv_report, discord, market_env as market_env_report, run_record
@@ -55,6 +57,8 @@ EXIT_INCOMPLETE_DATA = 5      # 選股完成、輸出已寫出，但本次同步
 EXIT_MARKET_ENV_FAILED = 1    # 只用於 market 子指令：大盤環境計算失敗或檔案寫入失敗
 EXIT_WATCH_FAILED = 1         # 只用於 watch 子指令：觀察池計算失敗或檔案寫入失敗
 EXIT_PERF_FAILED = 1          # 只用於 perf 子指令：資料庫不存在、計算失敗或檔案寫入失敗
+
+PERF_HISTORY_DAYS = 200       # 績效的日線從最早一筆選股之前這麼多個交易日讀起（持有燈號設計文件第 10 節）
 
 SIGNAL_FILES = ("signals.json", "signals.csv")     # 同 screener/reports/signals.py；那個模組載入失敗時也要能清檔
 
@@ -489,12 +493,14 @@ def sync_command(*, as_of: datetime, store_path: Path, client) -> int:
 
 def perf_command(*, generated_at: datetime, store_path: Path, output_root: Path) -> int:
     """績效追蹤（績效追蹤設計文件第 8.4 節）：讀 output_root 的歷史選股與本機資料庫，算每筆選股之後 1／3／5／10 個
-    交易日的報酬，寫出 output_root/performance.json 與 performance.csv（每次覆寫）。
+    交易日的報酬，以及右側選股照燈號出場的結果（持有燈號設計文件第 10 節），
+    寫出 output_root/performance.json 與 performance.csv（每次覆寫）。
     不同步、不抓報價、不發通知、不寫資料庫；資料庫檔不存在時回 1，不會建立它。
     結束碼：0 完成（沒有任何選股也算完成）；1 資料庫不存在、計算失敗或寫檔失敗（舊檔保持原樣）。"""
     try:
         from screener.perf import picks as perf_picks, returns as perf_returns      # 延後載入：perf 壞了不影響其他子指令
         from screener.reports import performance as perf_report
+        from screener.signals import track
     except Exception as exc:
         print(f"⚠️  績效模組無法載入：{type(exc).__name__}: {exc}")
         return EXIT_PERF_FAILED
@@ -509,20 +515,30 @@ def perf_command(*, generated_at: datetime, store_path: Path, output_root: Path)
         try:
             calendar = store.dates("daily_bars")
             if picks:
-                start, stock_ids = min(pick.session_date for pick in picks), {pick.stock_id for pick in picks}
+                # 三個條件要用選股日之前的日線，所以往前多讀；1／3／5／10 日的報酬只查選股日之後，不受影響
+                first, stock_ids = min(pick.session_date for pick in picks), {pick.stock_id for pick in picks}
+                start = calendar[max(0, bisect_left(calendar, first) - PERF_HISTORY_DAYS)] if calendar else first
                 bars = store.read("daily_bars", start=start, stock_ids=stock_ids)
                 events = store.read("price_events", start=start, stock_ids=stock_ids)
             else:
-                bars, events = pd.DataFrame(columns=["date", "stock_id", "open", "close"]), pd.DataFrame(
-                    columns=["date", "stock_id", "prev_close", "ref_price"])
+                bars, events = pd.DataFrame(columns=["date", "stock_id", "open", "high", "low", "close"]), \
+                    pd.DataFrame(columns=["date", "stock_id", "prev_close", "ref_price"])
         finally:
             store.close()
-        rows = perf_returns.compute(picks, bars, events, calendar, params["perf_horizons"])
+        signal_params = settings.SIGNAL_PARAMS
+        adjusted = adjust_bars(bars.dropna(subset=["close", "low"]), events)
+        episodes = track.chase_episodes(picks, {stock_id: group.reset_index(drop=True)
+                                                for stock_id, group in adjusted.groupby("stock_id")},
+                                        calendar, signal_params, settings.SCREENING_PARAMS["watch_max_daily_move"])
+        signals = perf_returns.signal_exits(picks, episodes, bars, events, calendar, signal_params["signal_track_days"])
+        rows = perf_returns.compute(picks, bars, events, calendar, params["perf_horizons"], signals)
         summary = perf_returns.summarize(rows, params["perf_horizons"], params["perf_cost_pct"],
                                          params["perf_min_sample"])
         document = perf_report.to_document(rows, summary, generated_at=f"{generated_at:%Y-%m-%d %H:%M}",
                                            data_through=calendar[-1] if calendar else None, params=params,
-                                           warnings=warnings)
+                                           signal_summary=perf_returns.summarize_signal(
+                                               rows, params["perf_cost_pct"], params["perf_min_sample"]),
+                                           signal_params=signal_params, warnings=warnings)
         text = perf_report.render_console(document)
         json_path, csv_path = perf_report.write_performance(document, Path(output_root))
     except Exception as exc:

@@ -215,7 +215,7 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
 ```
 
 規則（設計 §5、§6、§7，加上這裡定死的細節）：
-- 分段：同一檔的右側選股依日期處理。沒有進行中的段就開新段；有進行中的段就把日期記進 `repicked_dates`。一段在 `trigger_date` 當天結束（`exit`），或在段首起第 60 個交易日結束（`expired`）；結束之後的選股開新段（`trigger_date` 當天又被選出也算結束之後）。段首日期不在 `calendar`（今天才選出）→ 當成 `calendar` 最後一天的下一天。
+- 分段：同一檔的右側選股依日期處理。沒有進行中的段就開新段；有進行中的段就把日期記進 `repicked_dates`。一段在 `trigger_date` 當天結束（`exit`），或在段首起第 60 個交易日結束（`expired`）；結束之後的選股開新段（`trigger_date` 當天又被選出也算結束之後）。以 `expired` 結束且 `repicked_dates` 不是空的 → 下一段從該段最後一次又被選出的那筆選股開始（進場日、進場價用那一筆；那個日期仍留在舊段的 `repicked_dates`）；`exit` 與 `open` 的段不接續。段首日期不在 `calendar`（今天才選出）→ 當成 `calendar` 最後一天的下一天。
 - `trigger_date` 只在段首日（含）到第 60 個交易日（含）之間找，門檻 `signal_chase_exit_breaks`。
 - `Episode.suspect`：段首往前 `signal_guard_before_days` 列到最後一列的還原收盤，用 `suspect()` 檢查。沒有日線的代號 → `end="open"`、`trigger_date=None`、`suspect=False`。
 - `build` 裡每一檔的日線：歷史的 open/high/low/close 乘上 `factors.get(代號, 1.0)`；`today` 有這一檔而且 `session_date` 晚於它最後一根日線 → 在後面接一列（date＝`session_date`）。`quote_state == "official"` 時不接。
@@ -238,6 +238,10 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
 - `test_no_quote_today_uses_last_official_bar`（Review Focus 2）：`today` 沒有這一檔 → `last_date` 是最後一根日線的日期、`provisional is False`。
 - `test_repick_while_open_keeps_first_entry`：未出場時又選出 → 一列、`entry_date` 是最早那次、`repicked_dates == (第二次日期,)`。
 - `test_repick_after_exit_starts_new_episode`：出場後又選出 → `chase_episodes` 回兩段；`build` 只列新的一段。
+- `test_expired_with_repick_continues_from_last_repick`：第 0 天選出、第 30 天與第 59 天又選出、60 個交易日內沒有觸發 → `chase_episodes` 回兩段，第二段的 `pick` 是第 59 天那一筆；第 61 天 `build` 列出這一檔，`entry_date` 是第 59 天、`entry_price` 是那一筆的價格。第 60 天當天又選出的版本也接續。
+- `test_expired_without_repick_ends`：期滿且段內沒有再被選出 → 只有一段，第 61 天 `build` 不列。
+- `test_open_episode_does_not_continue`：日曆還沒走到第 60 個交易日 → 只有一段，`build` 仍列最早那一次並帶又被選出的註記。
+- `test_continuation_chain`：接續出來的一段自己期滿、段內又有再被選出 → 再接一段。
 - `test_track_window_60_days`：段首起第 60 個交易日仍列出、第 61 個不列；`chase_episodes` 在第 60 天之後沒觸發的 `end == "expired"`。
 - `test_left_picks_ignored`：`mode="left"` 的選股不產生任何列。
 - `test_suspect_overrides`：還原後有單日 −50% 的跳動 → SUSPECT、`conditions is None`。
@@ -348,7 +352,7 @@ def summarize_signal(rows: list[dict], cost_pct: float, min_sample: int) -> dict
 ```
 
 - `compute` 的每列多一個鍵 `signal`（上面那個字典）；左側選股的 `signal` 是 `{"status": "missing", ...全 None}`。作法：`compute` 多一個選用參數 `signals: list[dict] | None = None`。
-- 規則照設計 §10。出場價＝`trigger_date` 的下一個交易日開盤（原始價，報酬用既有的 `_return` 與事件係數）；那一天還沒有日線 → `pending`。`expired`＝段首起第 60 個交易日收盤。`hold`＝同一個進場價抱到第 60 個交易日收盤，不滿就用最新一個交易日收盤。不在段首的選股 → `repeat`。`Episode.suspect` → `suspect`。段首沒有日線 → `missing`。`next_open` 進場價缺 → 該進場價的報酬與 `hold` 是 None。
+- 規則照設計 §10。出場價＝`trigger_date` 的下一個交易日開盤（原始價，報酬用既有的 `_return` 與事件係數）；那一天還沒有日線 → `pending`。`expired`＝段首起第 60 個交易日收盤。`hold`＝同一個進場價抱到第 60 個交易日收盤，不滿就用最新一個交易日收盤。不在段首的選股 → `repeat`（期滿後接續的那一筆是新段的段首，照新的一段算，不是 `repeat`）。`Episode.suspect` → `suspect`。段首沒有日線 → `missing`。`next_open` 進場價缺 → 該進場價的報酬與 `hold` 是 None。
 - `summarize_signal` 只統計 `exited` 與 `expired`、只看右側；`count == 0` 時 `wins` 是 0、其餘 None（比照 `summarize`）。
 - `performance.py`：`SCHEMA_VERSION = 2`；文件多頂層鍵 `signal_summary`、`params` 多 `signal_track_days`、`signal_exit_breaks`；每筆 pick 多 `signal`；`csv_frame` 多欄 `signal_status, signal_trigger_date, signal_exit_date, signal_pick, signal_next_open, hold_pick, hold_next_open`；`render_console` 多一段。
 - `perf_command`：日線起點改成「最早一筆選股之前 200 個交易日」（用 `store.dates("daily_bars")` 找日期）；每檔右側選股的日線還原後交給 `chase_episodes`（`max_move_pct` 讀 `SCREENING_PARAMS["watch_max_daily_move"]`）。延後載入的 `try` 裡加上 `screener.signals`。**既有的 1／3／5／10 日與至今的數字不得改變。**

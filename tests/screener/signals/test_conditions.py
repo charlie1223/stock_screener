@@ -22,8 +22,11 @@ def test_ma_broken_ok_unknown():
     assert evaluate(make_bars([100.0] * 20), PARAMS)["ma_state"].iloc[-1] == "ok"   # 等於均線不算破
 
 def test_ma_equal_with_float_noise_is_not_broken():
-    closes = [0.1, 0.2, 0.3] * 6 + [0.2, 0.2]         # 平均是 0.2，浮點相加會有誤差；最後收盤也是 0.2
-    assert evaluate(make_bars(closes), PARAMS)["ma_state"].iloc[-1] == "ok"
+    closes = [80.37, 78.67, 80.07, 78.97, 81.17, 77.87, 80.04, 79.0, 80.34, 78.7,
+              80.81, 78.23, 80.62, 78.42, 79.7, 79.34, 79.58, 79.46, 79.52, 79.52]
+    table = evaluate(make_bars(closes), PARAMS)        # 均線算出 79.52000000000001，收盤 79.52
+    assert table["close"].iloc[-1] < table["ma"].iloc[-1] and table["ma_state"].iloc[-1] == "ok"
+
 
 def test_swing_low_usable_only_after_five_bars():
     lows = [10, 10, 10, 10, 10, 8, 10, 10, 10, 10, 10, 7.9]     # 位置 5 是低點，第 10 列起可用
@@ -50,7 +53,11 @@ def test_burst_needs_twice_the_average():
 def test_no_lookahead():
     rng = np.random.default_rng(7)
     closes = list(100 + rng.normal(0, 2, 150).cumsum()); volumes = list(rng.integers(500, 5000, 150))
+    volumes[70] = volumes[100] = 20000                  # 隨機量到不了均量 2 倍，插兩根大量 K 才走得到大量區
     full = evaluate(make_bars(closes, volumes=volumes), PARAMS)
+    assert full["burst_date"].notna().any()
+    assert full["burst_date"].iloc[75] == full["date"].iloc[70]        # 切點 75、120 落在有大量 K 參考值的區間
+    assert full["burst_date"].iloc[120] == full["date"].iloc[100]
     for cut in (30, 75, 120, 149):
         part = evaluate(make_bars(closes[:cut + 1], volumes=volumes[:cut + 1]), PARAMS)
         pd.testing.assert_series_equal(part.iloc[-1], full.iloc[cut], check_names=False)

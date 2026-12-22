@@ -163,11 +163,13 @@ def signal_exits(picks: list[Pick], episodes: list[Episode], bars: pd.DataFrame,
     """照燈號出場（持有燈號設計文件第 10 節）：和 picks 同長同序。每個元素：
     {"status", "trigger_date", "exit_date", "returns": {"pick": float|None, "next_open": float|None},
      "hold": {"pick": float|None, "next_open": float|None}}。
-    只有段首那筆選股會算；同一段內其他又被選出的是 repeat，左側是 missing。bars 是原始價，欄位同 compute。"""
+    只有段首那筆選股會算；同一段內又被選出、或同一天重複列出的是 repeat，左側是 missing。
+    右側選股不屬於任何一段時拋 ValueError。bars 是原始價，欄位同 compute。"""
     stock_ids = {episode.pick.stock_id for episode in episodes}
     bar_index = _bar_index(bars, stock_ids)
     event_index = _event_index(events, stock_ids)
     heads = {(episode.pick.stock_id, episode.pick.session_date): episode for episode in episodes}
+    covered = set(heads) | {(episode.pick.stock_id, day) for episode in episodes for day in episode.repicked_dates}
     results = []
     for pick in picks:
         if pick.mode != "right":
@@ -175,10 +177,15 @@ def signal_exits(picks: list[Pick], episodes: list[Episode], bars: pd.DataFrame,
             continue
         # 先看是不是段首：期滿後接續的那筆同時是新一段的段首與舊一段的「又被選出」。
         # 取出後就移除：同一天的名單重複列出同一檔時只算一次
-        episode = heads.pop((pick.stock_id, pick.session_date), None)
-        results.append(_signal(REPEAT) if episode is None else
-                       _signal_exit(episode, bar_index.get(pick.stock_id, {}), event_index.get(pick.stock_id, []),
-                                    calendar, track_days))
+        key = (pick.stock_id, pick.session_date)
+        episode = heads.pop(key, None)
+        if episode is not None:
+            results.append(_signal_exit(episode, bar_index.get(pick.stock_id, {}), event_index.get(pick.stock_id, []),
+                                        calendar, track_days))
+        elif key in covered:
+            results.append(_signal(REPEAT))
+        else:       # 分段有錯；當成 repeat 會讓整批結果無聲消失
+            raise ValueError(f"{pick.stock_id} {pick.session_date} 的右側選股不屬於任何一段")
     return results
 
 

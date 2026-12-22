@@ -1249,6 +1249,19 @@ def test_perf_command_keeps_old_files_when_signal_exit_fails(tmp_path, monkeypat
     assert "績效計算或寫檔失敗：KeyError" in capsys.readouterr().out
 
 
+def test_perf_command_keeps_old_files_when_picks_belong_to_no_episode(tmp_path, monkeypatch, capsys):
+    """分段回傳空清單：不能把每筆都當成「前一段未結束」寫出去。"""
+    out, db = tmp_path / "out", tmp_path / "m.db"
+    dates = _long_perf_db(db, [140])
+    _write_right_pick(out, dates[229], "2222", 140)
+    assert _perf(db, out) == 0
+    before = {name: (out / name).read_bytes() for name in ("performance.json", "performance.csv")}
+    monkeypatch.setattr("screener.signals.track.chase_episodes", lambda *args, **kwargs: [])
+    assert _perf(db, out) == 1
+    assert {name: (out / name).read_bytes() for name in before} == before
+    assert "績效計算或寫檔失敗：ValueError" in capsys.readouterr().out
+
+
 def test_perf_command_without_picks_still_writes_empty_files(tmp_path):
     out = tmp_path / "out"
     db = _perf_db(tmp_path / "m.db", with_bars=False)

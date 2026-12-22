@@ -132,6 +132,25 @@ def test_same_stock_listed_twice_on_one_day_counts_once():
     assert [r["status"] for r in results] == ["pending", "repeat"]
 
 
+def test_right_pick_outside_every_episode_raises():
+    """分段漏掉的選股是程式錯誤，不能標成 repeat：那會讓整批結果變成空的，還蓋掉舊檔。"""
+    calendar = days(6)
+    head, stray, left = make_pick(calendar[0]), make_pick(calendar[2]), make_pick(calendar[1], mode="left")
+    for picks, episodes in (([head], []), ([head, stray], [episode(head)]),
+                            ([head, make_pick(calendar[2], stock_id="2222")], [episode(head, repicked=[calendar[2]])])):
+        with pytest.raises(ValueError, match="不屬於任何一段"):
+            signal_exits(picks, episodes, make_bars(calendar), NO_EVENTS, calendar, TRACK_DAYS)
+    assert signal_exits([left], [], make_bars(calendar), NO_EVENTS, calendar, TRACK_DAYS)[0]["status"] == "missing"
+
+
+def test_repick_listed_twice_on_one_day_is_repeat_both_times():
+    calendar = days(6)
+    head, repick = make_pick(calendar[0]), make_pick(calendar[2])
+    results = signal_exits([head, repick, repick], [episode(head, repicked=[calendar[2]])], make_bars(calendar),
+                           NO_EVENTS, calendar, TRACK_DAYS)
+    assert [r["status"] for r in results] == ["pending", "repeat", "repeat"]
+
+
 def test_continuation_head_is_not_repeat():
     calendar = days(115)
     bars = make_bars(calendar, closes={60: 101.0, 110: 102.0}).assign(low=100.0, volume=1000.0)

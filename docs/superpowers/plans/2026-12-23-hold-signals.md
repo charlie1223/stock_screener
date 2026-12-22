@@ -264,7 +264,7 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
 
 **Files:**
 - Create: `screener/reports/signals.py`
-- Modify: `screener/cli.py`（`watch_command` :358-391 一帶；新增一個私有函式）
+- Modify: `screener/cli.py`（`watch_command` :358-391 一帶；新增一個私有函式）；`screener/signals/track.py`（只改 `build` 的 docstring：寫明 `bars` 只能套用 `session_date` 以前、不含當天的事件，且要帶 `adj_factor`）
 - Test: `tests/screener/reports/test_signals.py`、`tests/screener/test_cli.py`（附加；並更新 :1057 一帶「watch 只產出兩個檔」的斷言）
 
 **Interfaces:**
@@ -291,7 +291,8 @@ def _write_signals(ctx, result, session, *, as_of: datetime, output_root: Path) 
 
 `_write_signals` 的資料來源：
 - 選股：`load_picks(output_root, settings.PERF_PARAMS["perf_late_time"])`（警告不印）。
-- 日線：只讀 `tracked_ids` 的代號（`store.read("daily_bars", stock_ids=...)`），和 `ctx.price_events()` 一起 `adjust_bars`。
+- 日線：歷史取 `ctx.adjusted_bars()` 中 `tracked_ids` 代號的列（取複本，不就地改快取）。它只套用 `session_date` 以前、不含當天的事件，並帶 `adj_factor`（`screener/context.py:224-231`）。**不可**把 `ctx.price_events()` 整包交給 `adjust_bars`：`price_events()` 含當天（`screener/context.py:219-222`），而 `track.build` 會自己把今天的係數 `factors` 乘到今天以前的列（`screener/signals/track.py` 的 `_official_bars`），今天的除權息會被乘兩次。動手前先確認 `adjusted_bars()` 的歷史長度涵蓋最早一段進場日往前 `signal_guard_before_days` 個交易日；不夠時改用 `store.read("daily_bars", stock_ids=...)` 加 `adjust_bars`，事件只取 `date < session_date`。
+- 資料庫已有 `session_date` 的正式日線時（`official`）：另用 `store.read("daily_bars", start=session_date, end=session_date, stock_ids=...)` 讀出今天那一根接在歷史後面，`adj_factor` 填 1.0（今天的價格就是今天的基準）；`factors` 照常由 `today_factors` 取得。
 - 交易日曆：`store.dates("daily_bars")` 中不晚於 `ctx.session_date` 的。
 - 今天那一根：`today_rows(ctx.quotes, elapsed)` 與 `today_factors(...)`，`elapsed`、`last_close`、`last_date` 的取法比照 `pool.analyze`／`compute`（:647-649、:716）。
 - `quote_state`：交易日曆含 `session_date` → `official`；否則 `session.stale_quotes` → `stale`；否則 `_is_intraday(session, as_of)` → `intraday`；其餘 `after_close`。
@@ -313,6 +314,7 @@ def _write_signals(ctx, result, session, *, as_of: datetime, output_root: Path) 
 - `test_watch_signals_module_import_failure_is_isolated`：比照既有的 perf 模組不可載入測試（:1239）的寫法。
 - `test_cli_top_level_does_not_import_signals`：比照 :1261。
 - 更新 :1057 的斷言：檔案集合多了 `signals.json`、`signals.csv`。
+- `test_watch_signals_today_ex_dividend_applied_once`：追蹤中的一檔在 `session_date` 有一筆除息事件（係數 0.95）、報價的昨收等於參考價 → `signals.json` 該列的 20 日線參考值等於「歷史收盤各乘一次 0.95，加上今天報價」算出的 20 日均值（誤差 1e-6 內），`return_pct` 也照一次係數算；再做一個資料庫已有今天正式日線（`official`）的版本，斷言相同。先確認把接線改成「`price_events()` 整包還原」時這個測試會失敗。
 
 - [ ] **Step 2: 跑測試確認失敗**
 - [ ] **Step 3: 實作 `screener/reports/signals.py` 與 `cli.py` 的改動**

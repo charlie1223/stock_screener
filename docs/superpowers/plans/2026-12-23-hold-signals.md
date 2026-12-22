@@ -110,7 +110,7 @@ def test_ma_broken_ok_unknown():
     assert evaluate(make_bars([100.0] * 20), PARAMS)["ma_state"].iloc[-1] == "ok"   # 等於均線不算破
 
 def test_ma_equal_with_float_noise_is_not_broken():
-    closes = [0.1] * 10 + [0.2] * 9 + [0.15]          # 平均是 0.15，浮點相加會有誤差
+    closes = [0.1, 0.2, 0.3] * 6 + [0.2, 0.2]         # 平均是 0.2，浮點相加會有誤差；最後收盤也是 0.2
     assert evaluate(make_bars(closes), PARAMS)["ma_state"].iloc[-1] == "ok"
 
 def test_swing_low_usable_only_after_five_bars():
@@ -144,7 +144,7 @@ def test_no_lookahead():
         pd.testing.assert_series_equal(part.iloc[-1], full.iloc[cut], check_names=False)
 
 def test_breaks_counts_and_first_day():
-    table = evaluate(make_bars([100.0] * 19 + [90.0, 100.0, 89.0]), PARAMS)
+    table = evaluate(make_bars([100.0] * 19 + [90.0, 100.0, 89.0], lows=[1.0] * 22), PARAMS)   # 最低價很低，不會破前低
     assert table["breaks"].iloc[19] == 1
     assert first_day(table, table["date"].iloc[0], None, 1) == table["date"].iloc[19]
     assert first_day(table, table["date"].iloc[20], None, 1) == table["date"].iloc[21]

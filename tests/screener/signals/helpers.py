@@ -32,8 +32,8 @@ def rising(tail=(), *, n=80, stock_id="1101") -> pd.DataFrame:
     return make_bars(closes, volumes=volumes, stock_id=stock_id)
 
 
-def make_pick(session_date, *, stock_id="1101", price=100.0, mode="right") -> Pick:
-    return Pick(session_date, mode, stock_id, f"公司{stock_id}", "TWSE", price, "13:20", False)
+def make_pick(session_date, *, stock_id="1101", price=100.0, mode="right", market="TWSE") -> Pick:
+    return Pick(session_date, mode, stock_id, f"公司{stock_id}", market, price, "13:20", False)
 
 
 def make_quotes(closes: dict[str, float], prev_close=None) -> pd.DataFrame:

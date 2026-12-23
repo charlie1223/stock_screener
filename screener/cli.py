@@ -410,7 +410,7 @@ def _write_signals(ctx: MarketContext, result: watch_pool.WatchResult, session: 
         reference_day=reference_day if reference_day in calendar else None,
         session_date=session_date, bars=bars, today=today, factors=factors, calendar=calendar,
         stock_info=ctx.all_stock_info(), quote_state=_quote_state(session, today_bars, as_of),
-        params=settings.SIGNAL_PARAMS, max_move_pct=max_move_pct)
+        params=settings.SIGNAL_PARAMS, max_move_pct=max_move_pct, stale_markets=set(result.stale_markets))
     document = signals_report.to_document(lights, {**settings.SIGNAL_PARAMS, "max_daily_move": max_move_pct},
                                           generated_at=as_of.isoformat(timespec="seconds"))
     json_path, csv_path = signals_report.write_signals(document, Path(output_root) / f"{as_of:%Y%m%d}")

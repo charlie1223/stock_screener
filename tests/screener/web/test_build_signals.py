@@ -111,10 +111,11 @@ def _site_with_watch(tmp_path, latest, previous=None, signals=None):
     return site
 
 
-def test_stale_market_of_the_latest_day_is_stated_in_the_pool_section(tmp_path):
+def test_stale_market_of_the_latest_day_is_stated_in_both_sections(tmp_path):
     site = _site_with_watch(tmp_path, watch_document(stale_markets=["TPEX"], notes=[STALE_NOTE]))
     html = _read(site, "signals.html")
-    assert STALE_LINES in html[html.index("<h2>觀察池</h2>"):] and html.count("日K過期的市場") == 1
+    chase, pool = html.index("<h2>右側選股</h2>"), html.index("<h2>觀察池</h2>")
+    assert STALE_LINES in html[chase:pool] and STALE_LINES in html[pool:] and html.count("日K過期的市場") == 2
     assert STALE_LINES in _read(site, "d/20261204/watch.html")                      # 和觀察池頁同樣的句子
 
 
@@ -122,7 +123,7 @@ def test_stale_market_is_stated_even_when_no_stock_is_listed(tmp_path):
     site = _site_with_watch(tmp_path, watch_document([], stale_markets=["TPEX"], notes=[STALE_NOTE]),
                             signals=signals_document([]))
     html = _read(site, "signals.html")
-    assert "目前沒有追蹤中的股票" in html and STALE_LINES in html
+    assert "目前沒有追蹤中的股票" in html and html.count(STALE_LINES) == 1
 
 
 def test_no_stale_notice_without_a_stale_market(tmp_path):

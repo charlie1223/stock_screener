@@ -180,6 +180,16 @@ def test_longest_chase_reasons_are_kept_whole():
     assert public._signal_reasons(row["reasons"]) == row["reasons"]
 
 
+def test_stale_market_reason_from_the_real_generator_is_kept():
+    bars = rising()
+    picks = [make_pick(day, market="TPEX") for day in bars["date"].tolist()[-2:]]
+    result = run_build(bars, picks=picks, stale_markets={"TPEX"})
+    document = signals_report.to_document(result, {}, generated_at="x")
+    (row,) = _public(document)["chase"]
+    assert row["level"] == "suspect" and row["reasons"] == document["rows"][0]["reasons"]
+    assert row["reasons"][0] == "資料異常：上櫃日K過期，今天不判斷" and len(row["reasons"]) == 2
+
+
 def test_document_from_the_real_generator_is_kept_whole():
     dates = rising()["date"].tolist()
     bars = [rising(stock_id=s) for s in ("1101", "1102", "2201", "2202", "2203")]

@@ -343,6 +343,58 @@ def test_suspect_row_has_no_return():
     assert (row["entry_price"], row["last_price"]) == (1000.0, 100.0)
 
 
+STALE_REASON = "資料異常：上櫃日K過期，今天不判斷"
+
+
+def _two_markets():
+    """上市 1101 續抱；上櫃 1102 續抱、1103 已在正式日線上「該出場」、1104 缺一天日線而看起來單日大漲。"""
+    bars = [rising([140, 140], stock_id="1101"), rising([140, 140], stock_id="1102"),
+            rising([BELOW_TWO, 140], stock_id="1103"), rising([140, 170], stock_id="1104")]
+    day = _dates(bars[0])[PICKED]
+    return bars, [make_pick(day), *(make_pick(day, stock_id=s, market="TPEX") for s in ("1102", "1103", "1104"))]
+
+
+def test_stale_market_is_not_judged_and_the_other_market_is_unchanged():
+    bars, picks = _two_markets()
+    before = {row["stock_id"]: row for row in run_build(bars, picks=picks)["rows"]}
+    assert [before[s]["level"] for s in ("1101", "1102", "1103", "1104")] == [HOLD, HOLD, EXIT, SUSPECT]
+    result = run_build(bars, picks=picks, stale_markets={"TPEX"})
+    rows = {row["stock_id"]: row for row in result["rows"]}
+    assert rows["1101"] == before["1101"]
+    for stock_id in ("1102", "1103", "1104"):
+        row = rows[stock_id]
+        assert (row["level"], row["reasons"]) == (SUSPECT, [STALE_REASON])
+        assert (row["return_pct"], row["conditions"], row["exit_since"], row["provisional"]) == (None, None, None, False)
+        assert row["last_price"] == before[stock_id]["last_price"]
+    assert result["counts"]["chase"] == {"hold": 1, "watch": 0, "exit": 0, "suspect": 3}
+
+
+def test_stale_market_overrides_a_provisional_exit_and_keeps_the_repick_sentence():
+    bars = rising([140])
+    dates = _dates(bars)
+    picks = [make_pick(day, market="TPEX") for day in dates[PICKED:]]
+    assert _only(run_build(bars, picks=picks, today={"1101": BELOW_TWO}))["provisional"] is True
+    row = _only(run_build(bars, picks=picks, today={"1101": BELOW_TWO}, stale_markets={"TPEX"}))
+    assert (row["level"], row["exit_since"], row["provisional"]) == (SUSPECT, None, False)
+    assert row["reasons"] == [STALE_REASON, f"{dates[-1]} 又被選出"]
+
+
+def test_stale_reason_names_the_listed_market():
+    bars = rising()
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[PICKED])], stale_markets={"TWSE", "TPEX"}))
+    assert row["reasons"] == ["資料異常：上市日K過期，今天不判斷"]
+
+
+def test_market_names_match_the_reports():
+    from screener.reports.market_env import MARKET_LABELS
+    assert track.MARKET_NAMES == {market: MARKET_LABELS[market] for market in ("TWSE", "TPEX")}
+
+
+def test_no_stale_market_gives_the_same_result():
+    bars, picks = _two_markets()
+    assert run_build(bars, picks=picks, stale_markets=set()) == run_build(bars, picks=picks)
+
+
 def test_suspect_window_starts_120_bars_before_entry():
     closes = [50.0] * 10 + [100.0] * 150                    # 第 9 → 10 根跳動
     bars = make_bars(closes)

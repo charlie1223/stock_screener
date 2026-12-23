@@ -19,7 +19,7 @@
 {% else %}
 {% for section in sections %}
 <h2>{{ section.label }}</h2>
-{% if stale and section.kind == "pool" %}
+{% if stale %}
 {{ m.watch_notices(notes, stale) }}
 {% endif %}
 {% for card in section.cards %}

@@ -646,12 +646,12 @@ def signal_card(row: dict, session_date: str | None) -> dict:
 def render_signals(signals: dict, *, site: Site, watch: dict | None = None) -> str:
     """持有燈號頁：固定說明、兩類的檔數摘要、每一檔一張卡片；不是 ok 時顯示「今天沒有燈號資料」。
     watch 是同一天的觀察池（public_watch 的輸出）：有市場日K過期時，那個市場的池中股票不會出現在燈號裡，
-    在觀察池區塊放和觀察池頁相同的提示。"""
+    右側選股則是整個市場不判斷；兩個區塊都放和觀察池頁相同的提示。"""
     if signals["status"] != "ok":
         return _page("signals.html", title="持有燈號", root="", site=site, current="signals", usable=False)
     stale = _stale_labels(watch) if watch else []
     sections = [{
-        "kind": kind, "label": label, "names": names,
+        "label": label, "names": names,
         "summary": "、".join(f"{text} {number(signals['counts'][kind][level])}" for level, text in LEVEL_TEXT.items()),
         "cards": [signal_card(row, signals["session_date"]) for row in signals[kind]],
         "dropped": signals["dropped"][kind],

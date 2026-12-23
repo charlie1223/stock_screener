@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Set
 from dataclasses import dataclass
 
 import pandas as pd
@@ -20,6 +21,7 @@ CHASE, POOL = "chase", "pool"
 ROW_KEYS = ("kind", "stock_id", "name", "market", "entry_date", "entry_price", "days_held", "last_date",
             "last_price", "return_pct", "level", "exit_since", "provisional", "repicked_dates",
             "reasons", "conditions")
+MARKET_NAMES = {"TWSE": "上市", "TPEX": "上櫃"}     # 原因句裡的市場名稱；值要與 reports/market_env.py 一致，有測試核對
 LEVEL_ORDER = (EXIT, WATCH, HOLD, SUSPECT)
 _CAPPED_GUARD_ROWS = 180    # 看不到真正入池日的股票：資料異常檢查從最後一列往回這麼多列（設計 6.3）
 
@@ -186,6 +188,10 @@ def _suspect_reason(max_move_pct: float) -> str:
     return f"資料異常：還原後單日漲跌超過 {max_move_pct:g}%"
 
 
+def _stale_reason(market: str) -> str:
+    return f"資料異常：{MARKET_NAMES.get(market, market)}日K過期，今天不判斷"
+
+
 def _row(series: _Series, *, kind: str, stock_id: str, name, market, entry_date: str | None,
          entry_price: float | None, entry_adj: float | None, days_held: int | None, level: str,
          reasons: list[str], exit_since: str | None = None, provisional: bool = False,
@@ -201,10 +207,11 @@ def _row(series: _Series, *, kind: str, stock_id: str, name, market, entry_date:
 
 
 def _chase_row(episode: Episode, series: _Series, session_date: str, days_held: int, params: dict,
-               max_move_pct: float) -> dict:
+               max_move_pct: float, stale: bool) -> dict:
+    """stale：這一檔所屬市場的日K過期。缺一天的日線會把兩天的漲跌當成單日，所以整檔不判斷，優先於其他燈號。"""
     pick, last = episode.pick, series.last
     level, exit_since, provisional = HOLD, None, False
-    if _is_suspect(series.merged, pick.session_date, params, max_move_pct):
+    if stale or _is_suspect(series.merged, pick.session_date, params, max_move_pct):
         level = SUSPECT
     elif episode.end == "exit":
         level, exit_since = EXIT, episode.trigger_date
@@ -213,7 +220,10 @@ def _chase_row(episode: Episode, series: _Series, session_date: str, days_held: 
     elif last["ma_state"] == BROKEN:
         level = WATCH
 
-    reasons = [_suspect_reason(max_move_pct)] if level == SUSPECT else _broken_reasons(last)
+    if stale:
+        reasons = [_stale_reason(pick.market)]
+    else:
+        reasons = [_suspect_reason(max_move_pct)] if level == SUSPECT else _broken_reasons(last)
     if level == EXIT:
         reasons.insert(0, f"{exit_since} 起三項中兩項成立")
     reasons += _repicked_reasons(episode.repicked_dates)
@@ -292,13 +302,15 @@ def _sorted(rows: list[dict]) -> list[dict]:
 def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, history: pd.DataFrame,
           reference_day: str | None, session_date: str, bars: pd.DataFrame, today: pd.DataFrame,
           factors: pd.Series, calendar: list[str], stock_info: pd.DataFrame, quote_state: str,
-          params: dict, max_move_pct: float) -> dict:
+          params: dict, max_move_pct: float, stale_markets: Set[str] = frozenset()) -> dict:
     """回傳 {"session_date", "quote_state", "counts", "rows", "skipped"}；rows 每列的鍵是 ROW_KEYS，已照設計 §8 排序。
     bars＝追蹤中各檔的正式還原日線（多檔，欄含 date, stock_id, open, high, low, close, volume, adj_factor）。
     只能套用 session_date 以前、不含當天的事件：當天的係數由這裡用 factors 乘到今天以前的列，先套用會乘兩次。
     adj_factor 用來還原名單價，一定要帶；非空的日線沒有這一欄時拋 ValueError。
     today＝pool.today_rows 的輸出；
     factors＝pool.today_factors 的輸出（沒列到的代號是 1）。
+    stale_markets＝日K過期的市場代碼（TWSE／TPEX，同 Pick.market 與 WatchResult.stale_markets）：追強勢類屬於
+    這些市場的列一律是資料異常；觀察池類不看它，那些股票在觀察池那一步就整個市場不計入了。
     skipped＝該列入、但沒有日線也沒有今天報價的代號，寫檔時不輸出。"""
     official = _official_bars(bars, factors, session_date)
     session_position = _position(calendar, session_date)
@@ -319,7 +331,8 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
     for stock_id, episode in latest.items():
         days_held = session_position - _position(calendar, episode.pick.session_date)
         if days_held <= params["signal_track_days"] and (series := series_of(stock_id)) is not None:
-            rows.append(_chase_row(episode, series, session_date, days_held, params, max_move_pct))
+            rows.append(_chase_row(episode, series, session_date, days_held, params, max_move_pct,
+                                   episode.pick.market in stale_markets))
 
     common = {"session_position": session_position, "calendar": calendar, "params": params,
               "max_move_pct": max_move_pct}

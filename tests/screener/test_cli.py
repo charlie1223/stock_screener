@@ -1418,13 +1418,13 @@ def _drop_session_bars(db):
     _sql(db, "DELETE FROM daily_bars WHERE date = ?", EQ_SESSION)
 
 
-def _write_right_pick(out, day, stock_id, price):
+def _write_right_pick(out, day, stock_id, price, market="TWSE"):
     """在 out 放一份右側選股紀錄與名單，只選出這一檔。"""
     from tests.screener.web.helpers import RIGHT_HEADER, final_row, run_record, write_csv, write_json
     folder = out / day.replace("-", "")
     write_json(folder / "run_right_132000.json", run_record("right", day=folder.name, ids=[stock_id]))
     write_csv(folder / "screener_right_132000.csv", RIGHT_HEADER,
-              [final_row(RIGHT_HEADER, stock_id=stock_id, stock_name="測試公司", price=str(price), market="TWSE")])
+              [final_row(RIGHT_HEADER, stock_id=stock_id, stock_name="測試公司", price=str(price), market=market)])
 
 
 def test_watch_writes_signals(tmp_path, sample_db, sample_quotes, fake_sync, capsys):
@@ -1612,6 +1612,22 @@ def test_watch_signals_scales_intraday_volume_to_a_full_day(tmp_path, sample_db,
     _write_right_pick(out, "2026-11-30", "1101", 25.5)
     assert _watch(sample_db, out, FakeClient(_with_quote(sample_quotes, volume=3000.0)), as_of=as_of) == 0
     assert _signals(out)["rows"][0]["conditions"]["burst"]["date"] == burst_day
+
+
+def test_watch_signals_does_not_judge_a_market_with_stale_bars(tmp_path, sample_db, sample_quotes, fake_sync):
+    """上櫃缺參考日 12-01 的日K：觀察池認定的過期市場傳到燈號，名單 CSV 的市場代碼和它是同一套（TWSE／TPEX）。"""
+    _drop_session_bars(sample_db)
+    _sql(sample_db, "DELETE FROM daily_bars WHERE date = ? AND market = ?", "2026-12-01", "TPEX")
+    out = tmp_path / "out"
+    _write_right_pick(out, "2026-11-27", "1101", 25.5)
+    _write_right_pick(out, "2026-11-30", "8415", 45.0, market="TPEX")
+    assert _watch(sample_db, out, FakeClient(sample_quotes)) == 0
+    pool = json.loads((out / "20261202" / "watch_pool.json").read_text(encoding="utf-8"))
+    assert (pool["reference_day"], pool["stale_markets"]) == ("2026-12-01", ["TPEX"])
+    rows = {row["stock_id"]: row for row in _signals(out)["rows"]}
+    assert (rows["8415"]["market"], rows["8415"]["level"]) == ("TPEX", "suspect")
+    assert rows["8415"]["reasons"] == ["資料異常：上櫃日K過期，今天不判斷"]
+    assert rows["1101"]["level"] != "suspect" and rows["1101"]["return_pct"] is not None
 
 
 def _call_write_signals(db, quotes, out, *, reference_day="2026-12-01", pool=None, excluded=None, history=None):

@@ -145,7 +145,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/web/render.py`、`templates/`、`static/` | Jinja2 樣板、數字格式與各頁的 `render_*`（輸入資料、輸出 HTML 字串）；一份 CSS 與一份原生 JavaScript | `web/charts.py`、`reports/market_env.py`、`reports/watch_pool.py`、`watch/pool.py`（只用常數） |
 | `screener/web/build.py` | 唯一寫 `data/site/` 的地方：先寫暫存資料夾、掃敏感字串，通過才整個換掉 | `web/load.py`、`web/public.py`、`web/render.py` |
 | `screener/web/publish.py`、`serve.py` | 上傳到 Cloudflare Pages（唯一連網，以子程序執行 wrangler）；本機預覽（標準庫 `http.server`，只綁 127.0.0.1） | 無 |
-| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 36 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。持有燈號的參數在 `SIGNAL_PARAMS`（10 個 `signal_` 開頭的鍵）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS`；網頁版的 7 個參數在另一個字典 `WEB_PARAMS`（見第 5 節「網頁版」） | 無 |
+| `config/settings.py` | 門檻（`SCREENING_PARAMS`）、資料庫與輸出路徑（`DATA_STORE_PATH`、`DATA_OUTPUT_V2_DIR`）；新舊程式共用。新程式另用 `holders_max_age_days`（集保資料最多可以舊幾個日曆天）、`quote_min_coverage`（報價涵蓋率下限），以及大盤環境的 7 個 `env_` 開頭的鍵（見第 5 節「大盤環境」）、觀察池的 37 個 `watch_` 開頭的鍵（見第 5 節「觀察池」）。持有燈號的參數在 `SIGNAL_PARAMS`（10 個 `signal_` 開頭的鍵）。`SCREENING_PARAMS` 之外另有盤中回補上限的三個常數 `SYNC_LIMITED_START`、`SYNC_LIMITED_END`、`SYNC_LIMITED_MAX_DAYS`；網頁版的 7 個參數在另一個字典 `WEB_PARAMS`（見第 5 節「網頁版」） | 無 |
 | `scripts/replay_run.py` | 以存檔的全市場報價、在資料庫複本上重跑左右兩側，並比較兩次的名單（見第 8 節「重跑比對」） | `cli.py` |
 
 ## 4. 四條設計規則與理由
@@ -335,7 +335,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
 左右側策略回答「今天哪幾檔符合條件」。觀察池是另一種用法：先圈出**長期趨勢向上（A）**而且**長期籌碼持續進來（B1）**的一批股票放著觀察，每天看得到誰進來、誰出去；池子裡的每一檔另外附上**回檔狀況**（離高點多遠、低點在哪、量縮多少），只是描述，讓人自己看圖判斷。它是獨立的 `watch` 指令，不是左右側的一個步驟，也不在 `run` 裡執行；左右側與大盤環境都不讀還原價。設計文件是 `docs/superpowers/specs/2026-12-05-watch-pool-design.md`（第 4 節規則、第 12 節已知限制）；2026-12-05 的驗證結果在 `docs/superpowers/reports/2026-12-05-watch-pool-verification.md`。
 
-用語：**參考日**是最近一個已收盤、資料已入庫的交易日（盤中執行時是昨天）；**當天**是報價所屬的交易日。A 與 B1 只用參考日（含）以前的資料，所以池子在盤中不會跳動；回檔狀況另外加上當天的報價。所有門檻都在 `config/settings.py` 的 `SCREENING_PARAMS` 中 `watch_` 開頭的 44 個鍵（其中 8 個 `watch_b2_` 已不再使用，見下面的回檔狀況），寫的是初值，要等專案擁有者看過校準表才定案。
+用語：**參考日**是最近一個已收盤、資料已入庫的交易日（盤中執行時是昨天）；**當天**是報價所屬的交易日。A 與 B1 只用參考日（含）以前的資料，所以池子在盤中不會跳動；回檔狀況另外加上當天的報價。所有門檻都在 `config/settings.py` 的 `SCREENING_PARAMS` 中 `watch_` 開頭的 45 個鍵（其中 8 個 `watch_b2_` 已不再使用，見下面的回檔狀況），寫的是初值，要等專案擁有者看過校準表才定案。
 
 #### 計入的股票
 
@@ -351,7 +351,7 @@ venv/bin/python -m screener.cli market [--allow-stale-quotes] [--skip-sync]
 
 - **外資持股比例**（`foreign_item()`，單位百分點）：參考日比 W 日前高 2.0 個百分點以上（`watch_foreign_min_rise`）、不低於 20 個交易日前（`watch_recent_days`）、多數週在增加。
 - **融資餘額**（`margin_item()`，單位張）：W 日前不少於 100 張（`watch_margin_min_base`）且參考日比它多 30% 以上（`watch_margin_min_rise_pct`）、參考日不低於視窗內最高值的 95%（`watch_margin_near_high`）、多數週在增加、參考日的還原收盤高於 W 日前。
-- **大戶持股**（`holders_series()`、`holders_item()`）：集保第 12 到 15 級（`watch_holders_levels`，400,001 股以上）占比相加；最近 5 份週資料（`watch_holders_weeks`）的 4 次相鄰比較全部上升（`watch_holders_rises`）。週資料不足 5 份、相鄰兩份相隔超過 10 天（`watch_holders_max_gap_days`）、最新一週比參考日舊超過 21 天（借用既有的 `holders_max_age_days`）、某週四級不是每一級都有值，都是資料不足。
+- **大戶持股**（`holders_series()`、`holders_item()`）：集保第 12 到 15 級（`watch_holders_levels`，400,001 股以上）占比相加；最近 5 份週資料（`watch_holders_weeks`）的 4 次相鄰比較全部上升（`watch_holders_rises`）。週資料不足 5 份、相鄰兩份相隔超過 10 天（`watch_holders_max_gap_days`）、最新一週比參考日舊超過 21 天（借用既有的 `holders_max_age_days`）、某週四級不是每一級都有值，都是資料不足。**2026-12-24 起這一項暫停**（`watch_holders_enabled`＝`False`，專案擁有者決定）：歷史週資料才剛開始回補，這個條件先前從未成立、也沒驗證過。暫停時每一檔都是資料不足（原因寫「大戶條件暫停（歷史資料累積中，尚未驗證）」），不計入 B1，關鍵數字留空；週資料照常累積。資料夠長、驗證過之後，把 `config/settings.py` 的 `watch_holders_enabled` 改成 `True` 就恢復上述規則。
 - **資料不足**：外資與融資在視窗內有資料的天數不到九成（`watch_min_coverage`）、參考日本身沒有值、該市場的籌碼整體落後參考日（原因寫「過期（最新 YYYY-MM-DD）」），都是資料不足；融資另外在「該股在視窗內沒有任何融資值」（原因寫「可能沒有信用交易資格」，`margin_item` 的 `no_rows`）與「W 日前（含）以前該股完全沒有日K（例如還沒上市）」時資料不足；W 日前那天剛好沒有日K時，`compute` 已先把還原收盤表往後補值，所以用那天之前最近一根的收盤繼續判斷。（「W 日前」＝視窗的第一天，也就是參考日往回 W 個交易日那天。）資料不足的列不留關鍵數字（`ITEM_NUMBERS` 裡的欄一律是缺值）。
 - **B1 整體**：任一項成立就成立；沒有成立、但有任一項不成立就是不成立；三項都資料不足才是資料不足。
 - **逆勢標示**（`contrarian_flags()`，不影響入池，只看參考日）：外資逆勢＝上市外資現貨近 20 個交易日（`watch_contrarian_days`）累計買賣超為負，而這檔的外資持股比例比 20 個交易日前高；上櫃也用上市的外資金額。融資逆勢＝所屬市場的融資金額合計比 20 個交易日前低，而這檔的融資餘額比 20 個交易日前高。資料不完整（20 天中缺任何一天外資金額、個股兩個端點任一個沒有原始值、市場合計任一端沒有值）時標示留空（`None`），終端機顯示「…資料不足」。

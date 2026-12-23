@@ -4,8 +4,9 @@ import math
 
 import pandas as pd
 
+from config.settings import SCREENING_PARAMS
 from screener.watch import pool
-from tests.screener.watch.helpers import DAYS, PARAMS
+from tests.screener.watch.helpers import DAYS, PARAMS, compute_inputs
 
 CALENDAR = DAYS[1:]          # 8 個交易日：11-23 … 12-02；參考日在位置 7，視窗是位置 1～7（11-24 … 12-02）
 REF = 7
@@ -171,6 +172,49 @@ def test_holders_week_missing_a_level_is_no_data_not_a_lower_total():
     out = pool.holders_item(series, "2026-12-02", pd.Index(["F", "G"], name="stock_id"), PARAMS)
     assert out["holders_status"].to_dict() == {"F": pool.NO_DATA, "G": pool.NO_DATA}
     assert out["holders_reason"].to_dict() == {"F": "週資料有缺值", "G": "週資料有缺值"}
+
+
+# ---- 大戶條件暫停（watch_holders_enabled） ----
+HOLDERS_WEEKS = ["2026-10-30", "2026-11-06", "2026-11-13", "2026-11-20", "2026-11-27"]
+PAUSED_REASON = "大戶條件暫停（歷史資料累積中，尚未驗證）"
+
+
+def _compute_with_holders(enabled):
+    """1101、2330 都有 5 份連續增加的週資料。1101 的外資持平、沒有融資資料，只能靠大戶入池；2330 的外資成立。"""
+    inputs = compute_inputs()
+    foreign = inputs["foreign"].copy()
+    foreign.loc[foreign["stock_id"] == "1101", "foreign_pct"] = 10.0
+    holders = _holders([(stock, day, 7.0 + 0.5 * k) for stock in ("1101", "2330")
+                        for k, day in enumerate(HOLDERS_WEEKS)])
+    params = {**inputs["params"], "watch_holders_weeks": 5, "watch_holders_rises": 4, "watch_holders_enabled": enabled}
+    result = pool.compute(**{**inputs, "foreign": foreign, "holders": holders, "params": params})
+    return result.pool.set_index("stock_id")
+
+
+def test_enabled_holders_alone_put_a_stock_in_the_pool():
+    rows = _compute_with_holders(True)
+    assert (rows.loc["1101", "foreign_status"], rows.loc["1101", "margin_status"]) == (pool.FAIL, pool.NO_DATA)
+    assert (rows.loc["1101", "holders_status"], rows.loc["1101", "holders_rises"]) == (pool.PASS, 4)
+    assert rows.loc["1101", "b1_passed"] == 1
+
+
+def test_paused_holders_do_not_count_toward_b1_but_other_items_still_do():
+    rows = _compute_with_holders(False)
+    assert "1101" not in rows.index
+    assert (rows.loc["2330", "foreign_status"], rows.loc["2330", "b1_passed"]) == (pool.PASS, 1)
+    assert (rows.loc["2330", "holders_status"], rows.loc["2330", "holders_reason"]) == (pool.NO_DATA, PAUSED_REASON)
+    assert rows.loc["2330", ["holders_pct", "holders_rises"]].isna().all()
+
+
+def test_paused_holders_item_reports_every_stock_as_no_data():
+    params = {**PARAMS, "watch_holders_enabled": False}
+    out = pool.holders_item(pool.holders_series(HOLDERS, params), "2026-12-02", HOLDER_STOCKS, params)
+    assert set(out["holders_status"]) == {pool.NO_DATA} and set(out["holders_reason"]) == {PAUSED_REASON}
+    assert out[["holders_pct", "holders_rises"]].isna().all(axis=None)
+
+
+def test_settings_pause_the_holders_condition():
+    assert SCREENING_PARAMS["watch_holders_enabled"] is False
 
 
 def test_b1_passes_when_any_item_passes():

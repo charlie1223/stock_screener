@@ -10,6 +10,8 @@ PARAMS = {
     "watch_recent_days": 2, "watch_foreign_min_rise": 2.0,
     "watch_margin_min_base": 100.0, "watch_margin_min_rise_pct": 30.0, "watch_margin_near_high": 0.95,
     "watch_holders_levels": [12, 13, 14, 15], "watch_holders_weeks": 3, "watch_holders_rises": 2,
+    # 大戶開關：既有的大戶測試鎖定打開時的行為；暫停時的行為在 test_pool_b1.py 另外測
+    "watch_holders_enabled": True,
     "watch_holders_max_gap_days": 10, "holders_max_age_days": 21, "watch_contrarian_days": 2,
     "watch_pullback_high_days": 5, "watch_pullback_peak_before": 2, "watch_pullback_peak_after": 1,
     "watch_pullback_burst_avg_days": 3, "watch_pullback_burst_ratio": 2.0, "watch_pullback_near_high_days": 2,

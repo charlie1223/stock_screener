@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html><body>
+<form action="/portal/zh/smWeb/qryStock" method="post" name="form1" id="form1" >
+<input type="hidden" name="SYNCHRONIZER_TOKEN" value="token-from-fixture" id="SYNCHRONIZER_TOKEN" />
+<input type="hidden" name="SYNCHRONIZER_URI" value="/portal/zh/smWeb/qryStock" id="SYNCHRONIZER_URI" />
+            <input type="hidden" name="method" value="submit" id="method" />
+                <input type="hidden" name="firDate" value="20261218" id="firDate" />
+            <table width="100%" style="max-width: 700px;margin: auto;">
+                <tr>
+                    <td width="150">
+                        <label for="scaDate">資料日期</label>
+                    </td>
+                    <td width="550">
+                        <select name="scaDate" id="scaDate">
+                                <option value="20261218" selected>20261218</option>
+                                <option value="20261211" >20261211</option>
+                                <option value="20260605" >20260605</option>
+                                <option value="20251226" >20251226</option>
+                        </select>
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <input type="radio" name="sqlMethod" id="sqlStockNo" value="StockNo" checked>
+                        <label for="sqlStockNo">證券代號</label>
+                    </td>
+                    <td>
+                        <label for="StockNo" class="show-for-sr">請輸入證券代號</label>
+                        <input type="text" name="stockNo" id="StockNo" value="9999" placeholder="請輸入證券代號"/>
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <input type="radio" name="sqlMethod" id="sqlStockName" value="StockName" >
+                        <label for="sqlStockName">證券名稱</label>
+                    </td>
+                    <td>
+                        <label for="StockName" class="show-for-sr">請輸入證券名稱</label>
+                        <input type="text" name="stockName" id="StockName" value="" placeholder="請輸入證券名稱">
+                    </td>
+                </tr>
+                <tr>
+                    <td colspan="2"><input type="submit" value="查詢"></td>
+                </tr>
+            </table>
+        </form>
+    </div>
+        <div>
+            <p>
+                證券代號：
+                <br>
+                證券名稱：
+            </p>
+            <span class="font" style="font-size: 0.813em;">資料日期：</span>
+        </div>
+        <div class="table-frame securities-overview m-t-20">
+            <div class="table-responsive" style="max-height:100%;">
+                <table class="table">
+                    <thead>
+                    <tr>
+                        <th>序</th>
+                        <th>持股/單位數分級</th>
+                        <th>人數</th>
+                        <th>股數/單位數</th>
+                        <th>占集保庫存數比例 (%)</th>
+                    </tr>
+                    </thead>
+                    <tr>
+                        <td align="center" colspan="5"><span class="font" style="color: #ff0000;">查無此資料</span></td>
+                    </tr>
+                </table>
+            </div>
+        </div>
+</body></html>

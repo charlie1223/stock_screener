@@ -108,7 +108,8 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `screener/data/providers/base.py` | 例外類別（`ProviderError`、`NoDataError`、`FormatError`）、`HttpClient`（同主機請求間隔、重試） | 無 |
 | `screener/data/providers/twse.py` | 證交所：日K、三大法人、融資、全市場融資合計、外資持股、本益比、外資現貨買賣超、除權息事件（`fetch_exright_events`）、減資事件（`fetch_reduction_events`） | `base.py`、`schema.py` |
 | `screener/data/providers/tpex.py` | 櫃買中心：日K、三大法人、融資、全市場融資合計、本益比、外資持股（可指定日期的 `fetch_foreign_holding_dated`；只給最新一天的 `fetch_foreign_holding` 保留但不再排入同步）、除權息事件（`fetch_exright_events`） | `base.py`、`schema.py` |
-| `screener/data/providers/tdcc.py` | 集保：股權分散表（只有最新一週） | `base.py`、`schema.py` |
+| `screener/data/providers/tdcc.py` | 集保：股權分散表。每天同步用的 opendata 只有最新一週；歷史週資料從查詢頁抓（`HoldersQuery`） | `base.py`、`schema.py` |
+| `screener/data/holders_backfill.py` | 集保歷史週資料回補（手動執行，不在排程裡；命令列 `scripts/backfill_holders.py`） | `providers/base.py`、`store.py` |
 | `screener/data/providers/taifex.py` | 期交所：外資台指期未平倉淨額 | `base.py`、`schema.py` |
 | `screener/data/providers/fundamentals.py` | 月營收、公司清單與產業別、發行股數 | `base.py`、`schema.py` |
 | `screener/data/providers/realtime.py` | `fetch_quotes()`：mis 盤中即時報價 | `base.py`、`schema.py` |
@@ -166,7 +167,7 @@ venv/bin/python -m screener.cli sync                # 只補資料庫
 | `institutional` | date, stock_id | 外資（不含外資自營商）、投信、自營商（自行買賣＋避險）、三大法人合計買賣超（張） | 證交所 T86、櫃買 insti/dailyTrade | 每交易日（60 日） |
 | `margin` | date, stock_id | 融資前日餘額、今日餘額、限額（張） | 證交所 MI_MARGN、櫃買 margin/balance | 每交易日（250 日） |
 | `foreign_holding` | date, stock_id | 外資持股比例（%） | 證交所 MI_QFIIS、櫃買 `3insti/qfii/qfii_result.php`（帶日期） | 每交易日（250 日） |
-| `holders_weekly` | date, stock_id, level | 集保持股分級的人數、股數、占比；第 15 級是 1,000,001 股以上 | 集保 opendata | 最新一份（每週更新） |
+| `holders_weekly` | date, stock_id, level | 集保持股分級的人數、股數、占比；第 15 級是 1,000,001 股以上 | 集保 opendata；歷史週由查詢頁回補 | 同步每次取最新一份（每週更新）；歷史週手動回補 |
 | `revenue_monthly` | year_month, stock_id | 當月營收、去年同月營收（千元）、年增率（%） | 證交所與櫃買 OpenAPI | 最新一份（每月更新） |
 | `valuation` | date, stock_id | 交易所公布的本益比、收盤價（櫃買報表沒有收盤價，留空，讀取時以同日日K補上） | 證交所 BWIBBU_d、櫃買 peQryDate | 每交易日（5 日） |
 | `stock_info` | stock_id | 名稱、market、產業、發行股數（股）、更新日 | 證交所 ISIN 一覽表、證交所與櫃買 OpenAPI | 最新一份 |
@@ -779,6 +780,20 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 **集保（`tdcc.py`）**
 - 只提供最新一週、不接受日期參數（`tdcc.py` 的 `fetch_holders` 只帶 `id=1-5`）；代號欄有補空白，例如 `"2330  "`（設計文件 7.2 節；程式以 `clean_id` 去除）。
 - 第 15 級是 1,000,001 股以上，第 16 級是差異數調整，第 17 級是合計（設計文件 7.3 節，以台積電 2026-11-27 的資料核對）。
+
+**集保歷史週資料回補（查詢頁 `https://www.tdcc.com.tw/portal/zh/smWeb/qryStock`，2026-12-24 實測）**
+- 一次查一檔一週。下拉選單有 51 個週（20251226～20261218），網站註明資料只保存一年，太晚補就沒有了。
+- 流程是先 GET 取表單隱藏欄位與 cookie，再 POST。每次回應都換新的 `SYNCHRONIZER_TOKEN`，下一次要帶上一次回應的值。
+- **token 重複使用或失效時，回的是正常版面的「查無此資料」**，和真的沒資料分不出來。`HoldersQuery` 遇到查無一定重開工作階段再查一次，兩次都查無才算。
+- 「序」不是 `level`：沒有差異數調整時整列省略，合計排在 16。程式用分級文字對應，省略時補一列第 16 級（人數、股數、占比都是 0），與 opendata 一致。
+- 差異數調整列：查詢頁寫成負數（`-2,000`、`-0.00`）且**人數空白**；opendata 寫正的數量。程式取負號對齊股數與占比；人數存空值，這是回補資料和 opendata 唯一對不上的欄位（觀察池只用第 12～15 級，不受影響）。
+- 回應裡的證券代號與資料日期（民國年）和查詢的不符時丟 `FormatError`。
+- 執行（`--store` 必填，沒有預設值）：
+  `venv/bin/python scripts/backfill_holders.py --store <資料庫> --stocks-file <一行一個代號> [--weeks N] [--delay 1.0] [--until HH:MM] [--limit N] [--state <檔>]`
+  - 資料庫已有的（代號、日期）跳過；查無的記在狀態檔（預設 `<資料庫檔>.holders-backfill.json`），下次也跳過。想重查就刪掉狀態檔。
+  - `--until` 是下一次出現的 HH:MM。`--limit` 是 HTTP 請求數，每筆開始前檢查，可能多出幾次。
+  - 單筆失敗記下後繼續，下次執行會再查；連續失敗 20 次中止，結束碼 1。
+  - 間隔 1 秒時，一筆約 1 秒多；3,000 檔 × 51 週約 15 萬筆，需要 40 小時以上，要分次跑或只補需要的股票。
 
 **期交所（`taifex.py`）**
 - 回應是 HTML 表格，多層欄位；「臺股期貨／外資」列的未平倉多空淨額口數在第 13 欄（從 0 起算）。

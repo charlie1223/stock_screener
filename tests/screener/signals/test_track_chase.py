@@ -373,6 +373,40 @@ def test_return_is_blank_when_the_pick_day_bar_is_missing():
     assert (row["return_pct"], row["entry_price"], row["level"]) == (None, 100.0, HOLD)
 
 
+def _yesterday_bar_missing(**overrides):
+    """今天除權息（係數 0.95），這一檔昨天的正式日線沒入庫：最後一根是前天，日曆仍有昨天。"""
+    bars = make_bars([100.0] * 30)
+    dates = _dates(bars)
+    return dates, dict(bars=bars.iloc[:-1], calendar=dates, today={"1101": 95.0}, factors=pd.Series({"1101": 0.95}),
+                       session_date="2026-02-16", **overrides)
+
+
+def test_return_is_blank_when_yesterdays_pick_has_no_official_bar():
+    """昨天選出、昨天那一根還沒入庫、今天除權息：名單價沒有乘今天的係數，不能拿來算（會變成 −5%）。"""
+    dates, arguments = _yesterday_bar_missing()
+    row = _only(run_build(picks=[make_pick(dates[-1], price=100.0)], **arguments))
+    assert (row["return_pct"], row["entry_price"], row["last_price"], row["level"]) == (None, 100.0, 95.0, HOLD)
+
+
+def test_return_is_blank_when_an_earlier_pick_has_no_official_bar_at_all():
+    bars = make_bars([100.0] * 30, stock_id="1102")
+    row = _only(run_build(bars, picks=[make_pick(_dates(bars)[-1], price=100.0)], today={"1101": 95.0}))
+    assert (row["return_pct"], row["last_price"]) == (None, 95.0)
+
+
+def test_return_of_todays_pick_uses_the_list_price_even_with_a_factor():
+    """今天才選出：名單價就是今天的價格基準，不乘係數。"""
+    _, arguments = _yesterday_bar_missing()
+    row = _only(run_build(picks=[make_pick(arguments["session_date"], price=100.0)], **arguments))
+    assert (row["return_pct"], row["entry_date"]) == (-5.0, "2026-02-16")
+
+
+def test_return_with_an_official_pick_day_bar_applies_todays_factor():
+    dates, arguments = _yesterday_bar_missing()
+    row = _only(run_build(picks=[make_pick(dates[-2], price=100.0)], **arguments))
+    assert row["return_pct"] == 0.0
+
+
 def test_bars_without_adj_factor_raise():
     bars = rising()
     assert "adj_factor" not in bars.columns

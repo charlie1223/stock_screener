@@ -200,7 +200,8 @@ def _row(series: _Series, *, kind: str, stock_id: str, name, market, entry_date:
             "reasons": reasons, "conditions": None if level == SUSPECT else _conditions(series.last)}
 
 
-def _chase_row(episode: Episode, series: _Series, days_held: int, params: dict, max_move_pct: float) -> dict:
+def _chase_row(episode: Episode, series: _Series, session_date: str, days_held: int, params: dict,
+               max_move_pct: float) -> dict:
     pick, last = episode.pick, series.last
     level, exit_since, provisional = HOLD, None, False
     if _is_suspect(series.merged, pick.session_date, params, max_move_pct):
@@ -223,7 +224,7 @@ def _chase_row(episode: Episode, series: _Series, days_held: int, params: dict, 
     entry_bar = _bar_on(series, pick.session_date)
     if pick.price is not None and entry_bar is not None:
         entry_adj = pick.price * float(entry_bar["adj_factor"])
-    elif not series.official.empty and pick.session_date < series.official["date"].iloc[-1]:
+    elif pick.session_date != session_date:
         entry_adj = None        # 選股日缺正式日線：查不到還原係數。今天才選出的還沒有正式日線，名單價就是今天的基準
     return _row(series, kind=CHASE, stock_id=pick.stock_id, name=pick.stock_name, market=pick.market,
                 entry_date=pick.session_date, entry_price=pick.price, entry_adj=entry_adj, days_held=days_held,
@@ -318,7 +319,7 @@ def build(*, picks: list[Pick], pool: pd.DataFrame, excluded: pd.DataFrame, hist
     for stock_id, episode in latest.items():
         days_held = session_position - _position(calendar, episode.pick.session_date)
         if days_held <= params["signal_track_days"] and (series := series_of(stock_id)) is not None:
-            rows.append(_chase_row(episode, series, days_held, params, max_move_pct))
+            rows.append(_chase_row(episode, series, session_date, days_held, params, max_move_pct))
 
     common = {"session_position": session_position, "calendar": calendar, "params": params,
               "max_move_pct": max_move_pct}

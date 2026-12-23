@@ -96,6 +96,7 @@ def test_card_of_an_older_day_says_the_link_goes_to_the_latest_page(tmp_path):
 
 STALE_NOTE = "上櫃日K過期，這個市場的股票不計入"
 STALE_LINES = f'<p class="notice">{STALE_NOTE}</p>\n<p class="notice">日K過期的市場：上櫃</p>'
+CHASE_STALE_LINE = '<p class="notice">日K過期的市場：上櫃。這些市場的右側選股今天不判斷，標成資料異常</p>'
 
 
 def _site_with_watch(tmp_path, latest, previous=None, signals=None):
@@ -115,7 +116,8 @@ def test_stale_market_of_the_latest_day_is_stated_in_both_sections(tmp_path):
     site = _site_with_watch(tmp_path, watch_document(stale_markets=["TPEX"], notes=[STALE_NOTE]))
     html = _read(site, "signals.html")
     chase, pool = html.index("<h2>右側選股</h2>"), html.index("<h2>觀察池</h2>")
-    assert STALE_LINES in html[chase:pool] and STALE_LINES in html[pool:] and html.count("日K過期的市場") == 2
+    assert CHASE_STALE_LINE in html[chase:pool] and STALE_NOTE not in html[chase:pool]    # 右側選股照樣列出，不能說「不計入」
+    assert STALE_LINES in html[pool:] and html.count("日K過期的市場") == 2
     assert STALE_LINES in _read(site, "d/20261204/watch.html")                      # 和觀察池頁同樣的句子
 
 

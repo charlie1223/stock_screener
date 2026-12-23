@@ -19,7 +19,9 @@
 {% else %}
 {% for section in sections %}
 <h2>{{ section.label }}</h2>
-{% if stale %}
+{% if stale and section.kind == "chase" %}
+<p class="notice">日K過期的市場：{{ stale | join("、") }}。這些市場的右側選股今天不判斷，標成資料異常</p>
+{% elif stale %}
 {{ m.watch_notices(notes, stale) }}
 {% endif %}
 {% for card in section.cards %}

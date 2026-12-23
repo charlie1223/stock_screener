@@ -21,6 +21,19 @@ def _to_sql_value(value):
     return value.item() if hasattr(value, "item") else value
 
 
+def read_holders_readonly(path: Path | str) -> pd.DataFrame:
+    """以唯讀方式讀另一個資料庫的 holders_weekly（不建表、不寫入；來源可能正被別的程式寫入）。"""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到來源資料庫：{path}")
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    try:
+        columns = ", ".join(TABLES["holders_weekly"]["columns"])
+        return pd.read_sql_query(f"SELECT {columns} FROM holders_weekly", connection)
+    finally:
+        connection.close()
+
+
 class Store:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -96,6 +109,21 @@ class Store:
         if stock_ids is not None:
             df = df[df["stock_id"].isin(set(stock_ids))].reset_index(drop=True)
         return df
+
+    def holder_keys(self) -> set[tuple[str, str]]:
+        """holders_weekly 裡已有的（代號、日期）。"""
+        return set(self._conn.execute("SELECT DISTINCT stock_id, date FROM holders_weekly").fetchall())
+
+    def insert_missing(self, table: str, df: pd.DataFrame) -> int:
+        """只寫入主鍵還不存在的列，已有的列完全不動。回傳實際寫入的列數。df 要有該表全部欄位。"""
+        columns = list(TABLES[table]["columns"])
+        rows = [tuple(_to_sql_value(v) for v in r) for r in df[columns].itertuples(index=False, name=None)]
+        sql = (f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)}) "
+               f"ON CONFLICT ({', '.join(TABLES[table]['pk'])}) DO NOTHING")
+        before = self._conn.total_changes
+        with self._conn:
+            self._conn.executemany(sql, rows)
+        return self._conn.total_changes - before
 
     def dates(self, table: str, date_column: str = "date") -> list[str]:
         cursor = self._conn.execute(f"SELECT DISTINCT {date_column} FROM {table} ORDER BY {date_column}")

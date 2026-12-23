@@ -2,6 +2,7 @@
 
     venv/bin/python scripts/backfill_holders.py --store <資料庫> --stocks 2330,6245 --weeks 3
     venv/bin/python scripts/backfill_holders.py --store <資料庫> --stocks-file ids.txt --until 13:00
+    venv/bin/python scripts/backfill_holders.py --store <資料庫> --copy-from <暫存資料庫>   # 不連網，只搬目標缺的
 
 --store 必填，沒有預設值，避免誤寫正式資料庫。
 """
@@ -29,6 +30,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--stocks", help="股票代號，逗號分隔")
     source.add_argument("--stocks-file", type=Path, help="股票代號檔，一行一個")
+    source.add_argument("--copy-from", type=Path, help="不查詢，把這個資料庫裡目標缺的週資料搬進 --store")
     parser.add_argument("--weeks", type=int, help="最近幾週（預設全部可查的週）")
     parser.add_argument("--delay", type=float, default=1.0, help="每次請求間隔秒數（預設 1.0）")
     parser.add_argument("--until", help="到這個時間（HH:MM，下一次出現的那個）就收工")
@@ -55,8 +57,23 @@ def next_time(text: str, now: datetime) -> datetime:
     return target if target > now else target + timedelta(days=1)
 
 
+def copy_from(source: Path, target: Path) -> int:
+    if not source.is_file():  # 先檢查，來源打錯時不要建出空的目標檔
+        print(f"找不到來源資料庫：{source}", file=sys.stderr)
+        return 1
+    store = Store(target)
+    try:
+        result = holders_backfill.copy_holders(store, source)
+    finally:
+        store.close()
+    print(f"搬入 {result.pairs} 筆（代號、日期）、{result.rows} 列；目標已有而跳過 {result.skipped} 筆")
+    return 0
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.copy_from:
+        return copy_from(args.copy_from, args.store)
     stocks = load_stocks(args.stocks, args.stocks_file)
     stop_at = next_time(args.until, datetime.now()) if args.until else None
     if stop_at:

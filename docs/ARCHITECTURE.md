@@ -790,6 +790,9 @@ def fetch_quotes(client, stocks: pd.DataFrame, batch_size: int = 100) -> Quotes
 - 回應裡的證券代號與資料日期（民國年）和查詢的不符時丟 `FormatError`。
 - 執行（`--store` 必填，沒有預設值）：
   `venv/bin/python scripts/backfill_holders.py --store <資料庫> --stocks-file <一行一個代號> [--weeks N] [--delay 1.0] [--until HH:MM] [--limit N] [--state <檔>]`
+  - 寫入前只寫還不存在的列：回補期間每日同步寫進同一週的資料不會被蓋掉（算跳過）。
+  - 網站異常時可能對所有查詢都回「查無此資料」，所以查無的結果先暫存，後面查到資料或探測通過才寫進狀態檔。連續查無 10 筆時（以及收工時還有未確認的）探測 2330 的最新一週；查不到就丟掉這一批、算成失敗並中止（結束碼 1）。新上市股連續幾十週查無是正常的，探測通過就照記。
+  - 搬運（不連網）：`scripts/backfill_holders.py --store <目標> --copy-from <來源資料庫>`，把目標缺的（代號、日期）整批寫入，已有的不覆蓋，重跑搬 0 筆。來源以唯讀開啟；與 `--stocks`／`--stocks-file` 互斥。用途是先抓到暫存資料庫，確認後再搬進正式資料庫。查無的狀態檔不會跟著搬。
   - 資料庫已有的（代號、日期）跳過；查無的記在狀態檔（預設 `<資料庫檔>.holders-backfill.json`），下次也跳過。想重查就刪掉狀態檔。
   - `--until` 是下一次出現的 HH:MM。`--limit` 是 HTTP 請求數，每筆開始前檢查，可能多出幾次。
   - 單筆失敗記下後繼續，下次執行會再查；連續失敗 20 次中止，結束碼 1。

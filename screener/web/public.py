@@ -68,6 +68,7 @@ CONDITION_STATES = ("broken", "ok", "unknown")
 QUOTE_STATES = ("official", "after_close", "intraday", "stale")
 CONDITION_KEYS = {"ma": ("value",), "swing": ("date", "value"), "burst": ("date", "value")}
 MAX_REASONS, MAX_REASON_LENGTH, MAX_NAME_LENGTH = 12, 200, 40
+MA_LINES = 5                 # ma_above 最多幾條：值要與 screener/watch/author_notes.py 的 NOTE_MA_DAYS 條數一致
 STOCK_ID = re.compile(r"[0-9A-Za-z]{1,10}")
 ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # 原因文字只收程式固定句型會用到的字元：中日韓文字、英數、空白與下列標點。「/」「.」「,」只能夾在兩個數字中間
@@ -106,8 +107,11 @@ def _pick(mapping, keys) -> dict:
     return {key: _scalar(mapping.get(key)) for key in keys}
 
 
-def _records(items, keys) -> list[dict]:
-    return [_pick(item, keys) for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+def _records(items, keys, extra: Callable[[dict], dict] = lambda item: {}) -> list[dict]:
+    """清單裡每個物件留下 keys，再併上 extra 從原物件算出的欄位；不是清單或不是物件的部分丟掉。"""
+    if not isinstance(items, list):
+        return []
+    return [{**_pick(item, keys), **extra(item)} for item in items if isinstance(item, dict)]
 
 
 def _rows(rows, columns) -> list[dict]:
@@ -184,6 +188,11 @@ def _handover(item: dict) -> dict:
     return {"handover_date": day, "handover_drop": drop}
 
 
+def _ma_above(value):
+    number = _integer(value)
+    return number if number is not None and 0 <= number <= MA_LINES else None
+
+
 def public_watch(block: Block) -> dict:
     """觀察池：摘要、池子（POOL_KEYS，真假值統一成布林）、剔除、候選；不留 params 與 history。
     described 表示這份檔案的版本有沒有描述欄位；舊檔那些欄位一律是 None。"""
@@ -198,7 +207,7 @@ def public_watch(block: Block) -> dict:
             row = _pick(item, POOL_KEYS)
             row.update({key: _truth(item.get(key)) for key in POOL_TRUTH_KEYS})
             row["today_reasons"] = _texts(item.get("today_reasons"))
-            row.update(_handover(item), ma_above=_integer(item.get("ma_above")))
+            row.update(_handover(item), ma_above=_ma_above(item.get("ma_above")))
             pool.append(row)
     excluded = []
     for item in document.get("excluded") or []:
@@ -207,15 +216,12 @@ def public_watch(block: Block) -> dict:
             row["reasons"] = _texts(item.get("reasons"))
             row.update(_handover(item))
             excluded.append(row)
-    candidates = document.get("candidates")
-    candidates = [{**_pick(item, CANDIDATE_KEYS), **_handover(item)} for item in candidates
-                  if isinstance(item, dict)] if isinstance(candidates, list) else []
     return {
         "status": OK, "session_date": _scalar(document.get("session_date")),
         "reference_day": _scalar(document.get("reference_day")), "intraday": document.get("intraday") is True,
         "stale_markets": _texts(document.get("stale_markets")), "notes": _texts(document.get("notes")),
         "counts": _pick(document.get("counts"), WATCH_COUNT_KEYS), "pool": pool, "excluded": excluded,
-        "candidates": candidates,
+        "candidates": _records(document.get("candidates"), CANDIDATE_KEYS, _handover),
         "described": (_integer(document.get("schema_version")) or 0) >= WATCH_NOTES_VERSION,
     }
 

@@ -1,6 +1,8 @@
 """public.py：只有允許清單上的欄位會進到網頁；不該公開的東西一律拿掉。"""
 import json
 
+import pytest
+
 from screener.web import load, public
 from screener.web.load import Block
 from tests.screener.web.helpers import (DAY, SECRET, env_item, market_env_document, old_watch_document, pool_row,
@@ -141,6 +143,12 @@ def test_misshapen_notes_are_dropped():
     assert [watch["pool"][0][key] for key in NEW_KEYS] == [None] * 5
     for name in ("excluded", "candidates"):
         assert (watch[name][0]["handover_date"], watch[name][0]["handover_drop"]) == (None, None)
+
+
+@pytest.mark.parametrize("value, expected", [(-1, None), (0, 0), (5, 5), (6, None), (99, None)])
+def test_ma_above_outside_the_number_of_lines_is_dropped(value, expected):
+    watch = _watch(watch_document(pool=[pool_row(ma_above=value)]))
+    assert watch["pool"][0]["ma_above"] == expected
 
 
 def test_blocks_that_are_not_ok_keep_only_status_and_an_integer_version(tmp_path):

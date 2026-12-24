@@ -193,9 +193,8 @@ def old_watch_document(pool: list[dict] | None = None, **overrides) -> dict:
     document = watch_document(pool, **overrides)
     document["schema_version"] = 3
     for name in ("pool", "excluded", "candidates"):
-        for row in document[name]:
-            for key in ("handover_date", "handover_drop", "quiet", "warm", "ma_above"):
-                row.pop(key, None)
+        added = ("handover_date", "handover_drop", "quiet", "warm", "ma_above")
+        document[name] = [{key: value for key, value in row.items() if key not in added} for row in document[name]]
     return document
 
 

@@ -72,6 +72,22 @@ def test_query_unknown_format_raises(page_6245, old, new):
         tdcc.parse_holders_query(page_6245.replace(old, new), "6245", "2026-06-05")
 
 
+@pytest.mark.parametrize("bad", ["20260112年11月06日", "115年13月05日", "115年02月30日"])
+def test_query_unreadable_answer_date_raises_format_error(page_6245, bad):
+    # 2026-12-25 04:02 實際遇到：網站回「資料日期：20260112年11月06日」，整輪回補因 ValueError 中止
+    page = page_6245.replace("資料日期：115年06月05日", f"資料日期：{bad}")
+    assert page != page_6245
+    with pytest.raises(FormatError, match="資料日期"):
+        tdcc.parse_holders_query(page, "6245", "2026-06-05")
+
+
+def test_session_counts_unreadable_answer_date_as_provider_error(page_6245):
+    page = page_6245.replace("資料日期：115年06月05日", "資料日期：20260112年11月06日")
+    query, _ = _query(page_6245, page)
+    with pytest.raises(ProviderError):
+        query.query("6245", "2026-06-05")
+
+
 @pytest.mark.parametrize("stock_id,date", [("2330", "2026-06-05"), ("6245", "2026-06-12")])
 def test_query_answer_for_another_stock_or_week_raises(page_6245, stock_id, date):
     with pytest.raises(FormatError, match="不符"):

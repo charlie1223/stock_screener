@@ -125,7 +125,12 @@ def parse_holders_query(html: str, stock_id: str, date: str) -> pd.DataFrame:
     answered_date = re.search(r"資料日期：\s*(\d+年\d+月\d+日)", html)
     if not answered_id or not answered_date:
         raise FormatError(f"{QUERY_SOURCE}：結果缺少證券代號或資料日期")
-    answered = (answered_id.group(1), roc_to_iso(answered_date.group(1)))
+    try:
+        answered = (answered_id.group(1), roc_to_iso(answered_date.group(1)))
+    except ValueError:
+        # 網站偶爾回格式錯亂的日期（2026-12-25 實測「20260112年11月06日」）：算這一筆失敗，之後重查
+        raise FormatError(
+            f"{QUERY_SOURCE}：資料日期無法辨識 {answered_date.group(1)!r}（{stock_id} {date}）") from None
     if answered != (stock_id, date):
         raise FormatError(f"{QUERY_SOURCE}：回應的 {answered} 與查詢的 {(stock_id, date)} 不符")
 

@@ -1058,7 +1058,7 @@ def test_watch_command_writes_pool_files_without_screening(tmp_path, sample_db, 
     assert _files(out) == ["20261202/signals.csv", "20261202/signals.json",
                            "20261202/watch_pool.csv", "20261202/watch_pool.json"]
     document = json.loads((out / "20261202" / "watch_pool.json").read_text(encoding="utf-8"))
-    assert document["schema_version"] == 3 and document["session_date"] == EQ_SESSION and document["intraday"] is True
+    assert document["schema_version"] == 4 and document["session_date"] == EQ_SESSION and document["intraday"] is True
     assert "b2" not in document["counts"]
     printed = capsys.readouterr().out
     assert "觀察池（A＋B1 入池" in printed and "觀察池已儲存至" in printed and "步驟 1：" not in printed

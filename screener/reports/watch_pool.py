@@ -10,17 +10,22 @@ from pathlib import Path
 import pandas as pd
 
 from screener.reports.run_record import to_jsonable
+from screener.watch.author_notes import NOTE_MA_DAYS
 from screener.watch.pool import B1_LABELS, NO_DATA, NEAR_60, PASS, POOL_COLUMNS, SHORT_MA_DAYS, WatchResult
 
-SCHEMA_VERSION = 3                 # 2：連續確認（池中三欄、candidates、counts.candidates）；3：B2 改成回檔狀況欄位、counts 拿掉 b2
+# 2：連續確認（池中三欄、candidates、counts.candidates）；3：B2 改成回檔狀況欄位、counts 拿掉 b2；
+# 4：多了疑似外資換手、量縮價穩、量增溫、站上幾條均線；候選與剔除多了疑似外資換手
+SCHEMA_VERSION = 4
 WATCH_JSON = "watch_pool.json"
 WATCH_CSV = "watch_pool.csv"
 TITLE = "觀察池（A＋B1 入池，附回檔狀況，不影響選股）"
+AUTHOR_NOTE = "以下是作者會看的現象，只是描述。用歷史資料檢驗，看不出出現之後報酬有差別。"
+NOTE_LABEL = "作者會看的現象"
 STATUS_TEXT = {PASS: "成立", "fail": "不成立", NO_DATA: "資料不足"}
 CSV_COLUMNS = ["status", *POOL_COLUMNS, "pass_days", "reasons"]
 # 整數欄：有缺值（資料不足、剔除列）時 pandas 會變成浮點，輸出前轉回可為空的整數，CSV 不寫成 3.0、JSON 不寫成 3.0
 INTEGER_COLUMNS = ["pool_days", "b1_passed", "foreign_up_weeks", "margin_up_weeks", "holders_rises", "fail_days",
-                   "pass_days", "days_since_high", "days_since_low", "above_short_ma"]
+                   "pass_days", "days_since_high", "days_since_low", "above_short_ma", "ma_above"]
 IN_POOL, EXITED, CANDIDATE = "池中", "剔除", "候選"
 
 
@@ -63,6 +68,31 @@ def _pullback_text(row) -> str:
     return f"回檔：{'｜'.join(parts)}"
 
 
+def handover_text(row) -> str | None:
+    """疑似外資換手的一句描述；沒有事件時是 None。"""
+    if _missing(row["handover_date"]):
+        return None
+    return f"疑似外資換手（{_month_day(row['handover_date'])}，外資持股少 {row['handover_drop']:.1f} 個百分點）"
+
+
+def note_texts(row) -> list[str]:
+    """池中一檔的「作者會看的現象」，順序固定：換手、量縮價穩、量增溫、站上幾條均線。
+    回檔狀況已寫出資料不足的原因時（pullback_reason 有值），這裡不再重複寫資料不足。"""
+    handover = handover_text(row)
+    texts = [] if handover is None else [handover]
+    explained = not _missing(row["pullback_reason"])
+    for key, label, unknown in (("quiet", "量縮價穩", "量縮價穩資料不足"), ("warm", "量增溫且站上均線", "量增溫資料不足")):
+        if _missing(row[key]):
+            if not explained:
+                texts.append(unknown)
+        elif bool(row[key]):
+            texts.append(label)
+    if not _missing(row["ma_above"]):
+        days = "、".join(str(day) for day in NOTE_MA_DAYS)
+        texts.append(f"站上 {days} 日線中的 {int(row['ma_above'])} 條")
+    return texts
+
+
 def _flag_text(flag: str, on) -> str | None:
     """標示成立時顯示標示名稱，資料不足（None 或 NaN）時顯示「…資料不足」，不成立時不顯示。"""
     if _missing(on):
@@ -85,15 +115,24 @@ def _stock_line(row) -> str:
     items = "；".join(_item_text(row, item) for item in B1_LABELS)
     tail = f"｜{'、'.join(flags)}" if flags else ""
     text = f"{head}\n    B1：{items}\n    {_pullback_text(row)}{tail}"
+    notes = note_texts(row)
+    if notes:
+        text += f"\n    {NOTE_LABEL}：{'｜'.join(notes)}"
     if not _missing(row.get("today_ok")) and not bool(row["today_ok"]):
         # 在池中但參考日當天條件不成立（還沒連續 watch_exit_days 天，所以沒有出池）
         text += f"\n    今天不成立（第 {int(row['fail_days'])} 天）：{'；'.join(row['today_reasons'] or [])}"
     return text
 
 
+def _candidate_text(row) -> str:
+    handover = handover_text(row)
+    mark = "" if handover is None else f"、{handover}"
+    return f"{row['stock_id']}（連續 {int(row['pass_days'])} 天成立{mark}）"
+
+
 def render_lines(result: WatchResult) -> list[str]:
     """終端機區塊：池子檔數、新進、剔除、候選，再逐檔列出池子（compute 已排好順序：新進、籌碼項數、代號），
-    每檔三行：收盤與入池、B1、回檔狀況。參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
+    每檔依序是收盤與入池、B1、回檔狀況，有描述時再一行「作者會看的現象」。參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
     pool, excluded = result.pool, result.excluded
     timing = "盤中" if result.intraday else "整日"
     lines = [f"  參考日 {result.reference_day or '無'}｜今天 {result.session_date}（{timing}）"]
@@ -104,13 +143,17 @@ def render_lines(result: WatchResult) -> list[str]:
         lines.append(f"  新進：{'、'.join(new)}")
     for _, row in excluded.iterrows():
         name = "" if _missing(row["name"]) else f" {row['name']}"
-        lines.append(f"  剔除 {row['stock_id']}{name}：{'；'.join(row['reasons'])}")
+        handover = handover_text(row)
+        mark = "" if handover is None else f"｜{handover}"
+        lines.append(f"  剔除 {row['stock_id']}{name}：{'；'.join(row['reasons'])}{mark}")
     candidates = result.candidates
     if not candidates.empty:
-        listed = "、".join(f"{row['stock_id']}（連續 {int(row['pass_days'])} 天成立）" for _, row in candidates.iterrows())
+        listed = "、".join(_candidate_text(row) for _, row in candidates.iterrows())
         lines.append(f"  候選 {len(candidates)} 檔（當天成立、還沒入池）：{listed}")
     if pool.empty:
         lines.append("  今天池子是空的")
+    else:
+        lines.append(f"  {AUTHOR_NOTE}")
     lines += [_stock_line(row) for _, row in pool.iterrows()]
     return lines
 
@@ -145,7 +188,8 @@ def csv_frame(result: WatchResult) -> pd.DataFrame:
                                   lambda reasons: "；".join(reasons) if isinstance(reasons, list) else None))
     candidates = result.candidates.assign(status=CANDIDATE)
     excluded = result.excluded.assign(status=EXITED, reasons=result.excluded["reasons"].map("；".join))
-    frames = [frame for frame in (pool, candidates, excluded) if not frame.empty]
+    # 有事件的表這欄是浮點、全部沒事件的表是全空的 object 欄，直接合併 pandas 會警告，先統一成浮點
+    frames = [frame.astype({"handover_drop": float}) for frame in (pool, candidates, excluded) if not frame.empty]
     if not frames:
         return pd.DataFrame(columns=CSV_COLUMNS)
     return _with_integers(pd.concat(frames, ignore_index=True).reindex(columns=CSV_COLUMNS))

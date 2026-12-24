@@ -40,7 +40,7 @@ def test_render_lines_for_an_empty_pool():
 def test_write_watch_pool_json_and_csv(tmp_path):
     json_path, csv_path = watch_pool.write_watch_pool(_result(), PARAMS_VALUE, tmp_path / "20261203")
     document = json.loads(json_path.read_text(encoding="utf-8"))
-    assert document["schema_version"] == 3
+    assert document["schema_version"] == 4
     assert (document["session_date"], document["reference_day"], document["intraday"]) == ("2026-12-03", "2026-12-02", False)
     assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "candidates": 0}
     assert all("b2" not in row and "b2_reason" not in row for row in document["pool"])
@@ -127,7 +127,7 @@ def test_render_lines_pullback_parts_without_data():
 
 def test_title_and_schema_version():
     assert watch_pool.TITLE == "觀察池（A＋B1 入池，附回檔狀況，不影響選股）"
-    assert watch_pool.SCHEMA_VERSION == 3
+    assert watch_pool.SCHEMA_VERSION == 4
 
 
 def test_render_lines_marks_labels_without_data():
@@ -239,7 +239,7 @@ def test_a_pool_with_a_pullback_description_goes_through_every_output(tmp_path):
     json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
     document = json.loads(json_path.read_text(encoding="utf-8"))
     # 剔除仍是 1102（成交金額）、1216（防呆）、2317（A 不成立），與原本的 fixture 相同
-    assert document["schema_version"] == 3
+    assert document["schema_version"] == 4
     assert document["counts"] == {"pool": 2, "new": 1, "excluded": 3, "candidates": 0}
     item = {entry["stock_id"]: entry for entry in document["pool"]}["1101"]
     assert set(pool.PULLBACK_COLUMNS) <= set(item) and "b2" not in item
@@ -294,3 +294,55 @@ def test_holders_rises_is_an_integer_in_csv_and_json(tmp_path):
     assert document["2330"]["holders_rises"] is None
     table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
     assert table.loc["1101", "holders_rises"] == "2" and table.loc["2330", "holders_rises"] == ""
+
+
+NOTES = {"handover_date": "2026-05-13", "handover_drop": 10.08, "quiet": True, "warm": True, "ma_above": 4,
+         "pullback_reason": None}
+
+
+def test_note_texts():
+    assert watch_pool.note_texts(NOTES) == [
+        "疑似外資換手（05/13，外資持股少 10.1 個百分點）", "量縮價穩", "量增溫且站上均線",
+        "站上 5、20、60、120、240 日線中的 4 條"]
+    plain = {**NOTES, "handover_date": None, "handover_drop": None, "quiet": False, "warm": False, "ma_above": 0}
+    assert watch_pool.note_texts(plain) == ["站上 5、20、60、120、240 日線中的 0 條"]
+    unknown = {**plain, "quiet": None, "warm": float("nan"), "ma_above": None}
+    assert watch_pool.note_texts(unknown) == ["量縮價穩資料不足", "量增溫資料不足"]
+    assert watch_pool.note_texts({**unknown, "pullback_reason": "今天沒有可用的報價"}) == []    # 原因已寫在回檔那一行
+
+
+def test_render_lines_show_the_notes_as_plain_descriptions():
+    result = _with_pool(_described(), handover_date=["2026-05-13", None], handover_drop=[10.08, None],
+                        quiet=[True, False], warm=[False, False], ma_above=[4, 3])
+    lines = watch_pool.render_lines(result)
+    assert _stock_block(lines, "2330").split("\n")[3] == (
+        "    作者會看的現象：疑似外資換手（05/13，外資持股少 10.1 個百分點）｜量縮價穩｜站上 5、20、60、120、240 日線中的 4 條")
+    assert lines.count(f"  {watch_pool.AUTHOR_NOTE}") == 1
+    assert not any(word in "\n".join(lines) for word in ("買點", "買進", "賣出", "訊號", "建議"))
+    assert "作者會看的現象" not in _stock_block(watch_pool.render_lines(_result()), "1101")     # 沒有報價
+    assert watch_pool.AUTHOR_NOTE not in "\n".join(watch_pool.render_lines(_result(reference_day=None)))
+
+
+def test_render_lines_mark_handover_on_excluded_and_candidates():
+    base = _result()
+    excluded = base.excluded.assign(handover_date=["2026-05-13", None, None], handover_drop=[10.08, None, None])
+    candidates = pd.DataFrame([{"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業",
+                                "pass_days": 1, "handover_date": "2026-05-13", "handover_drop": 10.08}])
+    lines = watch_pool.render_lines(replace(base, excluded=excluded, candidates=candidates))
+    mark = "疑似外資換手（05/13，外資持股少 10.1 個百分點）"
+    assert f"  剔除 1102：3 日平均成交金額 1,000 萬元，低於 2,000 萬元｜{mark}" in lines
+    assert f"  候選 1 檔（當天成立、還沒入池）：2330（連續 1 天成立、{mark}）" in lines
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")   # 池子有換手、剔除沒有時，合併 CSV 不可出現 pandas 警告
+def test_new_columns_are_written_with_plain_types(tmp_path):
+    result = _with_pool(_described(), handover_date=["2026-05-13", None], handover_drop=[10.08, None],
+                        quiet=[True, None], warm=[False, None], ma_above=[4, None])
+    json_path, csv_path = watch_pool.write_watch_pool(result, PARAMS_VALUE, tmp_path)
+    keys = ["handover_date", "handover_drop", "quiet", "warm", "ma_above"]
+    first, second = json.loads(json_path.read_text(encoding="utf-8"))["pool"]
+    assert [first[key] for key in keys] == ["2026-05-13", 10.08, True, False, 4] and isinstance(first["ma_above"], int)
+    assert [second[key] for key in keys] == [None] * 5
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    assert table.loc["2330", keys].tolist() == ["2026-05-13", "10.08", "True", "False", "4"]
+    assert table.loc["1101", keys].tolist() == [""] * 5

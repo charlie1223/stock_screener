@@ -78,7 +78,7 @@ def test_json_has_failing_days_and_candidates(tmp_path):
     assert pool_rows["2317"]["today_reasons"] == ["A 不成立（收盤未高於 4 日線）"]
     assert (pool_rows["1101"]["today_ok"], pool_rows["1101"]["fail_days"], pool_rows["1101"]["today_reasons"]) == \
         (True, 0, None)
-    assert document["schema_version"] == 3
+    assert document["schema_version"] == 4
     assert document["counts"] == {"pool": 3, "new": 0, "excluded": 1, "candidates": 1}
     assert document["candidates"] == [
         {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1,

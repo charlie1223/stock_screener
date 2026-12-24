@@ -2,8 +2,8 @@
 import pytest
 
 from screener.web import load
-from tests.screener.web.helpers import (DAY, RIGHT_HEADER, RIGHT_ROWS, run_record, watch_document, write_csv,
-                                        write_day, write_json)
+from tests.screener.web.helpers import (DAY, RIGHT_HEADER, RIGHT_ROWS, old_watch_document, run_record, watch_document,
+                                        write_csv, write_day, write_json)
 
 
 def test_list_days_keeps_only_valid_date_folders_oldest_first(tmp_path):
@@ -29,7 +29,7 @@ def test_load_a_complete_day(tmp_path):
     assert [row["stock_id"] for row in day.finals["right"].data["rows"]] == ["2222", "3333"]
     assert day.market_env.status == "ok" and len(day.market_env.data["items"]) == 26
     assert day.foreign.status == "ok" and day.foreign.data["rows"][0]["sentiment"] == "底部佈局"
-    assert day.watch.status == "ok" and day.watch.data["schema_version"] == 3
+    assert day.watch.status == "ok" and day.watch.data["schema_version"] == 4
 
 
 def test_missing_files_are_marked_missing(tmp_path):
@@ -144,3 +144,14 @@ def test_empty_string_number_cell_is_read(tmp_path):
     day = _right_final_with(tmp_path, "stock_id,price\n2222,\n".encode("utf-8"))
     assert day.finals["right"].status == "ok"
     assert day.finals["right"].data["rows"] == [{"stock_id": "2222", "price": ""}]
+
+
+def test_watch_accepts_the_previous_and_the_current_version(tmp_path):
+    from screener.reports.watch_pool import SCHEMA_VERSION
+    assert load.WATCH_VERSIONS == (3, 4) and SCHEMA_VERSION == load.WATCH_VERSIONS[-1]
+    folder = write_day(tmp_path)
+    write_json(folder / "watch_pool.json", old_watch_document())
+    day = load.load_day(tmp_path, DAY)
+    assert day.watch.status == "ok" and day.warnings == []
+    write_json(folder / "watch_pool.json", watch_document(schema_version=5))
+    assert (load.load_day(tmp_path, DAY).watch.status, load.load_day(tmp_path, DAY).watch.version) == ("unsupported", 5)

@@ -24,7 +24,8 @@ OK, MISSING, UNSUPPORTED, BROKEN = "ok", "missing", "unsupported", "broken"
 MODES = ("left", "right")
 SIDE_LABELS = {"left": "左側", "right": "右側"}
 RUN_VERSION = 2              # 執行紀錄接受的 schema_version
-WATCH_VERSION = 3            # 觀察池接受的 schema_version（1、2 的舊檔一律不支援）
+WATCH_VERSIONS = (3, 4)      # 觀察池接受的 schema_version（1、2 的舊檔一律不支援）
+WATCH_NOTES_VERSION = 4      # 從這一版起才有換手、量價、均線等描述欄位
 # 績效檔的檔名與版本：網站這一層只讀輸出檔，不匯入 screener.perf 與 screener.reports.performance
 # （perf 壞了不能影響建置）。值要與 screener/reports/performance.py 的 PERF_JSON、SCHEMA_VERSION 一致，有測試核對。
 PERF_JSON = "performance.json"
@@ -95,8 +96,8 @@ def _read_csv(path: Path, warnings: list[str], label: str) -> dict | None:
     return {"columns": columns, "rows": rows}
 
 
-def _versioned(path: Path, expected: int, warnings: list[str], label: str) -> Block:
-    """有 schema_version 的 JSON：版本不是 expected 時不讀內容。"""
+def _versioned(path: Path, expected: int | tuple[int, ...], warnings: list[str], label: str) -> Block:
+    """有 schema_version 的 JSON：版本不是 expected（一個版本，或可接受的一組版本）時不讀內容。"""
     if not path.is_file():
         return Block(MISSING)
     data = _read_json(path, warnings, label)
@@ -106,7 +107,7 @@ def _versioned(path: Path, expected: int, warnings: list[str], label: str) -> Bl
         warnings.append(f"{label}：{path.name} 的內容不是物件")
         return Block(BROKEN)
     version = data.get("schema_version")
-    if version != expected:
+    if version not in (expected if isinstance(expected, tuple) else (expected,)):
         warnings.append(f"{label}：{path.name} 的格式版本 {version!r} 不支援")    # !r：檔案裡的怪字元印得出來
         return Block(UNSUPPORTED, version=version)
     return Block(OK, data)
@@ -184,7 +185,7 @@ def load_day(output_root: Path, day: str) -> DayData:
         day=day, runs=runs, finals=finals,
         market_env=_market_env(folder, warnings, f"{day} 大盤環境"),
         foreign=_table(folder / SENTIMENT_FILE, warnings, f"{day} 外資氛圍"),
-        watch=_versioned(folder / WATCH_JSON, WATCH_VERSION, warnings, f"{day} 觀察池"),
+        watch=_versioned(folder / WATCH_JSON, WATCH_VERSIONS, warnings, f"{day} 觀察池"),
         signals=load_signals(output_root, day, warnings),
         warnings=warnings,
     )

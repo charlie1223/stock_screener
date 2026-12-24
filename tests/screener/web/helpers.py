@@ -163,25 +163,39 @@ def pool_row(stock_id: str = "4444", **overrides) -> dict:
         "low_price": 46.0, "low_date": "2026-11-21", "days_since_low": 9, "depth_pct": 23.3, "off_low_pct": 6.1,
         "low_position": "120～240 日線之間", "shrink_ratio": 0.08, "above_short_ma": 2, "pullback_reason": None,
         "price_suspect": False,
+        "handover_date": None, "handover_drop": None, "quiet": False, "warm": False, "ma_above": 3,
     })
     row.update(overrides)
     return row
 
 
 def watch_document(pool: list[dict] | None = None, **overrides) -> dict:
-    """schema_version 3 的 watch_pool.json（鍵同 screener/reports/watch_pool.py 的 to_document）。"""
+    """schema_version 4 的 watch_pool.json（鍵同 screener/reports/watch_pool.py 的 to_document）。"""
     pool = [pool_row()] if pool is None else pool
     document = {
-        "schema_version": 3, "session_date": ISO, "reference_day": PREV, "intraday": False,
+        "schema_version": 4, "session_date": ISO, "reference_day": PREV, "intraday": False,
         "stale_markets": [], "notes": [], "params": {"watch_secret": SECRET},
         "counts": {"pool": len(pool), "new": sum(1 for row in pool if row["is_new"]), "excluded": 1, "candidates": 1},
         "pool": pool,
         "excluded": [{"stock_id": "5555", "name": "戊公司", "market": "TPEX", "industry": "生技醫療業",
-                      "reasons": ["連續 3 天不成立：A 不成立"], "price_suspect": False}],
+                      "reasons": ["連續 3 天不成立：A 不成立"], "price_suspect": False,
+                      "handover_date": None, "handover_drop": None}],
         "history": [{"date": PREV, "stock_id": "4444"}],
-        "candidates": [{"stock_id": "6666", "name": "己公司", "market": "TWSE", "industry": "食品工業", "pass_days": 2}],
+        "candidates": [{"stock_id": "6666", "name": "己公司", "market": "TWSE", "industry": "食品工業", "pass_days": 2,
+                        "handover_date": None, "handover_drop": None}],
     }
     document.update(overrides)
+    return document
+
+
+def old_watch_document(pool: list[dict] | None = None, **overrides) -> dict:
+    """schema_version 3 的舊檔：三份名單都沒有版本 4 新增的鍵。"""
+    document = watch_document(pool, **overrides)
+    document["schema_version"] = 3
+    for name in ("pool", "excluded", "candidates"):
+        for row in document[name]:
+            for key in ("handover_date", "handover_drop", "quiet", "warm", "ma_above"):
+                row.pop(key, None)
     return document
 
 

@@ -3,8 +3,8 @@ import json
 
 from screener.web import load, public
 from screener.web.load import Block
-from tests.screener.web.helpers import (DAY, SECRET, env_item, market_env_document, pool_row, run_record,
-                                        watch_document, write_csv, write_day, write_json)
+from tests.screener.web.helpers import (DAY, SECRET, env_item, market_env_document, old_watch_document, pool_row,
+                                        run_record, watch_document, write_csv, write_day, write_json)
 
 BASIC = ["stock_id", "stock_name", "industry", "market", "price", "change_pct", "volume", "volume_ratio", "market_cap"]
 
@@ -94,14 +94,14 @@ def test_watch_keeps_only_listed_keys(tmp_path):
     write_day(tmp_path)
     watch = _public(tmp_path)["watch"]
     assert set(watch) == {"status", "session_date", "reference_day", "intraday", "stale_markets", "notes", "counts",
-                          "pool", "excluded", "candidates"}
+                          "pool", "excluded", "candidates", "described"}
     assert watch["counts"] == {"pool": 1, "new": 0, "excluded": 1, "candidates": 1}
     row = watch["pool"][0]
     assert set(row) == set(public.POOL_KEYS) and row["today_reasons"] == []
     assert watch["excluded"] == [{"stock_id": "5555", "name": "戊公司", "market": "TPEX", "industry": "生技醫療業",
-                                  "reasons": ["連續 3 天不成立：A 不成立"]}]
+                                  "reasons": ["連續 3 天不成立：A 不成立"], "handover_date": None, "handover_drop": None}]
     assert watch["candidates"] == [{"stock_id": "6666", "name": "己公司", "market": "TWSE", "industry": "食品工業",
-                                    "pass_days": 2}]
+                                    "pass_days": 2, "handover_date": None, "handover_drop": None}]
 
 
 def test_watch_truth_values_written_as_numbers_become_booleans():
@@ -110,6 +110,37 @@ def test_watch_truth_values_written_as_numbers_become_booleans():
     row = public.public_watch(Block("ok", document))["pool"][0]
     assert (row["is_new"], row["near_high"], row["high_burst"], row["new_high_recent"], row["today_ok"]) == \
         (True, False, True, None, None)
+
+
+NEW_KEYS = ("handover_date", "handover_drop", "quiet", "warm", "ma_above")
+
+
+def _watch(document):
+    return public.public_watch(Block("ok", document))
+
+
+def test_watch_notes_are_public_and_marked_as_described():
+    row = pool_row(handover_date="2026-05-13", handover_drop=10.08, quiet=1.0, warm=False, ma_above=4)
+    watch = _watch(watch_document(pool=[row]))
+    assert watch["described"] is True
+    assert [watch["pool"][0][key] for key in NEW_KEYS] == ["2026-05-13", 10.08, True, False, 4]
+
+
+def test_old_watch_documents_have_empty_notes():
+    watch = _watch(old_watch_document())
+    assert watch["described"] is False and [watch["pool"][0][key] for key in NEW_KEYS] == [None] * 5
+    assert watch["excluded"][0]["handover_date"] is None and watch["candidates"][0]["handover_date"] is None
+
+
+def test_misshapen_notes_are_dropped():
+    bad = {"handover_date": "2026-05-13", "handover_drop": SECRET}
+    document = watch_document(pool=[pool_row(**bad, quiet="yes", warm=SECRET, ma_above=[4])])
+    document["excluded"][0].update(handover_date=SECRET, handover_drop=3.5)
+    document["candidates"][0].update(bad)
+    watch = _watch(document)
+    assert [watch["pool"][0][key] for key in NEW_KEYS] == [None] * 5
+    for name in ("excluded", "candidates"):
+        assert (watch[name][0]["handover_date"], watch[name][0]["handover_drop"]) == (None, None)
 
 
 def test_blocks_that_are_not_ok_keep_only_status_and_an_integer_version(tmp_path):

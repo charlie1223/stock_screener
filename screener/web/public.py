@@ -12,7 +12,7 @@ import math
 import re
 from typing import Callable
 
-from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, Block, DayData
+from screener.web.load import BROKEN, MODES, OK, SIDE_LABELS, WATCH_NOTES_VERSION, Block, DayData
 
 STEP_KEYS = ("step", "name", "input", "output", "no_data")
 BASIC_COLUMNS = ("stock_id", "stock_name", "industry", "market", "price", "change_pct", "volume", "volume_ratio",
@@ -39,12 +39,13 @@ POOL_KEYS = ("stock_id", "name", "market", "industry", "ma_gap_pct", "a_reason",
              "margin_contrarian", "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days",
              "today_reasons", "high_date", "off_high_pct", "peak_volume_ratio", "high_burst", "near_high",
              "low_date", "days_since_low", "depth_pct", "off_low_pct", "low_position", "shrink_ratio",
-             "above_short_ma", "pullback_reason", "price_suspect")
+             "above_short_ma", "pullback_reason", "price_suspect",
+             "handover_date", "handover_drop", "quiet", "warm", "ma_above")
 # 真假值：pool.py 的 price_features() 說明 new_high_recent 是 1.0／0.0／空值，to_jsonable 不會轉成布林，統一在這裡轉
 POOL_TRUTH_KEYS = ("new_high_recent", "foreign_contrarian", "margin_contrarian", "pool_days_capped", "is_new",
-                   "today_ok", "high_burst", "near_high", "price_suspect")
-EXCLUDED_KEYS = ("stock_id", "name", "market", "industry", "reasons")
-CANDIDATE_KEYS = ("stock_id", "name", "market", "industry", "pass_days")
+                   "today_ok", "high_burst", "near_high", "price_suspect", "quiet", "warm")
+EXCLUDED_KEYS = ("stock_id", "name", "market", "industry", "reasons", "handover_date", "handover_drop")
+CANDIDATE_KEYS = ("stock_id", "name", "market", "industry", "pass_days", "handover_date", "handover_drop")
 PERF_PARAM_KEYS = ("horizons", "cost_pct", "late_time", "min_sample")
 PERF_SUMMARY_KEYS = ("mode", "entry", "horizon", "count", "wins", "win_rate", "avg", "avg_net", "median", "best",
                      "worst", "small_sample")
@@ -175,8 +176,17 @@ def public_table(block: Block, columns) -> dict:
     return {"status": OK, "rows": _rows(block.data["rows"], columns)}
 
 
+def _handover(item: dict) -> dict:
+    """疑似外資換手的日期與跌幅；兩個要一起合格，否則都是 None。三份名單共用。"""
+    day, drop = _date(item.get("handover_date")), _number(item.get("handover_drop"))
+    if day is None or drop is None:
+        day = drop = None
+    return {"handover_date": day, "handover_drop": drop}
+
+
 def public_watch(block: Block) -> dict:
-    """觀察池：摘要、池子（POOL_KEYS，真假值統一成布林）、剔除、候選；不留 params 與 history。"""
+    """觀察池：摘要、池子（POOL_KEYS，真假值統一成布林）、剔除、候選；不留 params 與 history。
+    described 表示這份檔案的版本有沒有描述欄位；舊檔那些欄位一律是 None。"""
     if block.status != OK:
         return _status(block)
     document = block.data
@@ -188,19 +198,25 @@ def public_watch(block: Block) -> dict:
             row = _pick(item, POOL_KEYS)
             row.update({key: _truth(item.get(key)) for key in POOL_TRUTH_KEYS})
             row["today_reasons"] = _texts(item.get("today_reasons"))
+            row.update(_handover(item), ma_above=_integer(item.get("ma_above")))
             pool.append(row)
     excluded = []
     for item in document.get("excluded") or []:
         if isinstance(item, dict):
             row = _pick(item, EXCLUDED_KEYS)
             row["reasons"] = _texts(item.get("reasons"))
+            row.update(_handover(item))
             excluded.append(row)
+    candidates = document.get("candidates")
+    candidates = [{**_pick(item, CANDIDATE_KEYS), **_handover(item)} for item in candidates
+                  if isinstance(item, dict)] if isinstance(candidates, list) else []
     return {
         "status": OK, "session_date": _scalar(document.get("session_date")),
         "reference_day": _scalar(document.get("reference_day")), "intraday": document.get("intraday") is True,
         "stale_markets": _texts(document.get("stale_markets")), "notes": _texts(document.get("notes")),
         "counts": _pick(document.get("counts"), WATCH_COUNT_KEYS), "pool": pool, "excluded": excluded,
-        "candidates": _records(document.get("candidates"), CANDIDATE_KEYS),
+        "candidates": candidates,
+        "described": (_integer(document.get("schema_version")) or 0) >= WATCH_NOTES_VERSION,
     }
 
 

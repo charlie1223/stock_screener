@@ -203,14 +203,27 @@ def test_paused_holders_do_not_count_toward_b1_but_other_items_still_do():
     assert "1101" not in rows.index
     assert (rows.loc["2330", "foreign_status"], rows.loc["2330", "b1_passed"]) == (pool.PASS, 1)
     assert (rows.loc["2330", "holders_status"], rows.loc["2330", "holders_reason"]) == (pool.NO_DATA, PAUSED_REASON)
-    assert rows.loc["2330", ["holders_pct", "holders_rises"]].isna().all()
+    # 最新一週第 12～15 級各 9.0 → 36.0；占比照算，連續增加次數留空
+    assert rows.loc["2330", "holders_pct"] == 36.0 and pd.isna(rows.loc["2330", "holders_rises"])
 
 
 def test_paused_holders_item_reports_every_stock_as_no_data():
     params = {**PARAMS, "watch_holders_enabled": False}
     out = pool.holders_item(pool.holders_series(HOLDERS, params), "2026-12-02", HOLDER_STOCKS, params)
     assert set(out["holders_status"]) == {pool.NO_DATA} and set(out["holders_reason"]) == {PAUSED_REASON}
-    assert out[["holders_pct", "holders_rises"]].isna().all(axis=None)
+    assert out["holders_rises"].isna().all()
+
+
+def test_paused_holders_pct_equals_the_enabled_one():
+    paused_params = {**PARAMS, "watch_holders_enabled": False}
+    series = pool.holders_series(HOLDERS, PARAMS)
+    enabled = pool.holders_item(series, "2026-12-02", HOLDER_STOCKS, PARAMS)
+    paused = pool.holders_item(series, "2026-12-02", HOLDER_STOCKS, paused_params)
+    pd.testing.assert_series_equal(paused["holders_pct"], enabled["holders_pct"])
+    assert paused.loc[["A", "B"], "holders_pct"].tolist() == [32.0, 31.0]
+    assert paused.loc[["C", "D", "E"], "holders_pct"].isna().all()       # 打開時也是資料不足的，暫停時一樣留空
+    empty = pool.holders_item(series.iloc[:0], "2026-12-02", HOLDER_STOCKS, paused_params)
+    assert set(empty["holders_reason"]) == {PAUSED_REASON}               # 沒有任何週資料時原因也不變
 
 
 def test_settings_pause_the_holders_condition():

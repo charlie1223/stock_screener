@@ -286,13 +286,21 @@ def holders_series(holders: pd.DataFrame, params: dict) -> pd.DataFrame:
 
 
 def holders_item(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict) -> pd.DataFrame:
-    """最近 watch_holders_weeks 份週資料中，最後 watch_holders_rises 次都比前一週高。
-    欄位 holders_status、holders_reason、holders_pct（最新一週）、holders_rises（最後連續增加的次數）。
-    watch_holders_enabled 為 False 時這一項暫停：每一檔都是資料不足，不看週資料。"""
-    out = _item_frame(stocks, "holders")
+    """大戶這一項的結果，欄位與規則同 _holders_rule。
+    watch_holders_enabled 為 False 時這一項暫停：每一檔都是資料不足、連續增加次數留空，
+    但占比 holders_pct 照算（打開時也是資料不足的股票，占比一樣留空）。"""
+    out = _holders_rule(series, day, stocks, params)
     if not params["watch_holders_enabled"]:
+        out["holders_status"] = NO_DATA
         out["holders_reason"] = "大戶條件暫停（歷史資料累積中，尚未驗證）"
-        return out
+        out["holders_rises"] = None
+    return out
+
+
+def _holders_rule(series: pd.DataFrame, day: str, stocks: pd.Index, params: dict) -> pd.DataFrame:
+    """最近 watch_holders_weeks 份週資料中，最後 watch_holders_rises 次都比前一週高。
+    欄位 holders_status、holders_reason、holders_pct（最新一週）、holders_rises（最後連續增加的次數）。"""
+    out = _item_frame(stocks, "holders")
     out["holders_reason"] = "沒有集保資料"
     weeks, rises = params["watch_holders_weeks"], params["watch_holders_rises"]
     known = series[(series["date"] <= day) & series["stock_id"].isin(stocks)]

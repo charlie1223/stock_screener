@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from screener.watch.author_notes import NOTE_MA_DAYS
 from screener.web import load, public
 from screener.web.load import Block
 from tests.screener.web.helpers import (DAY, SECRET, env_item, market_env_document, old_watch_document, pool_row,
@@ -178,3 +179,7 @@ def test_history_keeps_only_chart_columns(tmp_path):
     history = public.public_history(block)
     assert history["status"] == "ok" and len(history["rows"]) == 12
     assert set(history["rows"][0]) == set(public.HISTORY_COLUMNS)
+
+
+def test_ma_lines_matches_the_number_of_averages():
+    assert public.MA_LINES == len(NOTE_MA_DAYS)

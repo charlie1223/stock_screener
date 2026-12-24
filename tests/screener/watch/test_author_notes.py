@@ -1,6 +1,9 @@
 """作者會看的現象（只是描述）：疑似外資換手、量縮價穩、量增溫且站上均線。參數見 helpers.PARAMS。"""
+import logging
+
 import numpy as np
 import pandas as pd
+import pytest
 
 from config.settings import SCREENING_PARAMS
 from screener.watch import author_notes, pool
@@ -56,10 +59,11 @@ DROP = [10, 11, 12, 16, 12.5, 14, 15, 16, 17]
 LATE_DROP = [10, 10, 10, 14, 10.5, 11, 11.5, 11.5, 13]
 
 
-def _compute_with_drop(shares=3_000_000.0, **overrides):
+def _compute_with_drop(shares=3_000_000.0, note_params=None, **overrides):
     """連續 2 天進、3 天出：1101 在池、1216 因防呆剔除、2330 是候選。"""
     stocks = ["1101", "2330", "1216"]
-    inputs = compute_inputs(params={**PARAMS_VALUE, "watch_enter_days": 2, "watch_exit_days": 3}, **overrides)
+    inputs = compute_inputs(params={**PARAMS_VALUE, "watch_enter_days": 2, "watch_exit_days": 3, **(note_params or {})},
+                            **overrides)
     inputs["foreign"] = pd.concat([foreign_rows("1101", DROP), foreign_rows("1216", DROP),
                                    foreign_rows("2330", LATE_DROP)], ignore_index=True)
     inputs["stock_info"] = pd.DataFrame({"stock_id": stocks, "name": ["台泥", "台積電", "統一"],
@@ -164,6 +168,99 @@ def test_notes_use_history_scaled_to_todays_price_basis():
     assert rows.loc["1101", "ma_above"] == 3
     assert rows.loc["2330", "pullback_reason"] == "今天沒有可用的報價"
     assert rows.loc["2330", author_notes.NOTE_COLUMNS].isna().all()
+
+
+QUOTES = pd.DataFrame({"stock_id": ["1101", "2330"], "price": [18.5, 18.5], "high": [18.8, 18.8], "low": [18.4, 18.4],
+                       "volume": [100.0, 100.0], "prev_close": [18.0, 18.0]})
+DESCRIBED = author_notes.HANDOVER_COLUMNS + author_notes.NOTE_COLUMNS
+
+
+def _assert_same_lists(left, right, columns):
+    """三張表去掉 columns 之後、以及歷史，兩次完全相同（含順序與型別），而且三張表都不是空的。"""
+    for name in ("pool", "candidates", "excluded"):
+        a, b = (getattr(result, name).drop(columns=columns, errors="ignore") for result in (left, right))
+        assert len(a) > 0, name
+        pd.testing.assert_frame_equal(a, b)
+    pd.testing.assert_frame_equal(left.history, right.history)
+
+
+def test_quiet_and_warm_settings_do_not_change_the_lists():
+    loose = _compute_with_drop(quotes=QUOTES, note_params={
+        "watch_quiet_volume_ratio": 10.0, "watch_quiet_range_pct": 1000.0, "watch_warm_volume_ratio": 0.1})
+    strict = _compute_with_drop(quotes=QUOTES, note_params={
+        "watch_quiet_volume_ratio": 0.1, "watch_quiet_range_pct": 0.0, "watch_warm_volume_ratio": 100.0,
+        "watch_warm_ma_days": [1] * 5})             # 1 日線就是今天的收盤，不會高於它
+    assert loose.pool[author_notes.NOTE_COLUMNS].values.tolist() == [[True, True, 5]]
+    assert strict.pool[author_notes.NOTE_COLUMNS].values.tolist() == [[False, False, 0]]
+    _assert_same_lists(loose, strict, author_notes.NOTE_COLUMNS)
+
+
+# ---- 描述計算出錯：只有描述留空，名單照算 ----
+def _raise(*args, **kwargs):
+    raise ValueError("/Users/someone/secret")
+
+
+def _warnings(caplog):
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_nothing_failed_leaves_no_trace(caplog):
+    assert _compute_with_drop(quotes=QUOTES).notes_failed == () and _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("name,columns,failed", [
+    ("handover_item", author_notes.HANDOVER_COLUMNS, ("疑似外資換手",)),
+    ("quiet_warm_item", author_notes.NOTE_COLUMNS, ("量縮價穩、量增溫、站上均線（1 檔）",)),
+])
+def test_a_failing_description_only_empties_its_own_columns(monkeypatch, caplog, name, columns, failed):
+    good = _compute_with_drop(quotes=QUOTES)
+    assert good.pool[DESCRIBED].notna().all(axis=None)                       # 沒出錯時這些欄位都有值
+    monkeypatch.setattr(pool, name, _raise)
+    bad = _compute_with_drop(quotes=QUOTES)
+    _assert_same_lists(good, bad, columns)
+    for frame in (bad.pool, bad.candidates, bad.excluded):
+        for column in set(columns) & set(frame.columns):
+            assert all(value is None for value in frame[column]), column
+    assert bad.notes_failed == failed and bad.notes == good.notes
+    (message,) = _warnings(caplog)
+    assert "ValueError" in message and failed[0].split("（")[0] in message
+    assert "secret" not in caplog.text and "Traceback" not in caplog.text
+
+
+def test_a_failure_while_filling_the_tables_leaves_no_half_filled_columns(monkeypatch):
+    real = pool.handover_item
+
+    def broken_second_column(*args):
+        out = real(*args)
+        out.columns = ["handover_date", "handover_date"]                     # 取一欄會拿到兩欄，填表時才出錯
+        return out
+
+    monkeypatch.setattr(pool, "handover_item", broken_second_column)
+    result = _compute_with_drop()
+    assert result.notes_failed == ("疑似外資換手",)
+    for frame in (result.pool, result.candidates, result.excluded):
+        assert all(value is None for value in frame[author_notes.HANDOVER_COLUMNS].to_numpy().ravel())
+
+
+def test_one_failing_stock_does_not_affect_the_others(monkeypatch, caplog):
+    good = pool.compute(**compute_inputs(quotes=QUOTES)).pool.set_index("stock_id")
+    real, calls = pool.quiet_warm_item, []
+
+    def first_call_fails(*args):
+        calls.append(args)
+        return _raise() if len(calls) == 1 else real(*args)
+
+    monkeypatch.setattr(pool, "quiet_warm_item", first_call_fails)
+    result = pool.compute(**compute_inputs(quotes=QUOTES))
+    rows = result.pool.set_index("stock_id")
+    assert len(calls) == 2 and result.notes_failed == ("量縮價穩、量增溫、站上均線（1 檔）",)
+    assert rows.loc["1101", author_notes.NOTE_COLUMNS].isna().all()          # 依代號順序計算，1101 是第一檔
+    assert rows.loc["2330", author_notes.NOTE_COLUMNS].tolist() == good.loc["2330", author_notes.NOTE_COLUMNS].tolist()
+
+    caplog.clear()
+    monkeypatch.setattr(pool, "quiet_warm_item", _raise)
+    assert pool.compute(**compute_inputs(quotes=QUOTES)).notes_failed == ("量縮價穩、量增溫、站上均線（2 檔）",)
+    assert len(_warnings(caplog)) == 1                                       # 兩檔都失敗也只記一次
 
 
 def test_note_settings():

@@ -346,3 +346,67 @@ def test_new_columns_are_written_with_plain_types(tmp_path):
     table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
     assert table.loc["2330", keys].tolist() == ["2026-05-13", "10.08", "True", "False", "4"]
     assert table.loc["1101", keys].tolist() == [""] * 5
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_handover_of_excluded_and_candidates_is_written_with_plain_types(tmp_path):
+    base = _result()
+    excluded = base.excluded.assign(handover_date=["2026-05-13", None, None], handover_drop=[10.08, None, None])
+    candidates = pd.DataFrame([{"stock_id": "3008", "name": "大立光", "market": "TWSE", "industry": "光電業",
+                                "pass_days": 1, "handover_date": "2026-06-04", "handover_drop": 3.5}])
+    json_path, csv_path = watch_pool.write_watch_pool(replace(base, excluded=excluded, candidates=candidates),
+                                                      PARAMS_VALUE, tmp_path)
+    document = json.loads(json_path.read_text(encoding="utf-8"))
+    keys = ["handover_date", "handover_drop"]
+    assert [[row[key] for key in keys] for row in document["excluded"]] == [["2026-05-13", 10.08], [None, None],
+                                                                            [None, None]]
+    assert [[row[key] for key in keys] for row in document["candidates"]] == [["2026-06-04", 3.5]]
+    table = pd.read_csv(csv_path, dtype=str, keep_default_na=False).set_index("stock_id")
+    assert table.loc[["1102", "1216", "3008"], ["status", *keys]].values.tolist() == [
+        ["剔除", "2026-05-13", "10.08"], ["剔除", "", ""], ["候選", "2026-06-04", "3.5"]]
+
+
+def test_notes_line_comes_before_the_failing_today_line():
+    result = _with_pool(_described(), ma_above=[4, 3], today_ok=[False, True], fail_days=[2, 0],
+                        today_reasons=[["A 不成立（測試）"], None])
+    block = _stock_block(watch_pool.render_lines(result), "2330").split("\n")
+    assert block[3].startswith("    作者會看的現象：") and block[4] == "    今天不成立（第 2 天）：A 不成立（測試）"
+
+
+def test_empty_pool_with_handover_elsewhere_still_shows_the_author_note():
+    base = _result()
+    empty = replace(base, pool=base.pool.iloc[:0])
+    note = f"  {watch_pool.AUTHOR_NOTE}"
+    assert note not in watch_pool.render_lines(empty)                          # 剔除有股票，但沒有任何換手標示
+    excluded = base.excluded.assign(handover_date=["2026-05-13", None, None], handover_drop=[10.08, None, None])
+    candidates = pd.DataFrame([{"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業",
+                                "pass_days": 1, "handover_date": "2026-05-13", "handover_drop": 10.08}])
+    for marked in (replace(empty, excluded=excluded), replace(empty, candidates=candidates)):
+        lines = watch_pool.render_lines(marked)
+        assert lines.count(note) == 1 and lines[-2:] == [note, "  今天池子是空的"]
+
+
+# ---- 描述計算出錯：檔案照寫、終端機看得到、Discord 不變 ----
+def _raise(*args, **kwargs):
+    raise ValueError("/Users/someone/secret")
+
+
+@pytest.mark.parametrize("name,line", [
+    ("handover_item", "  ⚠️  作者會看的現象這次沒有算出來：疑似外資換手"),
+    ("quiet_warm_item", "  ⚠️  作者會看的現象這次沒有算出來：量縮價穩、量增溫、站上均線（1 檔）"),
+])
+def test_failed_descriptions_are_visible_only_in_the_terminal(tmp_path, monkeypatch, name, line):
+    good = _quoted_result()
+    monkeypatch.setattr(pool, name, _raise)
+    bad = _quoted_result()
+    good_lines, bad_lines = watch_pool.render_lines(good), watch_pool.render_lines(bad)
+    assert not any("沒有算出來" in text for text in good_lines)
+    assert bad_lines.count(line) == 1
+    assert not any(word in line for word in ("買點", "買進", "賣出", "訊號", "建議"))
+    json_path, csv_path = watch_pool.write_watch_pool(bad, PARAMS_VALUE, tmp_path)
+    text = json_path.read_text(encoding="utf-8")
+    assert set(json.loads(text)) == set(watch_pool.to_document(good, PARAMS_VALUE))
+    for content in (text, csv_path.read_text(encoding="utf-8-sig")):
+        assert not any(word in content for word in ("notes_failed", "沒有算出來", "ValueError", "secret"))
+    now = datetime(2026, 12, 3, 13, 30)
+    assert discord.build_watch_payload(bad, now) == discord.build_watch_payload(good, now)

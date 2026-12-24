@@ -132,11 +132,14 @@ def _candidate_text(row) -> str:
 
 def render_lines(result: WatchResult) -> list[str]:
     """終端機區塊：池子檔數、新進、剔除、候選，再逐檔列出池子（compute 已排好順序：新進、籌碼項數、代號），
-    每檔依序是收盤與入池、B1、回檔狀況，有描述時再一行「作者會看的現象」。參考日當天條件不成立、但還沒出池的股票，多一行「今天不成立（第 k 天）」與原因。"""
+    每檔依序是收盤與入池、B1、回檔狀況，有描述時再一行「作者會看的現象」。參考日當天條件不成立、但還沒出池的股票，
+    多一行「今天不成立（第 k 天）」與原因。描述計算出錯時（notes_failed）開頭多一行，只有終端機看得到。"""
     pool, excluded = result.pool, result.excluded
     timing = "盤中" if result.intraday else "整日"
     lines = [f"  參考日 {result.reference_day or '無'}｜今天 {result.session_date}（{timing}）"]
     lines += [f"  ⚠️  {note}" for note in result.notes]
+    if result.notes_failed:
+        lines.append(f"  ⚠️  {NOTE_LABEL}這次沒有算出來：{'；'.join(result.notes_failed)}")
     new = pool.loc[pool["is_new"].astype(bool), "stock_id"].tolist() if not pool.empty else []
     lines.append(f"  池子 {len(pool)} 檔｜新進 {len(new)} 檔｜剔除 {len(excluded)} 檔")
     if new:
@@ -150,10 +153,10 @@ def render_lines(result: WatchResult) -> list[str]:
     if not candidates.empty:
         listed = "、".join(_candidate_text(row) for _, row in candidates.iterrows())
         lines.append(f"  候選 {len(candidates)} 檔（當天成立、還沒入池）：{listed}")
+    if not pool.empty or any(handover_text(row) for frame in (candidates, excluded) for _, row in frame.iterrows()):
+        lines.append(f"  {AUTHOR_NOTE}")
     if pool.empty:
         lines.append("  今天池子是空的")
-    else:
-        lines.append(f"  {AUTHOR_NOTE}")
     lines += [_stock_line(row) for _, row in pool.iterrows()]
     return lines
 

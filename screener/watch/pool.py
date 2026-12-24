@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -23,6 +24,8 @@ from screener.indicators.adjust import event_factors
 from screener.indicators.volume import trading_elapsed_fraction
 from screener.market.environment import MARKETS, in_universe
 from screener.watch.author_notes import HANDOVER_COLUMNS, NOTE_COLUMNS, handover_item, quiet_warm_item
+
+logger = logging.getLogger(__name__)
 
 PASS, FAIL, NO_DATA = "pass", "fail", "no_data"
 EPSILON = 1e-6
@@ -39,6 +42,7 @@ PULLBACK_COLUMNS = [
 ]
 LOW_MA_DAYS = (60, 120, 240)          # low_position 比的三條均線（還原收盤的簡單均線）
 SHORT_MA_DAYS = (5, 10, 20)           # above_short_ma 比的三條均線（含今天的價格）
+HANDOVER_LABEL, QUIET_WARM_LABEL = "疑似外資換手", "量縮價穩、量增溫、站上均線"      # 描述算不出來時的名稱
 ABOVE_60, NEAR_60, BETWEEN_60_120, BETWEEN_120_240, BELOW_240 = (
     "60 日線上方", "貼 60 日線", "60～120 日線之間", "120～240 日線之間", "240 日線下方")
 
@@ -60,7 +64,8 @@ class WatchResult:
     """compute() 的結果。pool 的欄位是 POOL_COLUMNS（today_reasons 是 list[str]，當天成立時為 None），
     excluded 是 EXCLUDED_COLUMNS（reasons 是 list[str]），history 是最近 watch_history_days 個交易日每天在池子裡的股票
     （欄位 date、stock_id），candidates 是 CANDIDATE_COLUMNS：參考日當天條件成立、但還沒入池的股票。
-    三張表的 HANDOVER_COLUMNS 是只供描述的標示（author_notes.py），不影響名單與排序。"""
+    三張表的 HANDOVER_COLUMNS 是只供描述的標示（author_notes.py），不影響名單與排序。
+    notes_failed 是這次計算出錯而留空的描述名稱，只給終端機看：不寫進輸出檔，也不放進會公開的 notes。"""
     session_date: str
     reference_day: str | None
     intraday: bool
@@ -70,6 +75,7 @@ class WatchResult:
     stale_markets: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     candidates: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=CANDIDATE_COLUMNS))
+    notes_failed: tuple[str, ...] = ()
 
 
 # ---- A、成交金額、防呆、一年新高：每股每個交易列一列 ----
@@ -674,7 +680,7 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     last_close = features.groupby("stock_id")["close"].last()
     last_date = features.groupby("stock_id")["date"].last()
     factors = today_factors(events, last_close, last_date, today, reference_day, session_date)
-    rows = []
+    rows, quiet_warm_errors = [], []
     bars_by_stock = features.groupby("stock_id", sort=False)
     markets = features.groupby("stock_id")["market"].last()
     for stock in in_pool:
@@ -699,8 +705,14 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
         pullback = pullback_item(scaled, quote, session_date, params)
         author_note = dict.fromkeys(NOTE_COLUMNS)
         if pullback["pullback_reason"] is None:      # 只描述有今天報價、日K也夠的股票
-            author_note = quiet_warm_item(np.append(scaled["close"].to_numpy(dtype=float), quote["close"]),
-                                          np.append(scaled["volume"].to_numpy(dtype=float), quote["volume"]), params)
+            # 刻意接住所有例外：描述是附加欄位，出錯時只有這幾欄留空，名單與其他輸出照寫，不會蓋掉任何正確的結果；
+            # 失敗會記一行警告，終端機也會多印一行。名單與回檔狀況的計算不包，出錯就照原樣往上拋。
+            try:
+                author_note = quiet_warm_item(
+                    np.append(scaled["close"].to_numpy(dtype=float), quote["close"]),
+                    np.append(scaled["volume"].to_numpy(dtype=float), quote["volume"]), params)
+            except Exception as exc:
+                quiet_warm_errors.append(type(exc).__name__)
         rows.append({
             "stock_id": stock, "name": info["name"].get(stock), "market": row["market"],
             "industry": info["industry"].get(stock), "close": row["close"], "ma": row["ma"],
@@ -740,9 +752,22 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
         candidates = candidates.sort_values(["pass_days", "stock_id"], ascending=[False, True],
                                             kind="stable").reset_index(drop=True)
     excluded = pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS)
-    _add_author_notes((pool, excluded, candidates), tables["foreign"], features, stock_info, calendar, params)
+    notes_failed = []
+    frames = (pool, excluded, candidates)
+    try:            # 接住所有例外的理由同上面的量價描述
+        _add_author_notes(frames, tables["foreign"], features, stock_info, calendar, params)
+    except Exception as exc:
+        logger.warning("觀察池的描述沒有算出來：%s（%s）", HANDOVER_LABEL, type(exc).__name__)
+        notes_failed.append(HANDOVER_LABEL)
+        for frame in frames:            # 可能只填了一部分，全部清空
+            for column in HANDOVER_COLUMNS:
+                frame[column] = pd.Series([None] * len(frame), index=frame.index, dtype=object)
+    if quiet_warm_errors:
+        failed = f"{QUIET_WARM_LABEL}（{len(quiet_warm_errors)} 檔）"
+        logger.warning("觀察池的描述沒有算出來：%s（%s）", failed, "、".join(sorted(set(quiet_warm_errors))))
+        notes_failed.append(failed)
     return WatchResult(session_date, reference_day, intraday, pool, excluded,
-                       history, stale, notes, candidates)
+                       history, stale, notes, candidates, tuple(notes_failed))
 
 
 def analyze(ctx, *, intraday: bool) -> WatchResult:

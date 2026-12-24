@@ -1480,6 +1480,33 @@ def test_watch_signals_failure_is_isolated(tmp_path, sample_db, sample_quotes, f
     assert len(no_watch_notify) == 2                             # 成功與失敗時都照常發觀察池的摘要
 
 
+@pytest.mark.parametrize("name", ["handover_item", "quiet_warm_item"])
+def test_watch_writes_everything_when_a_description_fails(tmp_path, sample_db, sample_quotes, fake_sync, monkeypatch,
+                                                          capsys, name):
+    """描述算不出來：結束碼 0，觀察池與燈號四個檔照寫。樣本日K不夠長，改用測試的小參數才有池中股票。"""
+    from tests.screener.watch.helpers import PARAMS
+    monkeypatch.setattr(cli.settings, "SCREENING_PARAMS", {**cli.settings.SCREENING_PARAMS, **PARAMS,
+                                                          "watch_foreign_min_rise": 0.2})
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    client = FakeClient(sample_quotes)
+    assert _watch(sample_db, good, client) == 0
+    assert "沒有算出來" not in capsys.readouterr().out
+
+    def boom(*args, **kwargs):
+        raise ValueError("/Users/someone/secret")
+
+    monkeypatch.setattr(cli.watch_pool, name, boom)
+    assert _watch(sample_db, bad, client) == 0
+    assert _files(bad) == _files(good) == ["20261202/signals.csv", "20261202/signals.json",
+                                           "20261202/watch_pool.csv", "20261202/watch_pool.json"]
+    assert (bad / "20261202" / "signals.json").read_bytes() == (good / "20261202" / "signals.json").read_bytes()
+    ids = [[row["stock_id"] for row in json.loads((out / "20261202" / "watch_pool.json").read_text("utf-8"))["pool"]]
+           for out in (good, bad)]
+    assert ids[0] == ids[1] != []
+    printed = capsys.readouterr().out
+    assert "作者會看的現象這次沒有算出來：" in printed and "secret" not in printed and "Traceback" not in printed
+
+
 def test_watch_signals_failure_keeps_exit_code_5(tmp_path, sample_db, sample_quotes, monkeypatch):
     report = SyncReport(trading_days=["2026-12-01"], missing_latest=["twse_margin"])
     monkeypatch.setattr(cli, "sync_store", FakeSync(report=report))

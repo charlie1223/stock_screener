@@ -157,9 +157,10 @@ def test_handover_on_candidates_and_excluded(tmp_path):
     document["candidates"][0].update(HANDOVER)
     document["excluded"][0].update(HANDOVER)
     html = _page_with(tmp_path, candidates=document["candidates"], excluded=document["excluded"])
-    for section in ("tab-candidates", "tab-excluded"):
+    # 標籤在同一格的最前面：表格不換行，接在很長的原因後面要往右捲才看得到
+    for section, text in (("tab-candidates", "連續 2 天成立"), ("tab-excluded", "連續 3 天不成立：A 不成立")):
         part = html.split(f'<section id="{section}">')[1].split("</section>")[0]
-        assert f'<span class="tag">{MARK}</span>' in part and AUTHOR_NOTE in part
+        assert f'<td><span class="tag">{MARK}</span> {text}' in part and AUTHOR_NOTE in part
 
 
 def test_old_day_page_is_shown_without_the_notes(tmp_path):

@@ -108,7 +108,8 @@ def _environment() -> Environment:
     env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=True, undefined=StrictUndefined,
                       trim_blocks=True, lstrip_blocks=True)
     env.filters.update(number=number, signed=signed, percent=percent, yi=yi, updown=updown, mmdd=mmdd,
-                       handover_text=handover_text, stock_href=stock_url)   # 過濾器不叫 stock_url：樣板文字裡不出現「url(」（test_static 掃描）
+                       handover_text=handover_text,
+                       stock_href=stock_url)   # 過濾器不叫 stock_url：樣板文字裡不出現「url(」（test_static 掃描）
     return env
 
 

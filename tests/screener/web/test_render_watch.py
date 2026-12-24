@@ -1,7 +1,8 @@
 """觀察池頁：摘要、三個分頁、每檔卡片（A、B1、今天不成立、回檔標籤）、篩選排序用的屬性、缺資料與跳脫。"""
+from screener.reports.watch_pool import AUTHOR_NOTE
 from screener.web import load, public, render
 from screener.web.load import Block
-from tests.screener.web.helpers import DAY, pool_row, watch_document, write_day, write_json
+from tests.screener.web.helpers import DAY, old_watch_document, pool_row, watch_document, write_day, write_json
 from tests.screener.web.signals_helpers import signal_row, signals_document
 
 SITE = render.Site(generated_at="2026-12-04 13:35", stock_url="https://tw.stock.yahoo.com/quote/{stock_id}", top_n=5)
@@ -136,3 +137,35 @@ def test_no_signal_line_without_signals(tmp_path):
     folder = write_day(tmp_path)
     write_json(folder / "signals.json", signals_document(schema_version=2))
     assert "燈號：" not in _render(tmp_path)
+
+
+MARK = "疑似外資換手（05/13，外資持股少 10.1 個百分點）"
+HANDOVER = {"handover_date": "2026-05-13", "handover_drop": 10.08}
+
+
+def test_author_notes_on_the_card_with_the_disclaimer(tmp_path):
+    html = _page_with(tmp_path, pool=[pool_row(**HANDOVER, quiet=True, warm=True, ma_above=4)])
+    assert (f'<p>作者會看的現象：<span class="tag">{MARK}</span><span class="tag">量縮價穩</span>'
+            '<span class="tag">量增溫且站上均線</span><span class="tag">站上 5、20、60、120、240 日線中的 4 條</span></p>') in html
+    assert AUTHOR_NOTE == "以下是作者會看的現象，只是描述。用歷史資料檢驗，看不出出現之後報酬有差別。"
+    assert html.count(f'<p class="muted">{AUTHOR_NOTE}</p>') == 1
+    assert not any(word in html for word in ("買點", "買進", "賣出", "訊號"))
+
+
+def test_handover_on_candidates_and_excluded(tmp_path):
+    document = watch_document()
+    document["candidates"][0].update(HANDOVER)
+    document["excluded"][0].update(HANDOVER)
+    html = _page_with(tmp_path, candidates=document["candidates"], excluded=document["excluded"])
+    for section in ("tab-candidates", "tab-excluded"):
+        part = html.split(f'<section id="{section}">')[1].split("</section>")[0]
+        assert f'<span class="tag">{MARK}</span>' in part and AUTHOR_NOTE in part
+
+
+def test_old_day_page_is_shown_without_the_notes(tmp_path):
+    folder = write_day(tmp_path)
+    write_json(folder / "watch_pool.json", old_watch_document())
+    html = _render(tmp_path)
+    assert "丁公司" in html and "己公司" in html and "戊公司" in html and "離高點 18.2%（高點 11/03）" in html
+    for word in ("作者會看的現象", "疑似外資換手", "量縮價穩", "量增溫", "格式版本不支援", "None"):
+        assert word not in html, word

@@ -104,6 +104,12 @@ def test_not_ok_shows_no_data():
         assert "今天沒有燈號資料" in html and INTRO in html and "<article" not in html and "目前沒有追蹤" not in html
 
 
+def test_thresholds_are_stated_as_ours_after_the_intro():
+    text = "留意與該出場的門檻是程式訂的，不是作者的規則。作者的說法是三項跌破要小心、容易進入整理，不是一定要賣。"
+    for html in (_html(), _html(block=Block("missing"))):
+        assert html.count(text) == 1 and html.index(INTRO) < html.index(text) < html.index("績效頁的對照")
+
+
 def test_missing_values_never_print_none_or_nan():
     empty = dict.fromkeys(("name", "market", "entry_price", "days_held", "last_date", "last_price", "return_pct"))
     rows = [signal_row("1", **empty), signal_row("2", "pool", entry_date=None, **empty)]

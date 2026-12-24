@@ -18,7 +18,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from markupsafe import Markup
 
 from screener.reports.market_env import FIXED_LABELS, MARKET_LABELS, TIMING_LABELS
-from screener.reports.watch_pool import STATUS_TEXT
+from screener.reports.watch_pool import AUTHOR_NOTE, NOTE_LABEL, STATUS_TEXT, handover_text, note_texts
 from screener.watch.pool import (ABOVE_60, B1_ITEMS, B1_LABELS, BELOW_240, BETWEEN_120_240, BETWEEN_60_120, NEAR_60,
                                  SHORT_MA_DAYS, SUSPECT_REASON)
 from screener.web import charts
@@ -108,7 +108,7 @@ def _environment() -> Environment:
     env = Environment(loader=FileSystemLoader(str(TEMPLATES)), autoescape=True, undefined=StrictUndefined,
                       trim_blocks=True, lstrip_blocks=True)
     env.filters.update(number=number, signed=signed, percent=percent, yi=yi, updown=updown, mmdd=mmdd,
-                       stock_href=stock_url)   # 過濾器不叫 stock_url：樣板文字裡不出現「url(」（test_static 掃描）
+                       handover_text=handover_text, stock_href=stock_url)   # 過濾器不叫 stock_url：樣板文字裡不出現「url(」（test_static 掃描）
     return env
 
 
@@ -334,9 +334,10 @@ def pullback_tags(row: dict) -> list[str]:
             f"已過 {number(row['days_since_low'])} 天", f"離低點 {signed(row['off_low_pct'], 1)}", shrink, short]
 
 
-def pool_card(row: dict, signal: str | None = None) -> dict:
+def pool_card(row: dict, signal: str | None = None, described: bool = True) -> dict:
     """池子一檔的卡片：B1 三項的結果（不含原因文字）、兩個逆勢標示、回檔標籤、給 JavaScript 的 data-* 值。
-    signal 是這一檔當天的燈號文字，沒有就是 None（不顯示那一行）。"""
+    signal 是這一檔當天的燈號文字，沒有就是 None（不顯示那一行）。
+    described 為假（舊版觀察池檔案）時沒有「作者會看的現象」。"""
     flags = []
     for key, label in CONTRARIAN_FLAGS:
         if row[key] is None:
@@ -350,6 +351,7 @@ def pool_card(row: dict, signal: str | None = None) -> dict:
         "b1": "；".join(f"{B1_LABELS[item]}{STATUS_TEXT.get(row[f'{item}_status'], DASH)}" for item in B1_ITEMS),
         "flags": flags,
         "tags": pullback_tags(row),
+        "notes": note_texts(row) if described else [],
         "data": {"new": _flag(row["is_new"]), "ok": _flag(row["today_ok"]), "near": _flag(row["near_high"]),
                  "pos": row["low_position"] or "", "burst": _flag(row["high_burst"]), "market": row["market"] or "",
                  "days": sort_value(row["pool_days"]), "offhigh": sort_value(row["off_high_pct"]),
@@ -370,8 +372,9 @@ def render_watch(day: dict, *, nav: dict, site: Site) -> str:
     lights = {row["stock_id"]: LEVEL_TEXT[row["level"]] for row in day["signals"].get("pool", [])}
     return _page("watch.html", title=f"{date_label(day['date'])} 觀察池", root=DAY_ROOT, site=site, day=day, nav=nav,
                  current="watch", watch=watch, positions=POSITIONS, sorts=POOL_SORTS, suspect=SUSPECT_REASON,
-                 has_lights=day["signals"]["status"] == "ok",
-                 cards=[pool_card(row, lights.get(row["stock_id"])) for row in watch["pool"]] if ok else [],
+                 has_lights=day["signals"]["status"] == "ok", author_note=AUTHOR_NOTE, note_label=NOTE_LABEL,
+                 cards=[pool_card(row, lights.get(row["stock_id"]), watch["described"])
+                        for row in watch["pool"]] if ok else [],
                  failing=sum(1 for row in watch["pool"] if row["today_ok"] is False) if ok else 0,
                  stale=_stale_labels(watch))
 

@@ -27,6 +27,9 @@
 <label>排序 <select name="sort">{% for value, label in sorts %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
 </form>
 <p class="muted" id="pool-count">共 {{ cards | length }} 檔</p>
+{% if watch.described %}
+<p class="muted">{{ author_note }}</p>
+{% endif %}
 <div id="pool-list">
 {% for card in cards %}
 {% set row = card.row %}
@@ -42,6 +45,9 @@
 <p class="notice">今天不成立（第 {{ row.fail_days | number }} 天）：{{ row.today_reasons | join("；") }}</p>
 {% endif %}
 <p>{% for tag in card.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</p>
+{% if card.notes %}
+<p>{{ note_label }}：{% for note in card.notes %}<span class="tag">{{ note }}</span>{% endfor %}</p>
+{% endif %}
 {% if row.price_suspect %}
 <p class="notice">{{ suspect }}</p>
 {% endif %}
@@ -55,12 +61,15 @@
 <section id="tab-candidates">
 {% if watch.candidates %}
 <p class="muted">當天成立、還沒入池</p>
+{% if watch.candidates | selectattr("handover_date") | list %}
+<p class="muted">{{ author_note }}</p>
+{% endif %}
 <div class="scroll">
 <table>
 <thead><tr><th>代號</th><th>名稱</th><th>已連續成立</th></tr></thead>
 <tbody>
 {% for row in watch.candidates %}
-<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>連續 {{ row.pass_days | number }} 天成立</td></tr>
+<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>連續 {{ row.pass_days | number }} 天成立{% if row.handover_date %} <span class="tag">{{ row | handover_text }}</span>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>
@@ -71,12 +80,15 @@
 </section>
 <section id="tab-excluded">
 {% if watch.excluded %}
+{% if watch.excluded | selectattr("handover_date") | list %}
+<p class="muted">{{ author_note }}</p>
+{% endif %}
 <div class="scroll">
 <table>
 <thead><tr><th>代號</th><th>名稱</th><th>原因</th></tr></thead>
 <tbody>
 {% for row in watch.excluded %}
-<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>{{ row.reasons | join("；") }}</td></tr>
+<tr><td>{{ m.stock(row.stock_id, site) }}</td><td>{{ row.name or "—" }}</td><td>{{ row.reasons | join("；") }}{% if row.handover_date %} <span class="tag">{{ row | handover_text }}</span>{% endif %}</td></tr>
 {% endfor %}
 </tbody>
 </table>

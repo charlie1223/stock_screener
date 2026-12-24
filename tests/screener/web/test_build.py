@@ -3,7 +3,7 @@ import re
 import stat
 
 from screener.web import build, render
-from tests.screener.web.helpers import write_day
+from tests.screener.web.helpers import old_watch_document, write_day, write_json
 
 PARAMS = {"web_history_days": 60, "web_stock_url": "https://tw.stock.yahoo.com/quote/{stock_id}", "web_top_n": 5}
 GENERATED = "2026-12-04 13:35"
@@ -224,3 +224,11 @@ def test_destination_is_a_plain_file(tmp_path):
     assert _build(output, site) == 0
     assert site.is_dir() and (site / "index.html").is_file()
     assert _leftovers(tmp_path) == []
+
+
+def test_old_and_new_watch_files_are_both_built(tmp_path):
+    output, site, messages = _two_days(tmp_path), tmp_path / "site", []
+    write_json(output / "20261203" / "watch_pool.json", old_watch_document())
+    assert _build(output, site, messages) == 0 and not any("警告" in message for message in messages)
+    old, new = ((site / "d" / day / "watch.html").read_text(encoding="utf-8") for day in ("20261203", "20261204"))
+    assert "丁公司" in old and "作者會看的現象" not in old and "作者會看的現象" in new

@@ -69,7 +69,8 @@ def test_compute_three_days_to_enter_with_candidates():
     assert row["today_reasons"] is None
     # 2330 參考日成立但只連續 1 天 → 候選；1101 已入池不是候選
     assert result.candidates.to_dict("records") == [
-        {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1}]
+        {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1,
+         "handover_date": None, "handover_drop": None}]
     # 剔除名單照現行方式：只因防呆不入池的 1216 仍列出；1102、2317 前一天不在池子裡，不列
     assert result.excluded["stock_id"].tolist() == ["1216"]
 

@@ -19,6 +19,8 @@ PARAMS = {
     "watch_max_daily_move": 11.0, "watch_guard_days": 8,
     # 連續確認：既有測試鎖定「當天成立就進、不成立就出」的行為，所以兩個天數都是 1
     "watch_enter_days": 1, "watch_exit_days": 1, "watch_confirm_warmup_days": 3,
+    # 作者會看的現象（只是描述）
+    "watch_handover_min_drop": 3.0,
 }
 DAYS = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30",
         "2026-12-01", "2026-12-02"]     # 9 個交易日；最後一天是參考日
@@ -66,7 +68,8 @@ def compute_inputs(**overrides):
         "market_margin": pd.DataFrame(columns=["date", "market", "margin_amount"]),
         "market_daily": pd.DataFrame(columns=["date", "foreign_spot_net"]),
         "stock_info": pd.DataFrame({"stock_id": ["1101", "2330"], "name": ["台泥", "台積電"],
-                                    "industry": ["水泥工業", "半導體業"]}),
+                                    "industry": ["水泥工業", "半導體業"],
+                                    "shares_issued": [3_000_000.0, 3_000_000.0]}),
         "quotes": pd.DataFrame(columns=["stock_id", "price", "high", "low", "volume", "prev_close"]),
         "session_date": "2026-12-03", "reference_day": DAYS[-1], "elapsed_fraction": 1.0, "intraday": False,
         "stale_markets": {"TPEX"}, "params": PARAMS_VALUE,

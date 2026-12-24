@@ -48,7 +48,8 @@ def test_write_watch_pool_json_and_csv(tmp_path):
     assert [row["stock_id"] for row in document["pool"]] == ["2330", "1101"]
     assert document["pool"][1]["margin_change_pct"] is None                    # NaN 寫成 null
     assert document["excluded"][1] == {"stock_id": "1216", "name": None, "market": "TWSE", "industry": None,
-                                       "reasons": ["價格可能未還原"], "price_suspect": True}
+                                       "reasons": ["價格可能未還原"], "price_suspect": True,
+                                       "handover_date": None, "handover_drop": None}
     assert len(document["history"]) == 10                                      # 4 + 4 + 2 筆
     table = pd.read_csv(csv_path, dtype={"stock_id": str})
     assert table.columns.tolist() == watch_pool.CSV_COLUMNS

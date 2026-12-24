@@ -226,6 +226,9 @@ SCREENING_PARAMS.update({
     "watch_pullback_near_high_days": 5,      # 高點距今不到 5 根，視為仍在高點附近
     "watch_pullback_near_ma_pct": 3.0,       # 低點離 60 日線 ±3% 以內算「貼 60 日線」
     "watch_pullback_shrink_days": 20,        # 量縮比看最近 20 個交易日（含今天的這 20 天裡，不用今天的量）
+    # 作者會看的現象（docs/superpowers/specs/2026-12-24-pool-author-notes-design.md）：只是描述，不影響入池；
+    # 門檻是我們訂的，不是作者的
+    "watch_handover_min_drop": 3.0,          # 疑似外資換手：外資持股比例一天減少 3.0 個百分點以上
     # 舊的 4.4 B2（賣壓消失）：不再使用（2026-12-06 改成上面的回檔狀況），只保留不刪
     "watch_b2_high_days": 20,                # 近 20 個交易日的最高價（含今天）
     "watch_b2_pullback_min": 3.0,            # 回檔：比高點低 3% 到 20%

@@ -81,7 +81,8 @@ def test_json_has_failing_days_and_candidates(tmp_path):
     assert document["schema_version"] == 3
     assert document["counts"] == {"pool": 3, "new": 0, "excluded": 1, "candidates": 1}
     assert document["candidates"] == [
-        {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1}]
+        {"stock_id": "2330", "name": "台積電", "market": "TWSE", "industry": "半導體業", "pass_days": 1,
+         "handover_date": None, "handover_drop": None}]
     assert (document["params"]["watch_enter_days"], document["params"]["watch_exit_days"],
             document["params"]["watch_confirm_warmup_days"]) == (2, 3, 3)
 

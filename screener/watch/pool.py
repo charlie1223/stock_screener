@@ -22,6 +22,7 @@ import pandas as pd
 from screener.indicators.adjust import event_factors
 from screener.indicators.volume import trading_elapsed_fraction
 from screener.market.environment import MARKETS, in_universe
+from screener.watch.author_notes import HANDOVER_COLUMNS, handover_item
 
 PASS, FAIL, NO_DATA = "pass", "fail", "no_data"
 EPSILON = 1e-6
@@ -46,19 +47,20 @@ POOL_COLUMNS = [
     "foreign_status", "foreign_reason", "foreign_change", "foreign_recent_change", "foreign_up_weeks",
     "margin_status", "margin_reason", "margin_base", "margin_balance", "margin_change_pct", "margin_up_weeks",
     "holders_status", "holders_reason", "holders_pct", "holders_rises",
-    "b1_passed", "foreign_contrarian", "margin_contrarian",
+    "b1_passed", "foreign_contrarian", "margin_contrarian", *HANDOVER_COLUMNS,
     "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days", "today_reasons",
     *PULLBACK_COLUMNS, "price_suspect",
 ]
-EXCLUDED_COLUMNS = ["stock_id", "name", "market", "industry", "reasons", "price_suspect"]
-CANDIDATE_COLUMNS = ["stock_id", "name", "market", "industry", "pass_days"]
+EXCLUDED_COLUMNS = ["stock_id", "name", "market", "industry", "reasons", "price_suspect", *HANDOVER_COLUMNS]
+CANDIDATE_COLUMNS = ["stock_id", "name", "market", "industry", "pass_days", *HANDOVER_COLUMNS]
 
 
 @dataclass
 class WatchResult:
     """compute() 的結果。pool 的欄位是 POOL_COLUMNS（today_reasons 是 list[str]，當天成立時為 None），
     excluded 是 EXCLUDED_COLUMNS（reasons 是 list[str]），history 是最近 watch_history_days 個交易日每天在池子裡的股票
-    （欄位 date、stock_id），candidates 是 CANDIDATE_COLUMNS：參考日當天條件成立、但還沒入池的股票。"""
+    （欄位 date、stock_id），candidates 是 CANDIDATE_COLUMNS：參考日當天條件成立、但還沒入池的股票。
+    三張表的 HANDOVER_COLUMNS 是只供描述的標示（author_notes.py），不影響名單與排序。"""
     session_date: str
     reference_day: str | None
     intraday: bool
@@ -608,6 +610,19 @@ def _info(stock_info: pd.DataFrame) -> pd.DataFrame:
     return stock_info.drop_duplicates("stock_id", keep="last").set_index("stock_id")[["name", "industry"]]
 
 
+def _add_author_notes(frames: tuple[pd.DataFrame, ...], foreign: pd.DataFrame, features: pd.DataFrame,
+                      stock_info: pd.DataFrame, calendar: list[str], params: dict) -> None:
+    """把只供描述的欄位填進已經定好名單與順序的三張表（原地修改，只寫這些欄位）。"""
+    stocks = pd.Index(sorted(set().union(*(frame["stock_id"] for frame in frames))), name="stock_id")
+    shares = pd.Series(dtype=float) if stock_info.empty else \
+        stock_info.drop_duplicates("stock_id", keep="last").set_index("stock_id")["shares_issued"]
+    notes = handover_item(foreign, wide(features, "volume", calendar), shares, len(calendar) - 1, stocks, params)
+    for frame in frames:
+        for column in notes.columns:
+            frame[column] = pd.Series(notes[column].reindex(frame["stock_id"]).to_numpy(), index=frame.index,
+                                      dtype=object)
+
+
 def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, margin: pd.DataFrame,
             holders: pd.DataFrame, market_margin: pd.DataFrame, market_daily: pd.DataFrame, stock_info: pd.DataFrame,
             quotes: pd.DataFrame, session_date: str, reference_day: str | None, elapsed_fraction: float,
@@ -718,7 +733,9 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
     if not candidates.empty:
         candidates = candidates.sort_values(["pass_days", "stock_id"], ascending=[False, True],
                                             kind="stable").reset_index(drop=True)
-    return WatchResult(session_date, reference_day, intraday, pool, pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS),
+    excluded = pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS)
+    _add_author_notes((pool, excluded, candidates), tables["foreign"], features, stock_info, calendar, params)
+    return WatchResult(session_date, reference_day, intraday, pool, excluded,
                        history, stale, notes, candidates)
 
 

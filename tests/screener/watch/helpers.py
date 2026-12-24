@@ -21,6 +21,9 @@ PARAMS = {
     "watch_enter_days": 1, "watch_exit_days": 1, "watch_confirm_warmup_days": 3,
     # 作者會看的現象（只是描述）
     "watch_handover_min_drop": 3.0,
+    "watch_quiet_volume_days": 2, "watch_quiet_volume_avg_days": 4, "watch_quiet_volume_ratio": 0.7,
+    "watch_quiet_range_days": 3, "watch_quiet_range_pct": 10.0, "watch_warm_lookback_days": 2,
+    "watch_warm_volume_ratio": 1.5, "watch_warm_ma_days": [2, 3, 4, 5, 6], "watch_warm_min_above": 4,
 }
 DAYS = ["2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30",
         "2026-12-01", "2026-12-02"]     # 9 個交易日；最後一天是參考日

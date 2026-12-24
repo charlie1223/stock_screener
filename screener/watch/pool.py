@@ -22,7 +22,7 @@ import pandas as pd
 from screener.indicators.adjust import event_factors
 from screener.indicators.volume import trading_elapsed_fraction
 from screener.market.environment import MARKETS, in_universe
-from screener.watch.author_notes import HANDOVER_COLUMNS, handover_item
+from screener.watch.author_notes import HANDOVER_COLUMNS, NOTE_COLUMNS, handover_item, quiet_warm_item
 
 PASS, FAIL, NO_DATA = "pass", "fail", "no_data"
 EPSILON = 1e-6
@@ -49,7 +49,7 @@ POOL_COLUMNS = [
     "holders_status", "holders_reason", "holders_pct", "holders_rises",
     "b1_passed", "foreign_contrarian", "margin_contrarian", *HANDOVER_COLUMNS,
     "entry_date", "pool_days", "pool_days_capped", "is_new", "today_ok", "fail_days", "today_reasons",
-    *PULLBACK_COLUMNS, "price_suspect",
+    *PULLBACK_COLUMNS, *NOTE_COLUMNS, "price_suspect",
 ]
 EXCLUDED_COLUMNS = ["stock_id", "name", "market", "industry", "reasons", "price_suspect", *HANDOVER_COLUMNS]
 CANDIDATE_COLUMNS = ["stock_id", "name", "market", "industry", "pass_days", *HANDOVER_COLUMNS]
@@ -695,7 +695,12 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
         scaled = history_rows[["high", "low", "close"]] * scale
         scaled.insert(0, "date", history_rows["date"])
         scaled["volume"] = history_rows["volume"]
-        pullback = pullback_item(scaled, today.loc[stock] if stock in today.index else None, session_date, params)
+        quote = today.loc[stock] if stock in today.index else None
+        pullback = pullback_item(scaled, quote, session_date, params)
+        author_note = dict.fromkeys(NOTE_COLUMNS)
+        if pullback["pullback_reason"] is None:      # 只描述有今天報價、日K也夠的股票
+            author_note = quiet_warm_item(np.append(scaled["close"].to_numpy(dtype=float), quote["close"]),
+                                          np.append(scaled["volume"].to_numpy(dtype=float), quote["volume"]), params)
         rows.append({
             "stock_id": stock, "name": info["name"].get(stock), "market": row["market"],
             "industry": info["industry"].get(stock), "close": row["close"], "ma": row["ma"],
@@ -707,7 +712,8 @@ def compute(*, bars: pd.DataFrame, events: pd.DataFrame, foreign: pd.DataFrame, 
             "foreign_contrarian": flags.loc[stock, "foreign_contrarian"],
             "margin_contrarian": flags.loc[stock, "margin_contrarian"],
             **timing, "today_ok": today_ok,
-            "today_reasons": None if today_ok else _reasons(row, params), **pullback, "price_suspect": False,
+            "today_reasons": None if today_ok else _reasons(row, params), **pullback, **author_note,
+            "price_suspect": False,
         })
     pool = pd.DataFrame(rows, columns=POOL_COLUMNS)
     if not pool.empty:

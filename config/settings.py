@@ -229,6 +229,15 @@ SCREENING_PARAMS.update({
     # 作者會看的現象（docs/superpowers/specs/2026-12-24-pool-author-notes-design.md）：只是描述，不影響入池；
     # 門檻是我們訂的，不是作者的
     "watch_handover_min_drop": 3.0,          # 疑似外資換手：外資持股比例一天減少 3.0 個百分點以上
+    "watch_quiet_volume_days": 5,            # 量縮價穩：近 5 日均量……
+    "watch_quiet_volume_avg_days": 60,       # ……對 60 日均量
+    "watch_quiet_volume_ratio": 0.7,         # ……不高於 0.7 倍
+    "watch_quiet_range_days": 10,            # 而且近 10 日收盤……
+    "watch_quiet_range_pct": 10.0,           # ……最高比最低多不超過 10%
+    "watch_warm_lookback_days": 5,           # 量增溫：往前 5 天（不含今天）有量縮價穩日
+    "watch_warm_volume_ratio": 1.5,          # 今天的量不低於那天 5 日均量的 1.5 倍
+    "watch_warm_ma_days": [5, 20, 60, 120, 240],  # 站上均線：比這幾條（均線含今天）
+    "watch_warm_min_above": 4,               # ……今天收盤至少高於其中 4 條
     # 舊的 4.4 B2（賣壓消失）：不再使用（2026-12-06 改成上面的回檔狀況），只保留不刪
     "watch_b2_high_days": 20,                # 近 20 個交易日的最高價（含今天）
     "watch_b2_pullback_min": 3.0,            # 回檔：比高點低 3% 到 20%

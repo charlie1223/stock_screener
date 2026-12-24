@@ -1,4 +1,5 @@
 """作者會看的現象（只是描述）：疑似外資換手、量縮價穩、量增溫且站上均線。參數見 helpers.PARAMS。"""
+import numpy as np
 import pandas as pd
 
 from config.settings import SCREENING_PARAMS
@@ -23,6 +24,12 @@ def test_handover_needs_a_big_drop_that_exceeds_the_volume():
     assert _handover([20, 20, 16.5, 17], volume=106.0) == [None, None]          # 106,000 股，賣得出來
     assert _handover([20, 20, 17, 17], shares=4e6) == [DAYS[2], 3.0]            # 剛好 3.0（含邊界）
     assert _handover([20, 20, 17.01, 17], shares=4e6) == [None, None]
+    assert _handover([20, 20, 17, 17], shares=4e6, volume=120.0) == [None, None]   # 120,000 股剛好等於成交量，要嚴格大於才算
+
+
+def test_handover_drop_is_rounded_to_two_decimals():
+    # 20.0 − 16.68 的浮點結果是 3.3200000000000003；3.32% × 300 萬股 = 99,600 股 > 成交 90 張
+    assert _handover([20.0, 20.0, 16.68, 17.0], volume=90.0) == [DAYS[2], 3.32]
 
 
 def test_handover_takes_the_most_recent_event():
@@ -81,7 +88,87 @@ def test_handover_of_a_pool_stock_without_a_bar_on_the_reference_day():
     result = _compute_with_drop(bars=bars[~((bars["stock_id"] == "1101") & (bars["date"] == DAYS[-1]))])
     row = result.pool.set_index("stock_id").loc["1101"]
     assert (row["pullback_reason"], row["handover_date"]) == ("參考日沒有日K", "2026-11-26")
+    assert row[author_notes.NOTE_COLUMNS].isna().all()
 
 
 def test_handover_setting():
     assert SCREENING_PARAMS["watch_handover_min_drop"] == 3.0
+
+
+def _notes(closes, volumes, **params):
+    return author_notes.quiet_warm_item(np.array(closes, float), np.array(volumes, float), {**PARAMS, **params})
+
+
+FLAT = [100] * 5
+QUIET = [260, 260, 260, 140, 140]        # 第 5 天：近 2 日均量 140 = 0.7 × 近 4 日均量 200 → 量縮價穩
+
+
+def test_quiet_boundaries():
+    assert _notes([100] * 4, [260, 260, 140, 140])["quiet"] is True              # 剛好 0.7 倍
+    assert _notes([100] * 4, [260, 260, 141, 141])["quiet"] is False
+    assert _notes([100, 100, 105, 110], [260, 260, 140, 140])["quiet"] is True   # 近 3 日收盤高低差剛好 10%
+    assert _notes([100, 100, 105, 111], [260, 260, 140, 140])["quiet"] is False
+
+
+def test_warm_needs_volume_a_higher_close_and_enough_averages():
+    assert _notes(FLAT + [103], QUIET + [210]) == {"quiet": False, "warm": True, "ma_above": 5}   # 210 = 1.5 × 140
+    assert _notes(FLAT + [103], QUIET + [209])["warm"] is False
+    assert _notes(FLAT + [100], QUIET + [210]) == {"quiet": False, "warm": False, "ma_above": 0}  # 沒有高於前一天
+    four = _notes([120, 100, 100, 100, 100, 103], QUIET + [210])      # 只低於 6 日線 103.8
+    three = _notes([150, 130, 100, 100, 100, 103], QUIET + [210])     # 低於 5 日線 106.6、6 日線 113.8
+    assert (four["ma_above"], four["warm"], three["ma_above"], three["warm"]) == (4, True, 3, False)
+
+
+def test_warm_compares_with_the_most_recent_quiet_day():
+    # 第 4 天（均量 100）與第 5 天（均量 130）都是量縮價穩 → 用第 5 天，門檻是 195，不是 150
+    volumes = [400, 400, 100, 100, 160]
+    assert _notes(FLAT + [103], volumes + [160])["warm"] is False
+    assert _notes(FLAT + [103], volumes + [195])["warm"] is True
+
+
+def test_warm_only_looks_back_a_few_days():
+    closes, volumes = [100] * 6 + [103], [400, 400, 100, 100, 300, 300, 900]     # 量縮價穩在 3 天前
+    assert _notes(closes, volumes)["warm"] is False
+    assert _notes(closes, volumes, watch_warm_lookback_days=3)["warm"] is True
+
+
+def test_notes_without_enough_bars_are_empty():
+    assert _notes(FLAT, QUIET) == {"quiet": True, "warm": None, "ma_above": None}          # 算不出 6 日線
+    assert _notes([100] * 3, [1] * 3) == {"quiet": None, "warm": None, "ma_above": None}
+
+
+def test_notes_with_a_missing_value_are_empty():
+    assert _notes(FLAT + [103], QUIET + [None]) == {"quiet": None, "warm": None, "ma_above": 5}   # 今天沒有成交量
+    assert _notes([100] * 4, [None, 260, 140, 140])["quiet"] is None
+    assert _notes([100] * 4, [0, 0, 0, 0])["quiet"] is None                                      # 均量不大於 0
+
+
+def _pool_rows(price, volume, prev_close, elapsed_fraction=1.0, **params):
+    quotes = pd.DataFrame({"stock_id": ["1101"], "price": [price], "high": [price + 0.3], "low": [price - 0.1],
+                           "volume": [volume], "prev_close": [prev_close]})
+    return pool.compute(**compute_inputs(quotes=quotes, elapsed_fraction=elapsed_fraction,
+                                         params={**PARAMS_VALUE, **params})).pool.set_index("stock_id")
+
+
+def test_notes_in_the_pool_use_the_estimated_full_day_volume():
+    # 歷史每天 100 張。整日 4 張：(100 + 4) / 2 = 52 ≤ 0.7 × 76 = 53.2；只過一半時間的 4 張估成 8 張：54 > 53.9
+    row = _pool_rows(17.0, 4.0, 18.0, watch_quiet_range_pct=100.0).loc["1101"]
+    assert row[author_notes.NOTE_COLUMNS].tolist() == [True, False, 2]      # 17.0 只高於 5 日線 16.6、6 日線 16.0
+    half = _pool_rows(17.0, 4.0, 18.0, elapsed_fraction=0.5, watch_quiet_range_pct=100.0).loc["1101"]
+    assert bool(half["quiet"]) is False
+
+
+def test_notes_use_history_scaled_to_todays_price_basis():
+    # 昨收 9.0 ÷ 最後收盤 18 = 0.5：歷史收盤變成 …7.5、8、8.5、9，8.7 高於 4、5、6 日線 → 3 條（沒換算會是 0）
+    rows = _pool_rows(8.7, 20.0, 9.0)
+    assert rows.loc["1101", "ma_above"] == 3
+    assert rows.loc["2330", "pullback_reason"] == "今天沒有可用的報價"
+    assert rows.loc["2330", author_notes.NOTE_COLUMNS].isna().all()
+
+
+def test_note_settings():
+    expected = {"watch_quiet_volume_days": 5, "watch_quiet_volume_avg_days": 60, "watch_quiet_volume_ratio": 0.7,
+                "watch_quiet_range_days": 10, "watch_quiet_range_pct": 10.0, "watch_warm_lookback_days": 5,
+                "watch_warm_volume_ratio": 1.5, "watch_warm_ma_days": [5, 20, 60, 120, 240], "watch_warm_min_above": 4}
+    assert {key: SCREENING_PARAMS[key] for key in expected} == expected
+    assert SCREENING_PARAMS["watch_warm_ma_days"] == list(author_notes.NOTE_MA_DAYS)     # 畫面文字與參數一致

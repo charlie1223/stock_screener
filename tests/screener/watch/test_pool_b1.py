@@ -226,8 +226,9 @@ def test_paused_holders_pct_equals_the_enabled_one():
     assert set(empty["holders_reason"]) == {PAUSED_REASON}               # 沒有任何週資料時原因也不變
 
 
-def test_settings_pause_the_holders_condition():
-    assert SCREENING_PARAMS["watch_holders_enabled"] is False
+def test_settings_enable_the_holders_condition():
+    # 專案擁有者 2026-12-28 決定打開（驗證後）；要再暫停或改寫法，先問擁有者
+    assert SCREENING_PARAMS["watch_holders_enabled"] is True
 
 
 def test_b1_passes_when_any_item_passes():

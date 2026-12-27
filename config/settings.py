@@ -210,8 +210,9 @@ SCREENING_PARAMS.update({
     "watch_margin_min_base": 100,            # 融資：W 日前的餘額不少於 100 張
     "watch_margin_min_rise_pct": 30.0,       # 融資：參考日比 W 日前多 30% 以上
     "watch_margin_near_high": 0.95,          # 融資：不低於視窗內最高值的 95%
-    # 2026-12-24 大戶條件暫停：歷史週資料剛開始回補，這一項還沒驗證過；資料累積夠長、驗證過再改成 True
-    "watch_holders_enabled": False,
+    # 2026-12-24 暫停、2026-12-28 專案擁有者決定打開。驗證只有一年資料，結果是「看不出差別」、池子約多三成
+    # （docs/ARCHITECTURE.md 觀察池的已知限制）；要再暫停或改寫法，先問擁有者
+    "watch_holders_enabled": True,
     "watch_holders_levels": [12, 13, 14, 15],  # 大戶：集保第 12 到 15 級（400,001 股以上）占比相加
     "watch_holders_weeks": 5,                # 大戶：最近 5 份週資料
     "watch_holders_rises": 4,                # 大戶：連續 4 次比前一週高
